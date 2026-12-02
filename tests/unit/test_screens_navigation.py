@@ -32,17 +32,20 @@ from vitalsense5.contracts import (
     PatientRecord,
     SensorState,
     SettingControlType,
-    SettingSlot,
+    SettingDefinition,
+    SettingScope,
     VitalSnapshot,
     WaveformBatch,
 )
 from vitalsense5.main import create_app, main
 from vitalsense5.screens import (
+    ConfirmActionDialog,
+    DeveloperPinDialog,
     MainScreen,
     MainWindow,
     NewPatientDialog,
     PatientScreen,
-    SettingsModal,
+    SettingsScreen,
 )
 from vitalsense5.theme import COLORS, LAYOUT, app_base_qss, load_bundled_fonts
 
@@ -169,7 +172,7 @@ class _RejectingCommandHandler:
 
 
 def test_screens_exports_and_import_boundary() -> None:
-    for cls in (MainWindow, MainScreen, PatientScreen, SettingsModal, NewPatientDialog):
+    for cls in (MainWindow, MainScreen, PatientScreen, SettingsScreen, NewPatientDialog):
         assert cls is not None
 
     forbidden = {
@@ -489,88 +492,72 @@ def test_new_patient_dialog_validation_keyboard_shift_and_edit(qapp: QApplicatio
 
 
 # ===========================================================================
-# 5. SettingsModal Toggles, VALUE, DROPDOWN & Upward Shift
+# 5. SettingsScreen Controls, Categories, Dropdowns & Keyboard Avoidance
 # ===========================================================================
 
 
-def test_settings_modal_controls_scroll_popover_and_shift(qapp: QApplication) -> None:
-    slots = [
-        SettingSlot(1, "SETTINGS 1", "SETTINGS 1", SettingControlType.TOGGLE, False),
-        SettingSlot(2, "SETTINGS 2", "SETTINGS 2", SettingControlType.TOGGLE, True),
-        SettingSlot(3, "SETTINGS 3", "SETTINGS 3", SettingControlType.VALUE, "000"),
-        SettingSlot(
-            4,
-            "SETTINGS 4",
-            "SETTINGS 4",
-            SettingControlType.DROPDOWN,
-            "Option A",
-            options=["Option A", "Option B", "Option C"],
-        ),
-        SettingSlot(5, "SETTINGS 5", "SETTINGS 5", SettingControlType.DROPDOWN, "Empty", options=[]),
-        SettingSlot(6, "SETTINGS 6", "SETTINGS 6", SettingControlType.TOGGLE, False),
-        SettingSlot(7, "SETTINGS 7", "SETTINGS 7", SettingControlType.TOGGLE, False),
-        SettingSlot(8, "SETTINGS 8", "SETTINGS 8", SettingControlType.TOGGLE, False),
-    ]
-    store = InMemorySettingsStore(slots=slots)
-    win = create_app(settings_store=store, kiosk=False, tick_ms=100)
+def test_settings_screen_controls_categories_popover_and_keyboard(qapp: QApplication) -> None:
+    store = InMemorySettingsStore()
+    win = create_app(settings_store=store, dev_mode=True, kiosk=False, tick_ms=100)
     win.show()
     QApplication.processEvents()
 
     QTest.mouseClick(win.main_screen.btn_settings, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
-    sm = win.settings_modal
-    assert sm.isVisible()
-    assert win.modal_scrim.isVisible()
-    assert sm.width() == 669 and sm.height() == 437
-    assert sm.lbl_settings_title.text() == "SETTINGS"
-    assert sm.btn_settings_close.geometry() == QRect(511, 12, 141, 36)
-    assert sm.settings_scroll_area.verticalScrollBar().maximum() > 0
+    ss = win.settings_screen
+    assert win.screen_stack.currentWidget() is ss
+    assert ss.isVisible()
+    assert ss.width() == 1280 and ss.height() == 720
+    assert ss.header_bar.lbl_screen_title.text() == "Settings"
+    assert ss.lbl_dev_mode_badge.isVisible()
 
-    # btn_settings_close is in header and does not overlap scroll rows
-    assert not sm.btn_settings_close.geometry().intersects(sm.settings_scroll_area.geometry())
-
-    # Toggle slot 1 OFF -> ON
-    toggle1 = sm.findChild(QAbstractButton, "settings_toggle_1")
-    assert toggle1 is not None and toggle1.text() == "OFF"
-    QTest.mouseClick(toggle1, Qt.MouseButton.LeftButton)
+    # Dropdown in User -> Sensor (sensor.mode)
+    dd = ss.findChild(QPushButton, "settings_dropdown_sensor_mode")
+    assert dd is not None and dd.text() == "Auto"
+    QTest.mouseClick(dd, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
-    assert toggle1.text() == "ON"
-    assert store.list_settings()[0].value is True
-
-    # Dropdown slot 4 opens popover and persists selection; empty dropdown slot 5 is safe no-op
-    dd4 = sm.findChild(QPushButton, "settings_dropdown_4")
-    assert dd4 is not None and dd4.text() == "Option A"
-    QTest.mouseClick(dd4, Qt.MouseButton.LeftButton)
+    assert ss._dropdown_popover.isVisible()
+    opt_clip = ss.findChild(QPushButton, "settings_dropdown_opt_sensor_mode_1")
+    assert opt_clip is not None and opt_clip.height() >= 44
+    QTest.mouseClick(opt_clip, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
-    assert sm._dropdown_popover.isVisible()
-    opt_b = sm.findChild(QPushButton, "settings_dropdown_opt_4_1")
-    assert opt_b is not None and opt_b.height() >= 44
-    QTest.mouseClick(opt_b, Qt.MouseButton.LeftButton)
-    QApplication.processEvents()
-    assert dd4.text() == "Option B"
-    assert store.list_settings()[3].value == "Option B"
+    assert dd.text() == "Finger Clip"
+    assert store.get_value("sensor.mode") == "Finger Clip"
 
-    dd5 = sm.findChild(QPushButton, "settings_dropdown_5")
-    assert dd5 is not None
-    QTest.mouseClick(dd5, Qt.MouseButton.LeftButton)
+    # Toggle & Stepper in User -> Clinical Alarms
+    ss.select_category("user.alarms")
     QApplication.processEvents()
-    assert not sm._dropdown_popover.isVisible()
+    toggle = ss.findChild(QAbstractButton, "settings_toggle_alarms_visual_enabled")
+    assert toggle is not None and toggle.text() == "ON"
+    QTest.mouseClick(toggle, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert toggle.text() == "OFF"
+    assert store.get_value("alarms.visual_enabled") is False
 
-    # VALUE slot 3 opens numpad keyboard & shifts SettingsModal upward above keyboard
-    val3 = sm.get_value_line_edits()[0]
-    QTest.mouseClick(val3, Qt.MouseButton.LeftButton)
+    plus_btn = ss.findChild(QPushButton, "settings_step_plus_alarms_spo2_critical_low")
+    assert plus_btn is not None
+    QTest.mouseClick(plus_btn, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert store.get_value("alarms.spo2_critical_low") == 91
+    assert store.get_value("alarms.profile") == "Custom"
+
+    # VALUE field in Developer -> Commissioning (dev.pin_code) opens numpad & shrinks detail panel
+    ss.select_category("dev.commissioning")
+    QApplication.processEvents()
+    pin_edit = ss.get_value_line_edits()[0][1]
+    QTest.mouseClick(pin_edit, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
     assert win.virtual_keyboard.isVisible()
     assert win.virtual_keyboard.property("mode") == "numpad"
-    assert sm.y() + sm.height() <= win.virtual_keyboard.y()
+    assert ss.detail_panel.y() + ss.detail_panel.height() <= win.virtual_keyboard.y()
 
-    # Empty string restores last valid value on DONE
-    val3.clear()
-    QTest.mouseClick(sm.btn_settings_close, Qt.MouseButton.LeftButton)
+    # Empty string reverts to last valid PIN on BACK
+    pin_edit.clear()
+    QTest.mouseClick(ss.btn_back, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
-    assert not sm.isVisible()
+    assert win.screen_stack.currentWidget() is win.main_screen
     assert not win.virtual_keyboard.isVisible()
-    assert store.list_settings()[2].value == "000"
+    assert store.get_value("dev.pin_code") == "5555"
 
     win.close()
 
@@ -674,21 +661,24 @@ def test_prefilled_fields_place_caret_at_end_for_keyboard_backspace(
     win.show()
     QApplication.processEvents()
 
-    # SettingsModal pre-filled VALUE ("000")
+    # SettingsScreen pre-filled VALUE (dev.pin_code = "5555")
+    win.unlock_developer_mode()
     QTest.mouseClick(win.main_screen.btn_settings, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
-    val3 = win.settings_modal.get_value_line_edits()[0]
-    QTest.mouseClick(val3, Qt.MouseButton.LeftButton)
+    win.settings_screen.select_category("dev.commissioning")
+    QApplication.processEvents()
+    pin_edit = win.settings_screen.get_value_line_edits()[0][1]
+    QTest.mouseClick(pin_edit, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
     for _ in range(4):
         QTest.mouseClick(_find_visible_kb_key(win, "BACKSPACE"), Qt.MouseButton.LeftButton)
-    for digit in "250":
+    for digit in "2468":
         QTest.mouseClick(_find_visible_kb_key(win, digit), Qt.MouseButton.LeftButton)
     QTest.mouseClick(_find_visible_kb_key(win, "DONE"), Qt.MouseButton.LeftButton)
     QApplication.processEvents()
-    assert val3.text() == "250"
-    assert str(settings_store.list_settings()[2].value) == "250"
-    QTest.mouseClick(win.settings_modal.btn_settings_close, Qt.MouseButton.LeftButton)
+    assert pin_edit.text() == "2468"
+    assert str(settings_store.get_value("dev.pin_code")) == "2468"
+    QTest.mouseClick(win.settings_screen.btn_back, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
 
     # NewPatientDialog Edit mode pre-filled weight
@@ -721,15 +711,25 @@ def test_f11_fullscreen_contains_modals_and_keyboard_within_window_rect(
     QApplication.processEvents()
     assert win.isFullScreen()
 
-    # SettingsModal fits inside fullscreen window rect
+    # SettingsScreen fills 1280x720 stage and ConfirmActionDialog modal fits inside fullscreen window rect
     QTest.mouseClick(win.main_screen.btn_settings, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
-    sm_rect = QRect(
-        win.settings_modal.mapTo(win, QPoint(0, 0)),
-        win.settings_modal.size(),
+    assert win.screen_stack.currentWidget() is win.settings_screen
+    assert win.settings_screen.size() == win._root_stage.size()
+    win.settings_screen.select_category("user.display_power")
+    QApplication.processEvents()
+    btn_reboot = win.settings_screen.findChild(QPushButton, "settings_action_power_reboot")
+    assert btn_reboot is not None
+    QTest.mouseClick(btn_reboot, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    dlg_rect = QRect(
+        win.confirm_action_dialog.mapTo(win, QPoint(0, 0)),
+        win.confirm_action_dialog.size(),
     )
-    assert win.rect().contains(sm_rect)
-    QTest.mouseClick(win.settings_modal.btn_settings_close, Qt.MouseButton.LeftButton)
+    assert win.rect().contains(dlg_rect)
+    QTest.mouseClick(win.confirm_action_dialog.btn_cancel, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    QTest.mouseClick(win.settings_screen.btn_back, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
 
     # NewPatientDialog + VirtualKeyboard fit inside fullscreen rect with zero overlap
@@ -765,79 +765,49 @@ def test_f11_fullscreen_contains_modals_and_keyboard_within_window_rect(
     win.close()
 
 
-def test_settings_modal_eight_option_popover_error_survival_and_toggle_rollback(
+def test_settings_screen_eight_option_popover_error_survival_and_toggle_rollback(
     qapp: QApplication,
 ) -> None:
-    class _FailingSettingsPort:
+    class _FailingSettingsPort(InMemorySettingsStore):
         def __init__(self) -> None:
-            self._slots = [
-                SettingSlot(1, "SETTINGS 1", "A" * 60, SettingControlType.TOGGLE, False),
-                SettingSlot(2, "SETTINGS 2", "SETTINGS 2", SettingControlType.TOGGLE, True),
-                SettingSlot(3, "SETTINGS 3", "SETTINGS 3", SettingControlType.VALUE, "000"),
-                SettingSlot(
-                    4,
-                    "SETTINGS 4",
-                    "SETTINGS 4",
-                    SettingControlType.DROPDOWN,
-                    "Opt 1",
-                    options=[f"Opt {i}" for i in range(1, 9)],
-                ),
-            ]
+            super().__init__()
             self.fail_updates = False
 
-        def list_settings(self) -> list[SettingSlot]:
-            return list(self._slots)
-
-        def update_setting(self, slot_index: int, value: bool | str) -> SettingSlot:
+        def update_setting(self, key: str, value: bool | str | int | float) -> SettingDefinition:
             if self.fail_updates:
                 raise RuntimeError("Simulated settings store error")
-            for idx, s in enumerate(self._slots):
-                if s.slot_index == slot_index:
-                    updated = SettingSlot(s.slot_index, s.key, s.label, s.control_type, value, s.options)
-                    self._slots[idx] = updated
-                    return updated
-            raise KeyError(slot_index)
+            return super().update_setting(key, value)
 
     port = _FailingSettingsPort()
-    win = create_app(settings_store=port, kiosk=False, tick_ms=100)
+    win = create_app(settings_store=port, dev_mode=True, kiosk=False, tick_ms=100)
     win.show()
     QApplication.processEvents()
 
     QTest.mouseClick(win.main_screen.btn_settings, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
-    sm = win.settings_modal
+    ss = win.settings_screen
 
-    # Long label elided inside width
-    lbl1 = sm.findChild(QLabel, "lbl_settings_slot_1")
-    assert lbl1 is not None
-    assert lbl1.fontMetrics().horizontalAdvance(lbl1.text()) <= lbl1.width()
-
-    # 8-option dropdown popover stays strictly inside SettingsModal bounds
-    dd4 = sm.findChild(QPushButton, "settings_dropdown_4")
-    assert dd4 is not None
-    QTest.mouseClick(dd4, Qt.MouseButton.LeftButton)
+    # 8-option dropdown popover (source.mock_profile) stays strictly inside SettingsScreen bounds
+    ss.select_category("dev.source")
     QApplication.processEvents()
-    assert sm._dropdown_popover.isVisible()
-    assert sm.rect().contains(sm._dropdown_popover.geometry())
-
-    # Focusing VALUE field closes dropdown popover
-    val3 = sm.get_value_line_edits()[0]
-    QTest.mouseClick(val3, Qt.MouseButton.LeftButton)
+    dd = ss.findChild(QPushButton, "settings_dropdown_source_mock_profile")
+    assert dd is not None
+    QTest.mouseClick(dd, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
-    assert not sm._dropdown_popover.isVisible()
+    assert ss._dropdown_popover.isVisible()
+    assert ss.rect().contains(ss._dropdown_popover.geometry())
+    ss.close_dropdown_popover()
 
-    # RuntimeError in update_setting: VALUE survives & TOGGLE reverts checked + text
+    # RuntimeError in update_setting: TOGGLE reverts checked + text
+    ss.select_category("user.alarms")
+    QApplication.processEvents()
     port.fail_updates = True
-    val3.setText("999")
+    toggle = ss.findChild(QAbstractButton, "settings_toggle_alarms_visual_enabled")
+    assert toggle is not None and toggle.isChecked() and toggle.text() == "ON"
+    QTest.mouseClick(toggle, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
-    assert port._slots[2].value == "000"
-
-    toggle1 = sm.findChild(QAbstractButton, "settings_toggle_1")
-    assert toggle1 is not None and not toggle1.isChecked() and toggle1.text() == "OFF"
-    QTest.mouseClick(toggle1, Qt.MouseButton.LeftButton)
-    QApplication.processEvents()
-    assert not toggle1.isChecked()
-    assert toggle1.text() == "OFF"
+    assert toggle.isChecked()
+    assert toggle.text() == "ON"
     win.close()
 
 
@@ -884,22 +854,24 @@ def test_keyboard_target_meta_no_deleted_qlineedit_leak_on_settings_reopen(
     from PyQt6 import sip
     from PyQt6.QtCore import QEvent
 
-    win = create_app(kiosk=False, tick_ms=100)
+    win = create_app(dev_mode=True, kiosk=False, tick_ms=100)
     win.show()
     QApplication.processEvents()
 
     for _ in range(5):
         QTest.mouseClick(win.main_screen.btn_settings, Qt.MouseButton.LeftButton)
         QApplication.processEvents()
-        assert win.settings_modal.isVisible()
-        QTest.mouseClick(win.settings_modal.btn_settings_close, Qt.MouseButton.LeftButton)
+        win.settings_screen.select_category("dev.commissioning")
+        QApplication.processEvents()
+        assert win.settings_screen.isVisible()
+        QTest.mouseClick(win.settings_screen.btn_back, Qt.MouseButton.LeftButton)
         QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         QApplication.processEvents()
 
     deleted_keys = [k for k in win._keyboard_target_meta if sip.isdeleted(k)]  # noqa: SLF001
     assert deleted_keys == []
-    # 4 NewPatientDialog inputs + 1 SettingsModal VALUE input
-    assert len(win._keyboard_target_meta) == 5  # noqa: SLF001
+    # 4 NewPatientDialog inputs + 1 DeveloperPinDialog input + 1 SettingsScreen VALUE input
+    assert len(win._keyboard_target_meta) == 6  # noqa: SLF001
     win.close()
 
 

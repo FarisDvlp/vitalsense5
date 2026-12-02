@@ -10,10 +10,9 @@ import threading
 from vitalsense5.contracts import (
     Gender,
     PatientRecord,
-    SettingControlType,
-    SettingSlot,
     VitalSnapshot,
 )
+from .settings_store import InMemorySettingsStore
 
 PATIENT_BOUNDS: dict[str, tuple[int, int]] = {
     "age": (1, 120),
@@ -80,37 +79,6 @@ def _default_patients() -> list[PatientRecord]:
         PatientRecord("p-7", "Patient Number 7", 63, 174, 79, Gender.MALE),
         PatientRecord("p-8", "Patient Number 8", 24, 178, 70, Gender.FEMALE),
     ]
-
-
-def _default_settings() -> list[SettingSlot]:
-    return [
-        SettingSlot(1, "SETTINGS 1", "SETTINGS 1", SettingControlType.TOGGLE, False),
-        SettingSlot(2, "SETTINGS 2", "SETTINGS 2", SettingControlType.TOGGLE, True),
-        SettingSlot(3, "SETTINGS 3", "SETTINGS 3", SettingControlType.VALUE, "000"),
-        SettingSlot(
-            4,
-            "SETTINGS 4",
-            "SETTINGS 4",
-            SettingControlType.DROPDOWN,
-            "Option A",
-            options=["Option A", "Option B", "Option C"],
-        ),
-        SettingSlot(5, "SETTINGS 5", "SETTINGS 5", SettingControlType.TOGGLE, False),
-        SettingSlot(6, "SETTINGS 6", "SETTINGS 6", SettingControlType.TOGGLE, False),
-        SettingSlot(7, "SETTINGS 7", "SETTINGS 7", SettingControlType.TOGGLE, False),
-        SettingSlot(8, "SETTINGS 8", "SETTINGS 8", SettingControlType.TOGGLE, False),
-    ]
-
-
-def _copy_setting_slot(slot: SettingSlot) -> SettingSlot:
-    return SettingSlot(
-        slot.slot_index,
-        slot.key,
-        slot.label,
-        slot.control_type,
-        slot.value,
-        list(slot.options),
-    )
 
 
 class InMemoryPatientStore:
@@ -236,86 +204,6 @@ class InMemoryPatientStore:
             self._patients.pop(target_idx)
             if self._active_id == patient_id:
                 self._active_id = self._patients[0].patient_id if self._patients else None
-
-
-class InMemorySettingsStore:
-    """Thread-safe in-memory SettingsPort pre-seeded with Figma SETTINGS 1..8 slots."""
-
-    def __init__(self, slots: list[SettingSlot] | None = None) -> None:
-        self._lock = threading.Lock()
-        raw_slots = _default_settings() if slots is None else list(slots)
-        self._slots: list[SettingSlot] = [_copy_setting_slot(slot) for slot in raw_slots]
-
-    def list_settings(self) -> list[SettingSlot]:
-        """Return defensive copies of all setting slots."""
-        with self._lock:
-            return [_copy_setting_slot(slot) for slot in self._slots]
-
-    def update_setting(
-        self,
-        slot_index: int,
-        value: bool | str | int | float,
-    ) -> SettingSlot:
-        """Validate and update a setting slot by slot_index."""
-        if isinstance(slot_index, bool) or not isinstance(slot_index, int):
-            raise KeyError(f"Unknown setting slot_index: {slot_index!r}")
-        with self._lock:
-            for idx, slot in enumerate(self._slots):
-                if slot.slot_index != slot_index:
-                    continue
-
-                validated_value: bool | str | int | float
-                if slot.control_type == SettingControlType.TOGGLE:
-                    if not isinstance(value, bool):
-                        raise ValueError(
-                            f"Slot {slot_index} expects bool for TOGGLE, got {type(value).__name__}"
-                        )
-                    validated_value = value
-                elif slot.control_type == SettingControlType.VALUE:
-                    if isinstance(value, bool):
-                        raise ValueError(
-                            f"Slot {slot_index} expects str/int/float for VALUE, got bool"
-                        )
-                    if isinstance(value, str):
-                        stripped = value.strip()
-                        if not stripped:
-                            raise ValueError(f"Slot {slot_index} VALUE must not be empty")
-                        validated_value = stripped
-                    elif isinstance(value, int):
-                        validated_value = value
-                    elif isinstance(value, float):
-                        if not math.isfinite(value):
-                            raise ValueError(f"Slot {slot_index} float value must be finite")
-                        validated_value = value
-                    else:
-                        raise ValueError(
-                            f"Slot {slot_index} expects str/int/float for VALUE, got {type(value).__name__}"
-                        )
-                elif slot.control_type == SettingControlType.DROPDOWN:
-                    if not isinstance(value, str):
-                        raise ValueError(
-                            f"Slot {slot_index} expects str for DROPDOWN, got {type(value).__name__}"
-                        )
-                    if slot.options and value not in slot.options:
-                        raise ValueError(
-                            f"Slot {slot_index} option {value!r} not in allowed options {slot.options!r}"
-                        )
-                    validated_value = value
-                else:
-                    raise ValueError(f"Unsupported control type {slot.control_type!r}")
-
-                updated = SettingSlot(
-                    slot.slot_index,
-                    slot.key,
-                    slot.label,
-                    slot.control_type,
-                    validated_value,
-                    list(slot.options),
-                )
-                self._slots[idx] = updated
-                return _copy_setting_slot(updated)
-
-            raise KeyError(f"Unknown setting slot_index: {slot_index!r}")
 
 
 @dataclass(frozen=True)

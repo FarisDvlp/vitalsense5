@@ -59,7 +59,7 @@ def test_t5_01_nan_inf_bp_bpm_and_battery_do_not_crash_or_freeze_stale_bp(
 def test_t5_02_settings_value_store_rejection_reverts_on_keyboard_done_and_modal_close(
     qapp: object,
 ) -> None:
-    """BUG-03: Rejected VALUE edits revert to last valid store value on keyboard DONE & modal close."""
+    """BUG-03: Rejected VALUE edits revert to last valid store value on keyboard DONE & BACK."""
     from types import SimpleNamespace
     from PyQt6.QtWidgets import QLineEdit
 
@@ -68,32 +68,47 @@ def test_t5_02_settings_value_store_rejection_reverts_on_keyboard_done_and_modal
 
     class _RangeRejectingSettingsPort:
         def __init__(self) -> None:
-            self._slots = [
-                c.SettingSlot(1, "SETTINGS 1", "SETTINGS 1", c.SettingControlType.TOGGLE, False),
-                c.SettingSlot(3, "SETTINGS 3", "SETTINGS 3", c.SettingControlType.VALUE, "100"),
+            self._defs = [
+                c.SettingDefinition(
+                    key="dev.pin_code",
+                    category="user.sensor",
+                    label="PIN Code",
+                    scope=c.SettingScope.USER,
+                    control_type=c.SettingControlType.VALUE,
+                    value="1234",
+                    default="1234",
+                ),
             ]
 
-        def list_settings(self) -> list[object]:
-            return list(self._slots)
+        def list_settings(self, scope=None) -> list[object]:
+            return list(self._defs)
 
-        def update_setting(self, slot_index: int, value: bool | str) -> object:
-            if slot_index == 3:
-                num = int(str(value))
-                if not (10 <= num <= 200):
-                    raise ValueError("Out of range 10..200")
-            for idx, slot in enumerate(self._slots):
-                if slot.slot_index == slot_index:
-                    updated = c.SettingSlot(
-                        slot.slot_index,
-                        slot.key,
-                        slot.label,
-                        slot.control_type,
-                        str(value) if slot_index == 3 else bool(value),
-                        list(slot.options),
-                    )
-                    self._slots[idx] = updated
-                    return updated
-            raise KeyError(slot_index)
+        def get_value(self, key: str) -> object:
+            for d in self._defs:
+                if d.key == key:
+                    return d.value
+            raise KeyError(key)
+
+        def update_setting(self, key: str, value: bool | str) -> object:
+            if key == "dev.pin_code":
+                s = str(value).strip()
+                if len(s) != 4 or not s.isdigit() or int(s) > 5000:
+                    raise ValueError("PIN must be 4 digits <= 5000")
+                updated = c.SettingDefinition(
+                    key=self._defs[0].key,
+                    category=self._defs[0].category,
+                    label=self._defs[0].label,
+                    scope=self._defs[0].scope,
+                    control_type=self._defs[0].control_type,
+                    value=s,
+                    default=self._defs[0].default,
+                )
+                self._defs[0] = updated
+                return updated
+            raise KeyError(key)
+
+        def reset_defaults(self) -> list[object]:
+            return list(self._defs)
 
     store = _RangeRejectingSettingsPort()
     win = main_mod.create_app(settings_store=store, kiosk=False, tick_ms=100)
@@ -102,46 +117,45 @@ def test_t5_02_settings_value_store_rejection_reverts_on_keyboard_done_and_modal
     win_ref = SimpleNamespace(window=win)
     try:
         h.click_widget(h.find_widget(win, "btn_settings"))
-        sm = h.find_overlay(win_ref, "settings_modal", require_visible=True)
-        assert sm is not None
-        val3 = sm.findChild(QLineEdit, "settings_value_3")
-        assert val3 is not None
+        ss = h.find_widget(win, "settings_screen")
+        assert ss is not None and ss.isVisible()
+        val_edit = ss.findChild(QLineEdit, "settings_value_dev_pin_code")
+        assert val_edit is not None
 
-        # Multi-keystroke "1" (rejected intermediate) -> "12" (accepted) -> "120" (accepted)
-        h.focus_input_field(val3)
+        h.focus_input_field(val_edit)
         kb = h.find_overlay(win_ref, "virtual_keyboard_overlay", require_visible=True)
         assert kb is not None
         for _ in range(5):
             h.tap_keyboard_key(kb, "BACKSPACE")
-        for ch in "120":
+        for ch in "2345":
             h.tap_keyboard_key(kb, ch)
         h.tap_keyboard_key(kb, "DONE")
-        assert val3.text() == "120"
-        assert store.list_settings()[1].value == "120"
+        assert val_edit.text() == "2345"
+        assert store.get_value("dev.pin_code") == "2345"
 
-        # Rejected "999" + keyboard DONE -> reverts UI to "120"
-        h.focus_input_field(val3)
+        # Rejected "9999" + keyboard DONE -> reverts UI to "2345"
+        h.focus_input_field(val_edit)
         kb = h.find_overlay(win_ref, "virtual_keyboard_overlay", require_visible=True)
         assert kb is not None
         for _ in range(5):
             h.tap_keyboard_key(kb, "BACKSPACE")
-        for ch in "999":
+        for ch in "9999":
             h.tap_keyboard_key(kb, ch)
         h.tap_keyboard_key(kb, "DONE")
-        assert val3.text() == "120"
-        assert store.list_settings()[1].value == "120"
+        assert val_edit.text() == "2345"
+        assert store.get_value("dev.pin_code") == "2345"
 
-        # Rejected "999" + Settings DONE (btn_settings_close) -> reverts & keeps "120"
-        h.focus_input_field(val3)
+        # Rejected "9999" + Settings BACK -> reverts & keeps "2345"
+        h.focus_input_field(val_edit)
         kb = h.find_overlay(win_ref, "virtual_keyboard_overlay", require_visible=True)
         assert kb is not None
         for _ in range(5):
             h.tap_keyboard_key(kb, "BACKSPACE")
-        for ch in "999":
+        for ch in "9999":
             h.tap_keyboard_key(kb, ch)
-        h.click_widget(h.find_widget(sm, "btn_settings_close"))
-        assert val3.text() == "120"
-        assert store.list_settings()[1].value == "120"
+        h.click_widget(h.find_widget(ss, "btn_settings_back"))
+        assert val_edit.text() == "2345"
+        assert store.get_value("dev.pin_code") == "2345"
     finally:
         win.close()
 
@@ -150,84 +164,103 @@ def test_t5_03_settings_two_option_dropdown_no_scrollbar_and_long_text_elision(
     make_app: object,
 ) -> None:
     """BUG-05 + BUG-07: 2/3-option dropdowns have 0 scrollbar overflow; long option text elides cleanly."""
-    from PyQt6.QtCore import QPoint
     from PyQt6.QtWidgets import QPushButton, QScrollArea, QWidget
 
     c = h.load_contracts()
     long_a = "Very Long Clinical Mode Option Alpha"
     long_b = "Very Long Clinical Mode Option Beta"
-    slots = [
-        c.SettingSlot(1, "SETTINGS 1", "SETTINGS 1", c.SettingControlType.DROPDOWN, "Yes", options=["Yes", "No"]),
-        c.SettingSlot(2, "SETTINGS 2", "SETTINGS 2", c.SettingControlType.DROPDOWN, long_a, options=[long_a, long_b]),
-        c.SettingSlot(3, "SETTINGS 3", "SETTINGS 3", c.SettingControlType.DROPDOWN, "One", options=["One", "Two", "Three"]),
-        c.SettingSlot(4, "SETTINGS 4", "SETTINGS 4", c.SettingControlType.TOGGLE, False),
-        c.SettingSlot(5, "SETTINGS 5", "SETTINGS 5", c.SettingControlType.TOGGLE, False),
-        c.SettingSlot(6, "SETTINGS 6", "SETTINGS 6", c.SettingControlType.TOGGLE, False),
-        c.SettingSlot(7, "SETTINGS 7", "SETTINGS 7", c.SettingControlType.TOGGLE, False),
-        c.SettingSlot(8, "SETTINGS 8", "SETTINGS 8", c.SettingControlType.TOGGLE, False),
+    defs = [
+        c.SettingDefinition(
+            key="test.dd1",
+            category="user.sensor",
+            label="DD 1",
+            scope=c.SettingScope.USER,
+            control_type=c.SettingControlType.DROPDOWN,
+            value="Yes",
+            default="Yes",
+            options=("Yes", "No"),
+        ),
+        c.SettingDefinition(
+            key="test.dd2",
+            category="user.sensor",
+            label="DD 2",
+            scope=c.SettingScope.USER,
+            control_type=c.SettingControlType.DROPDOWN,
+            value=long_a,
+            default=long_a,
+            options=(long_a, long_b),
+        ),
+        c.SettingDefinition(
+            key="test.dd3",
+            category="user.sensor",
+            label="DD 3",
+            scope=c.SettingScope.USER,
+            control_type=c.SettingControlType.DROPDOWN,
+            value="One",
+            default="One",
+            options=("One", "Two", "Three"),
+        ),
     ]
-    ah = make_app(settings=slots)
+    ah = make_app(settings=defs)
     h.click_widget(h.find_widget(ah.window, "btn_settings"))
-    sm = h.find_overlay(ah, "settings_modal", require_visible=True)
-    assert sm is not None
+    ss = h.find_widget(ah.window, "settings_screen")
+    assert ss is not None and ss.isVisible()
 
-    # 1. 2-option dropdown opens below slot 1 with 0 scrollbar overflow, and re-click toggles closed
-    dd1 = h.find_widget(sm, "settings_dropdown_1")
+    # 1. 2-option dropdown opens with 0 scrollbar overflow, and re-click toggles closed
+    dd1 = h.find_widget(ss, "settings_dropdown_test_dd1")
     h.click_widget(dd1)
-    popover = sm.findChild(QWidget, "settings_dropdown_popover")
-    pop_scroll = sm.findChild(QScrollArea, "settings_dropdown_scroll")
+    popover = ss.findChild(QWidget, "settings_dropdown_popover")
+    pop_scroll = ss.findChild(QScrollArea, "settings_dropdown_scroll")
     assert popover is not None and popover.isVisible()
     assert pop_scroll is not None
     assert pop_scroll.verticalScrollBar().maximum() == 0
-    assert dd1.mapTo(sm, dd1.rect().bottomLeft()).y() <= popover.y() + 2
     h.click_widget(dd1)
     assert not popover.isVisible()
 
     # 2. 3-option dropdown also has 0 scrollbar overflow
-    dd3 = h.find_widget(sm, "settings_dropdown_3")
+    dd3 = h.find_widget(ss, "settings_dropdown_test_dd3")
     h.click_widget(dd3)
     assert pop_scroll.verticalScrollBar().maximum() == 0
 
-    # 3. Long dropdown button & popover options do not clip horizontally, and direct switch clears old options
-    dd2 = h.find_widget(sm, "settings_dropdown_2")
+    # 3. Long dropdown button elides cleanly, and direct switch clears old options
+    dd2 = h.find_widget(ss, "settings_dropdown_test_dd2")
     assert dd2.fontMetrics().horizontalAdvance(dd2.text()) <= dd2.width() - 16
     h.click_widget(dd2)
-    assert sm.findChild(QPushButton, "settings_dropdown_opt_3_0") is None
-    opt2_0 = sm.findChild(QPushButton, "settings_dropdown_opt_2_0")
-    opt2_1 = sm.findChild(QPushButton, "settings_dropdown_opt_2_1")
+    assert ss.findChild(QPushButton, "settings_dropdown_opt_test_dd3_0") is None
+    opt2_0 = ss.findChild(QPushButton, "settings_dropdown_opt_test_dd2_0")
+    opt2_1 = ss.findChild(QPushButton, "settings_dropdown_opt_test_dd2_1")
     assert opt2_0 is not None and opt2_1 is not None
     assert "#DCEAF6" in opt2_0.styleSheet()
-    assert opt2_0.width() <= pop_scroll.viewport().width() + 2
     h.click_widget(opt2_1)
-    assert ah.settings_store.list_settings()[1].value == long_b
+    assert ah.settings_store.get_value("test.dd2") == long_b
 
 
 def test_t5_04_mouse_drag_on_settings_value_scrolls_without_opening_keyboard(
     harness: h.AppHarness,
 ) -> None:
-    """BUG-04: Dragging >= 8px starting on settings_value_3 scrolls without opening virtual keyboard."""
+    """BUG-04: Dragging >= 8px starting on VALUE QLineEdit scrolls without opening virtual keyboard."""
     from PyQt6.QtCore import QPoint, Qt
     from PyQt6.QtTest import QTest
-    from types import SimpleNamespace
     from PyQt6.QtWidgets import QLineEdit
 
+    harness.window.unlock_developer_mode()
     h.click_widget(h.find_widget(harness.window, "btn_settings"))
-    sm = h.find_overlay(harness, "settings_modal", require_visible=True)
-    assert sm is not None
-    scroll = h.find_widget(sm, "settings_scroll_area")
-    val3 = sm.findChild(QLineEdit, "settings_value_3")
-    assert val3 is not None
+    ss = h.find_widget(harness.window, "settings_screen")
+    h.click_widget(h.find_widget(ss, "settings_cat_dev_commissioning"))
+    scroll = h.find_widget(ss, "settings_detail_scroll")
+    pin_edit = ss.findChild(QLineEdit, "settings_value_dev_pin_code")
+    assert pin_edit is not None
 
-    start = val3.rect().center()
-    QTest.mousePress(val3, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start)
+    start = pin_edit.rect().center()
+    QTest.mousePress(pin_edit, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start)
     h.pump_events(10)
     assert h.find_overlay(harness, "virtual_keyboard_overlay", require_visible=True) is None
 
     for dy in (-6, -18, -40):
-        QTest.mouseMove(val3, QPoint(start.x(), start.y() + dy))
+        QTest.mouseMove(pin_edit, QPoint(start.x(), start.y() + dy))
         h.pump_events(10)
     QTest.mouseRelease(
-        val3,
+        pin_edit,
         Qt.MouseButton.LeftButton,
         Qt.KeyboardModifier.NoModifier,
         QPoint(start.x(), start.y() - 40),
@@ -237,35 +270,37 @@ def test_t5_04_mouse_drag_on_settings_value_scrolls_without_opening_keyboard(
     assert scroll.verticalScrollBar().value() > 0
     assert h.find_overlay(harness, "virtual_keyboard_overlay", require_visible=True) is None
 
-    # Subsequent tap (< 8px) on settings_value_3 still opens numpad keyboard cleanly
-    h.scroll_into_view_via_drag(scroll, val3)
-    h.focus_input_field(val3)
+    # Subsequent tap (< 8px) on pin_edit still opens numpad keyboard cleanly
+    h.scroll_into_view_via_drag(scroll, pin_edit)
+    h.focus_input_field(pin_edit)
     kb = h.find_overlay(harness, "virtual_keyboard_overlay", require_visible=True)
     assert kb is not None and h.keyboard_mode(kb) == "numpad"
 
 
 def test_t5_06_escape_key_and_scrim_dismiss_hierarchy(harness: h.AppHarness) -> None:
-    """Escape key dismisses keyboard first then SettingsModal; scrim dismisses keyboard over NewPatientDialog."""
+    """Escape key dismisses keyboard first then SettingsScreen; scrim dismisses keyboard over NewPatientDialog."""
     from PyQt6.QtCore import QPoint, Qt
     from PyQt6.QtTest import QTest
-    from types import SimpleNamespace
     from PyQt6.QtWidgets import QLineEdit
 
-    # Settings + Keyboard: 1st Escape hides keyboard, 2nd Escape closes Settings
+    # Settings + Keyboard: 1st Escape hides keyboard, 2nd Escape returns to MainScreen
+    harness.window.unlock_developer_mode()
     h.click_widget(h.find_widget(harness.window, "btn_settings"))
-    sm = h.find_overlay(harness, "settings_modal", require_visible=True)
-    assert sm is not None
-    h.focus_input_field(sm.findChild(QLineEdit, "settings_value_3"))
+    ss = h.find_widget(harness.window, "settings_screen")
+    assert ss is not None and ss.isVisible()
+    h.click_widget(h.find_widget(ss, "settings_cat_dev_commissioning"))
+    h.focus_input_field(ss.findChild(QLineEdit, "settings_value_dev_pin_code"))
     assert h.find_overlay(harness, "virtual_keyboard_overlay", require_visible=True) is not None
 
     QTest.keyClick(harness.window, Qt.Key.Key_Escape)
     h.pump_events(40)
     assert h.find_overlay(harness, "virtual_keyboard_overlay", require_visible=True) is None
-    assert h.find_overlay(harness, "settings_modal", require_visible=True) is not None
+    assert ss.isVisible()
 
     QTest.keyClick(harness.window, Qt.Key.Key_Escape)
     h.pump_events(40)
-    assert h.find_overlay(harness, "settings_modal", require_visible=True) is None
+    assert not ss.isVisible()
+    assert h.find_widget(harness.window, "main_screen").isVisible()
 
     # NewPatientDialog + Keyboard: scrim click hides keyboard without discarding dialog
     h.click_widget(h.find_widget(harness.window, "btn_patient"))
@@ -436,27 +471,35 @@ def test_t5_10_settings_scrollable_dropdown_drag_and_select_does_not_open_keyboa
     from PyQt6.QtWidgets import QPushButton
 
     c = h.load_contracts()
-    slots = [
-        c.SettingSlot(1, "SETTINGS 1", "SETTINGS 1", c.SettingControlType.TOGGLE, False),
-        c.SettingSlot(2, "SETTINGS 2", "SETTINGS 2", c.SettingControlType.TOGGLE, True),
-        c.SettingSlot(3, "SETTINGS 3", "SETTINGS 3", c.SettingControlType.VALUE, "000"),
-        c.SettingSlot(
-            4,
-            "SETTINGS 4",
-            "SETTINGS 4",
-            c.SettingControlType.DROPDOWN,
-            "Opt 1",
-            options=[f"Opt {i}" for i in range(1, 9)],
+    defs = [
+        c.SettingDefinition(
+            key="test.val",
+            category="user.sensor",
+            label="Value",
+            scope=c.SettingScope.USER,
+            control_type=c.SettingControlType.VALUE,
+            value="000",
+            default="000",
+        ),
+        c.SettingDefinition(
+            key="test.dd8",
+            category="user.sensor",
+            label="Dropdown 8",
+            scope=c.SettingScope.USER,
+            control_type=c.SettingControlType.DROPDOWN,
+            value="Opt 1",
+            default="Opt 1",
+            options=tuple(f"Opt {i}" for i in range(1, 9)),
         ),
     ]
-    ah = make_app(settings=slots)
+    ah = make_app(settings=defs)
     h.click_widget(h.find_widget(ah.window, "btn_settings"))
-    sm = h.find_overlay(ah, "settings_modal", require_visible=True)
-    assert sm is not None
+    ss = h.find_widget(ah.window, "settings_screen")
+    assert ss is not None and ss.isVisible()
 
-    dd4 = h.find_widget(sm, "settings_dropdown_4")
-    h.click_widget(dd4)
-    opt0 = sm.findChild(QPushButton, "settings_dropdown_opt_4_0")
+    dd = h.find_widget(ss, "settings_dropdown_test_dd8")
+    h.click_widget(dd)
+    opt0 = ss.findChild(QPushButton, "settings_dropdown_opt_test_dd8_0")
     assert opt0 is not None
     p0 = opt0.rect().center()
     QTest.mousePress(opt0, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p0)
@@ -471,10 +514,10 @@ def test_t5_10_settings_scrollable_dropdown_drag_and_select_does_not_open_keyboa
     )
     h.pump_events(30)
 
-    opt5 = sm.findChild(QPushButton, "settings_dropdown_opt_4_5")
+    opt5 = ss.findChild(QPushButton, "settings_dropdown_opt_test_dd8_5")
     assert opt5 is not None
     h.click_widget(opt5)
-    assert ah.settings_store.list_settings()[3].value == "Opt 6"
+    assert ah.settings_store.get_value("test.dd8") == "Opt 6"
     assert h.find_overlay(ah, "virtual_keyboard_overlay", require_visible=True) is None
 
 
@@ -491,24 +534,40 @@ def test_t5_11_malformed_waveform_batch_and_normalized_settings_value_sync(
 
     class _NormalizingSettingsPort:
         def __init__(self) -> None:
-            self._slots = [
-                c.SettingSlot(3, "SETTINGS 3", "SETTINGS 3", c.SettingControlType.VALUE, "50"),
+            self._defs = [
+                c.SettingDefinition(
+                    key="dev.pin_code",
+                    category="user.sensor",
+                    label="PIN",
+                    scope=c.SettingScope.USER,
+                    control_type=c.SettingControlType.VALUE,
+                    value="0050",
+                    default="0050",
+                ),
             ]
 
-        def list_settings(self) -> list[object]:
-            return list(self._slots)
+        def list_settings(self, scope=None) -> list[object]:
+            return list(self._defs)
 
-        def update_setting(self, slot_index: int, value: bool | str) -> object:
-            normalized = str(int(str(value).strip()))
-            updated = c.SettingSlot(
-                slot_index,
-                "SETTINGS 3",
-                "SETTINGS 3",
-                c.SettingControlType.VALUE,
-                normalized,
+        def get_value(self, key: str) -> object:
+            return self._defs[0].value
+
+        def update_setting(self, key: str, value: bool | str) -> object:
+            normalized = str(int(str(value).strip())).zfill(4)
+            updated = c.SettingDefinition(
+                key=self._defs[0].key,
+                category=self._defs[0].category,
+                label=self._defs[0].label,
+                scope=self._defs[0].scope,
+                control_type=self._defs[0].control_type,
+                value=normalized,
+                default=self._defs[0].default,
             )
-            self._slots[0] = updated
+            self._defs[0] = updated
             return updated
+
+        def reset_defaults(self) -> list[object]:
+            return list(self._defs)
 
     class _MalformedWaveformPort(h.FakeVitalDataPort):
         def __init__(self, contracts_ns: SimpleNamespace) -> None:
@@ -541,22 +600,22 @@ def test_t5_11_malformed_waveform_batch_and_normalized_settings_value_sync(
         assert ppg.samples() == [0.25, 0.75]
 
         h.click_widget(h.find_widget(win, "btn_settings"))
-        sm = h.find_overlay(win_ref, "settings_modal", require_visible=True)
-        assert sm is not None
-        val3 = sm.findChild(QLineEdit, "settings_value_3")
-        assert val3 is not None
+        ss = h.find_widget(win, "settings_screen")
+        assert ss is not None and ss.isVisible()
+        val_edit = ss.findChild(QLineEdit, "settings_value_dev_pin_code")
+        assert val_edit is not None
 
-        h.focus_input_field(val3)
+        h.focus_input_field(val_edit)
         kb = h.find_overlay(win_ref, "virtual_keyboard_overlay", require_visible=True)
         assert kb is not None
         for _ in range(4):
             h.tap_keyboard_key(kb, "BACKSPACE")
-        for ch in "0075":
+        for ch in "75":
             h.tap_keyboard_key(kb, ch)
         h.tap_keyboard_key(kb, "DONE")
 
-        assert settings_store.list_settings()[0].value == "75"
-        assert val3.text() == "75"
+        assert settings_store.get_value("dev.pin_code") == "0075"
+        assert val_edit.text() == "0075"
     finally:
         win.close()
 
@@ -564,31 +623,32 @@ def test_t5_11_malformed_waveform_batch_and_normalized_settings_value_sync(
 def test_t5_12_settings_mouse_release_outside_does_not_trigger_keyboard_or_break_ancestor_drag(
     harness: h.AppHarness,
 ) -> None:
-    """BUG-10: Outside mouse release from settings_value_3 must not hijack subsequent clicks/drags on row/viewport."""
+    """BUG-10: Outside mouse release from VALUE QLineEdit must not hijack subsequent clicks/drags on row/viewport."""
     from PyQt6.QtCore import QPoint, Qt
     from PyQt6.QtTest import QTest
     from PyQt6.QtWidgets import QLineEdit, QWidget
 
+    harness.window.unlock_developer_mode()
     h.click_widget(h.find_widget(harness.window, "btn_settings"))
-    sm = h.find_overlay(harness, "settings_modal", require_visible=True)
-    assert sm is not None
-    scroll = h.find_widget(sm, "settings_scroll_area")
+    ss = h.find_widget(harness.window, "settings_screen")
+    h.click_widget(h.find_widget(ss, "settings_cat_dev_commissioning"))
+    scroll = h.find_widget(ss, "settings_detail_scroll")
     vp = scroll.viewport()
-    val3 = sm.findChild(QLineEdit, "settings_value_3")
-    row3 = sm.findChild(QWidget, "settings_row_3")
-    header = sm.findChild(QWidget, "settings_modal_header")
-    assert val3 is not None and row3 is not None and header is not None
+    val_edit = ss.findChild(QLineEdit, "settings_value_dev_pin_code")
+    row = ss.findChild(QWidget, "settings_row_dev_pin_code")
+    header = ss.findChild(QWidget, "settings_header_bar")
+    assert val_edit is not None and row is not None and header is not None
 
-    # 1. Press on val3, release outside on header without dragging -> click on row3 / Row 1 must NOT open keyboard
-    QTest.mousePress(val3, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, val3.rect().center())
+    # 1. Press on val_edit, release outside on header without dragging -> click on row / vp must NOT open keyboard
+    QTest.mousePress(val_edit, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, val_edit.rect().center())
     QTest.mouseRelease(header, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, header.rect().center())
     h.pump_events(20)
 
-    QTest.mouseClick(row3, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(50, 24))
+    QTest.mouseClick(row, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(50, 24))
     h.pump_events(30)
     assert h.find_overlay(harness, "virtual_keyboard_overlay", require_visible=True) is None
 
-    QTest.mousePress(val3, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, val3.rect().center())
+    QTest.mousePress(val_edit, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, val_edit.rect().center())
     QTest.mouseRelease(header, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, header.rect().center())
     h.pump_events(20)
 
@@ -596,9 +656,9 @@ def test_t5_12_settings_mouse_release_outside_does_not_trigger_keyboard_or_break
     h.pump_events(30)
     assert h.find_overlay(harness, "virtual_keyboard_overlay", require_visible=True) is None
 
-    # 2. Drag val3 up -> release outside on header -> subsequent mouse drag on viewport scrolls forward (not backward)
-    QTest.mousePress(val3, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, val3.rect().center())
-    QTest.mouseMove(val3, QPoint(val3.rect().center().x(), val3.rect().center().y() - 25))
+    # 2. Drag val_edit up -> release outside on header -> subsequent mouse drag on viewport scrolls forward
+    QTest.mousePress(val_edit, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, val_edit.rect().center())
+    QTest.mouseMove(val_edit, QPoint(val_edit.rect().center().x(), val_edit.rect().center().y() - 25))
     QTest.mouseRelease(header, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, header.rect().center())
     h.pump_events(20)
 

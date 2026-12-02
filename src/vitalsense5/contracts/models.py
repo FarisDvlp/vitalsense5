@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
+from typing import Any
 
 
 class ConnectionState(Enum):
@@ -41,12 +42,22 @@ class AlarmLevel(Enum):
     CRITICAL = "critical"
 
 
+class SettingScope(Enum):
+    """Visibility scope for settings categories and entries."""
+
+    USER = "user"
+    DEVELOPER = "developer"
+
+
 class SettingControlType(Enum):
-    """Supported control types for generic Settings modal slots."""
+    """Supported control primitives for SettingsScreen."""
 
     TOGGLE = "toggle"
     VALUE = "value"
     DROPDOWN = "dropdown"
+    STEPPER = "stepper"
+    ACTION = "action"
+    READONLY = "readonly"
 
 
 class Gender(Enum):
@@ -110,27 +121,209 @@ class PatientRecord:
 
 
 @dataclass(frozen=True)
-class SettingSlot:
-    """Configuration slot rendered in the Settings modal."""
+class SettingDefinition:
+    """Declarative metadata and current value for a single setting entry."""
 
-    slot_index: int
     key: str
+    category: str
     label: str
+    scope: SettingScope
     control_type: SettingControlType
-    value: bool | str | int | float
-    options: list[str] = field(default_factory=list)
+    value: bool | str | int | float | None
+    default: bool | str | int | float | None = None
+    options: tuple[str, ...] = ()
+    min_value: int | float | None = None
+    max_value: int | float | None = None
+    step: int | float | None = None
+    unit: str = ""
+    description: str = ""
+    lock_while_recording: bool = False
+    requires_confirmation: bool = False
+    confirm_message: str = ""
+    danger: bool = False
+
+
+@dataclass(frozen=True)
+class AlarmThresholds:
+    """Clinical alarm thresholds for all 5 vital sign columns."""
+
+    spo2_crit_low: float = 90.0
+    spo2_warn_low: float = 95.0
+    bp_sys_crit_high: int = 160
+    bp_sys_crit_low: int = 80
+    bp_sys_warn_high: int = 130
+    bp_sys_warn_low: int = 90
+    bp_dia_crit_high: int = 100
+    bp_dia_crit_low: int = 50
+    bp_dia_warn_high: int = 85
+    bp_dia_warn_low: int = 60
+    rr_crit_low: float = 9.0
+    rr_crit_high: float = 28.0
+    rr_warn_low: float = 12.0
+    rr_warn_high: float = 20.0
+    prv_crit_low: float = 25.0
+    prv_crit_high: float = 160.0
+    prv_warn_low: float = 45.0
+    prv_warn_high: float = 120.0
+    pi_crit_low: float = 0.5
+    pi_warn_low: float = 1.5
+    pi_warn_high: float = 12.0
+
+
+@dataclass(frozen=True)
+class DiagnosticsSnapshot:
+    """Live 1 Hz hardware, power, and PPGEdgePipeline diagnostics telemetry."""
+
+    uart_port: str = ""
+    baudrate: int = 460800
+    esp32_uptime_s: int = 0
+    queue_drops: int = 0
+    last_ack_summary: str = "None"
+    active_source: str = "none"
+    clip_present: bool = False
+    onboard_present: bool = False
+    finger_detected: bool = False
+    raw_red: int = 0
+    raw_ir: int = 0
+    battery_voltage_v: float = 0.0
+    battery_current_ma: float = 0.0
+    battery_percent: int = 0
+    is_charging: bool = False
+    ir_buffer_len: int = 0
+    ir_buffer_capacity: int = 12000
+    sqi_status: str = "--"
+    sqi_score: float = 0.0
+    last_inference_ms: float = 0.0
+    ui_fps: float = 0.0
+
+
+# Ordered (category_id, display_label, scope)
+SETTINGS_CATEGORIES: tuple[tuple[str, str, SettingScope], ...] = (
+    ("user.sensor", "Sensor", SettingScope.USER),
+    ("user.alarms", "Clinical Alarms", SettingScope.USER),
+    ("user.waveform", "Waveform", SettingScope.USER),
+    ("user.display_power", "Display & Power", SettingScope.USER),
+    ("dev.esp32", "ESP32 Hardware", SettingScope.DEVELOPER),
+    ("dev.source", "Data Source", SettingScope.DEVELOPER),
+    ("dev.pipeline", "Pipeline", SettingScope.DEVELOPER),
+    ("dev.diagnostics", "Diagnostics", SettingScope.DEVELOPER),
+    ("dev.commissioning", "Commissioning", SettingScope.DEVELOPER),
+)
+
+CLINICAL_ALARM_PRESETS: dict[str, AlarmThresholds] = {
+    "Adult": AlarmThresholds(
+        spo2_crit_low=90.0,
+        spo2_warn_low=95.0,
+        bp_sys_crit_high=160,
+        bp_sys_crit_low=80,
+        bp_sys_warn_high=130,
+        bp_sys_warn_low=90,
+        bp_dia_crit_high=100,
+        bp_dia_crit_low=50,
+        bp_dia_warn_high=85,
+        bp_dia_warn_low=60,
+        rr_crit_low=9.0,
+        rr_crit_high=28.0,
+        rr_warn_low=12.0,
+        rr_warn_high=20.0,
+        prv_crit_low=25.0,
+        prv_crit_high=160.0,
+        prv_warn_low=45.0,
+        prv_warn_high=120.0,
+        pi_crit_low=0.5,
+        pi_warn_low=1.5,
+        pi_warn_high=12.0,
+    ),
+    "Pediatric": AlarmThresholds(
+        spo2_crit_low=92.0,
+        spo2_warn_low=95.0,
+        bp_sys_crit_high=130,
+        bp_sys_crit_low=70,
+        bp_sys_warn_high=115,
+        bp_sys_warn_low=80,
+        bp_dia_crit_high=85,
+        bp_dia_crit_low=45,
+        bp_dia_warn_high=75,
+        bp_dia_warn_low=55,
+        rr_crit_low=15.0,
+        rr_crit_high=40.0,
+        rr_warn_low=18.0,
+        rr_warn_high=32.0,
+        prv_crit_low=20.0,
+        prv_crit_high=180.0,
+        prv_warn_low=35.0,
+        prv_warn_high=140.0,
+        pi_crit_low=0.5,
+        pi_warn_low=1.2,
+        pi_warn_high=12.0,
+    ),
+    "Strict": AlarmThresholds(
+        spo2_crit_low=94.0,
+        spo2_warn_low=96.0,
+        bp_sys_crit_high=140,
+        bp_sys_crit_low=90,
+        bp_sys_warn_high=125,
+        bp_sys_warn_low=95,
+        bp_dia_crit_high=90,
+        bp_dia_crit_low=55,
+        bp_dia_warn_high=80,
+        bp_dia_warn_low=65,
+        rr_crit_low=10.0,
+        rr_crit_high=24.0,
+        rr_warn_low=12.0,
+        rr_warn_high=18.0,
+        prv_crit_low=30.0,
+        prv_crit_high=150.0,
+        prv_warn_low=50.0,
+        prv_warn_high=115.0,
+        pi_crit_low=0.8,
+        pi_warn_low=2.0,
+        pi_warn_high=12.0,
+    ),
+}
+
+
+def thresholds_from_settings(store: Any) -> AlarmThresholds:
+    """Compute effective AlarmThresholds from any SettingsPort-compatible store."""
+    profile = str(store.get_value("alarms.profile"))
+    if profile in CLINICAL_ALARM_PRESETS:
+        return CLINICAL_ALARM_PRESETS[profile]
+
+    base = CLINICAL_ALARM_PRESETS["Adult"]
+    spo2_crit = float(store.get_value("alarms.spo2_critical_low"))
+    spo2_warn = min(96.0, spo2_crit + 5.0)
+    bp_sys_crit = int(round(float(store.get_value("alarms.bp_sys_high"))))
+    bp_sys_warn = max(base.bp_sys_warn_low + 10, bp_sys_crit - 20)
+    rr_crit = float(store.get_value("alarms.rr_high"))
+    rr_warn = max(base.rr_warn_low + 2.0, rr_crit - 6.0)
+
+    return replace(
+        base,
+        spo2_crit_low=spo2_crit,
+        spo2_warn_low=spo2_warn,
+        bp_sys_crit_high=bp_sys_crit,
+        bp_sys_warn_high=bp_sys_warn,
+        rr_crit_high=rr_crit,
+        rr_warn_high=rr_warn,
+    )
 
 
 __all__ = [
     "AlarmLevel",
+    "AlarmThresholds",
+    "CLINICAL_ALARM_PRESETS",
     "CloudState",
     "ConnectionState",
     "DeviceStatus",
+    "DiagnosticsSnapshot",
     "Gender",
     "PatientRecord",
+    "SETTINGS_CATEGORIES",
     "SensorState",
     "SettingControlType",
-    "SettingSlot",
+    "SettingDefinition",
+    "SettingScope",
     "VitalSnapshot",
     "WaveformBatch",
+    "thresholds_from_settings",
 ]

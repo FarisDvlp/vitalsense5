@@ -10,12 +10,13 @@ from PyQt6.QtWidgets import QLabel, QWidget
 from vitalsense5.contracts import (
     ConnectionState,
     DeviceStatus,
+    DiagnosticsSnapshot,
     PatientRecord,
     SensorState,
     VitalSnapshot,
     WaveformBatch,
 )
-from vitalsense5.theme import COLORS, LAYOUT, TYPOGRAPHY, font_from_token
+from vitalsense5.theme import COLORS, LAYOUT, TYPOGRAPHY, font_from_token, jetbrains_mono_font
 from vitalsense5.widgets import (
     ActionButton,
     BPColumnWidget,
@@ -181,6 +182,23 @@ class MainScreen(QWidget):
         )
         self.ppg_canvas.move(LAYOUT.PPG_X, LAYOUT.PPG_Y)
 
+        # Optional Developer Debug HUD overlay (non-interactive, hidden by default)
+        self.lbl_debug_hud = QLabel("", self)
+        self.lbl_debug_hud.setObjectName("lbl_debug_hud")
+        self.lbl_debug_hud.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.lbl_debug_hud.setGeometry(LAYOUT.PPG_X + 10, LAYOUT.PPG_Y + 10, 740, 26)
+        self.lbl_debug_hud.setFont(jetbrains_mono_font(size_px=12, weight=500))
+        self.lbl_debug_hud.setStyleSheet(
+            "#lbl_debug_hud {"
+            " background-color: rgba(15, 23, 42, 185);"
+            " color: #F8FAFC;"
+            " border-radius: 6px;"
+            " padding: 0 8px;"
+            "}"
+        )
+        self.lbl_debug_hud.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.lbl_debug_hud.hide()
+
         # Bottom action bar (y=628, 212x51)
         self.btn_patient = ActionButton(
             "PATIENT",
@@ -272,6 +290,25 @@ class MainScreen(QWidget):
         else:
             self.lbl_recording_timer.setText("")
             self.lbl_recording_timer.hide()
+
+    def set_visual_alarms_enabled(self, enabled: bool) -> None:
+        for col in self._vital_columns:
+            col.set_visual_alarms_enabled(enabled)
+
+    def set_debug_hud_enabled(self, enabled: bool) -> None:
+        self.lbl_debug_hud.setVisible(bool(enabled))
+        if enabled:
+            self.lbl_debug_hud.raise_()
+
+    def update_debug_hud(self, diag: DiagnosticsSnapshot) -> None:
+        if not self.lbl_debug_hud.isVisible():
+            return
+        ir_k = f"{diag.raw_ir / 1000.0:.1f}k" if diag.raw_ir >= 1000 else str(diag.raw_ir)
+        text = (
+            f"IR:{ir_k} | SQI:{diag.sqi_status} | Inf:{diag.last_inference_ms:.0f}ms "
+            f"| Drop:{diag.queue_drops} | {diag.battery_voltage_v:.2f}V {diag.battery_current_ma:.0f}mA"
+        )
+        self.lbl_debug_hud.setText(text)
 
     def refresh_clock(self, now: datetime | None = None) -> None:
         self.header_bar.refresh_clock(now)

@@ -84,29 +84,19 @@ def test_w02_live_icu_monitoring_settings_and_snapshot_record_session(harness: h
     assert h.images_differ(frame1, frame2)
 
     h.click_widget(h.find_widget(harness.window, "btn_settings"))
-    modal = h.find_overlay(harness, "settings_modal", require_visible=True)
-    assert modal is not None
-    h.click_widget(h.find_settings_row_control(h.find_widget(modal, "settings_row_1")))
-    h.click_widget(h.find_settings_row_control(h.find_widget(modal, "settings_row_2")))
-
-    row3 = h.find_widget(modal, "settings_row_3")
-    h.click_widget(h.find_settings_row_control(row3))
-    kb = h.find_overlay(harness, "virtual_keyboard_overlay", require_visible=True)
-    assert kb is not None
-    for _ in range(5):
-        h.tap_keyboard_key(kb, "BACKSPACE")
-    h.type_via_keyboard(harness, "150", press_done=True)
-
-    h.select_settings_dropdown(harness, h.find_widget(modal, "settings_row_4"), "Option B")
-    h.click_widget(h.find_widget(modal, "btn_settings_close"))
+    screen = h.find_widget(harness.window, "settings_screen")
+    assert screen is not None and screen.isVisible()
+    h.click_widget(h.find_widget(screen, "settings_dropdown_sensor_mode"))
+    h.click_widget(h.find_widget(screen, "settings_dropdown_opt_sensor_mode_1"))
+    h.click_widget(h.find_widget(screen, "settings_cat_user_alarms"))
+    h.click_widget(h.find_widget(screen, "settings_toggle_alarms_visual_enabled"))
+    h.click_widget(h.find_widget(screen, "btn_settings_back"))
 
     h.click_widget(h.find_widget(harness.window, "btn_settings"))
-    modal_reopen = h.find_overlay(harness, "settings_modal", require_visible=True)
-    assert "ON" in h.joined_text(h.find_widget(modal_reopen, "settings_row_1")).upper()
-    assert "OFF" in h.joined_text(h.find_widget(modal_reopen, "settings_row_2")).upper()
-    assert "150" in h.joined_text(h.find_widget(modal_reopen, "settings_row_3"))
-    assert "Option B" in h.joined_text(h.find_widget(modal_reopen, "settings_row_4"))
-    h.click_widget(h.find_widget(modal_reopen, "btn_settings_close"))
+    assert h.find_widget(screen, "settings_toggle_alarms_visual_enabled").text() == "OFF"
+    h.click_widget(h.find_widget(screen, "settings_cat_user_sensor"))
+    assert h.find_widget(screen, "settings_dropdown_sensor_mode").text() == "Finger Clip"
+    h.click_widget(h.find_widget(screen, "btn_settings_back"))
 
     btn_rec = h.find_widget(harness.window, "btn_record")
     h.click_widget(btn_rec)
@@ -247,7 +237,7 @@ def test_w05_full_1280x720_screenshot_rubric_and_kiosk_audit(
 
     report = run_screenshot_rubric(output_dir=tmp_path)
     assert report.passed, report.summary()
-    assert len(report.results) == 5
+    assert len(report.results) == 6
     for res in report.results:
         assert res.image_path.is_file()
         assert res.width == 1280 and res.height == 720

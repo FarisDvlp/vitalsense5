@@ -78,32 +78,42 @@ def test_c02_edit_selected_patient_syncs_main_screen_header(harness: h.AppHarnes
     assert harness.patient_store.get_active_patient().name == "Siti Aminah"
 
 
-def test_c03_settings_persistence_across_modal_close_and_navigation(harness: h.AppHarness) -> None:
+def test_c03_settings_persistence_across_screen_close_and_navigation(harness: h.AppHarness) -> None:
+    harness.window.unlock_developer_mode()
     h.click_widget(h.find_widget(harness.window, "btn_settings"))
-    modal = h.find_overlay(harness, "settings_modal", require_visible=True)
-    assert modal is not None
+    screen = h.find_widget(harness.window, "settings_screen")
+    assert screen is not None and screen.isVisible()
 
-    h.click_widget(h.find_settings_row_control(h.find_widget(modal, "settings_row_1")))
+    # Sensor dropdown
+    h.click_widget(h.find_widget(screen, "settings_dropdown_sensor_mode"))
+    h.click_widget(h.find_widget(screen, "settings_dropdown_opt_sensor_mode_1"))
 
-    row3 = h.find_widget(modal, "settings_row_3")
-    h.click_widget(h.find_settings_row_control(row3))
+    # Alarms toggle
+    h.click_widget(h.find_widget(screen, "settings_cat_user_alarms"))
+    h.click_widget(h.find_widget(screen, "settings_toggle_alarms_visual_enabled"))
+
+    # Commissioning PIN value
+    h.click_widget(h.find_widget(screen, "settings_cat_dev_commissioning"))
+    pin_edit = h.find_widget(screen, "settings_value_dev_pin_code")
+    h.click_widget(pin_edit)
     kb = h.find_overlay(harness, "virtual_keyboard_overlay", require_visible=True)
     assert kb is not None
     for _ in range(5):
         h.tap_keyboard_key(kb, "BACKSPACE")
-    h.type_via_keyboard(harness, "120", press_done=True)
+    h.type_via_keyboard(harness, "4321", press_done=True)
 
-    h.select_settings_dropdown(harness, h.find_widget(modal, "settings_row_4"), "Option B")
-    h.click_widget(h.find_widget(modal, "btn_settings_close"))
+    h.click_widget(h.find_widget(screen, "btn_settings_back"))
 
     h.click_widget(h.find_widget(harness.window, "btn_patient"))
     h.click_widget(h.find_widget(harness.window, "btn_back"))
     h.click_widget(h.find_widget(harness.window, "btn_settings"))
 
-    modal2 = h.find_overlay(harness, "settings_modal", require_visible=True)
-    assert "ON" in h.joined_text(h.find_widget(modal2, "settings_row_1")).upper()
-    assert "120" in h.joined_text(h.find_widget(modal2, "settings_row_3"))
-    assert "Option B" in h.joined_text(h.find_widget(modal2, "settings_row_4"))
+    h.click_widget(h.find_widget(screen, "settings_cat_user_sensor"))
+    assert h.find_widget(screen, "settings_dropdown_sensor_mode").text() == "Finger Clip"
+    h.click_widget(h.find_widget(screen, "settings_cat_user_alarms"))
+    assert h.find_widget(screen, "settings_toggle_alarms_visual_enabled").text() == "OFF"
+    h.click_widget(h.find_widget(screen, "settings_cat_dev_commissioning"))
+    assert h.find_widget(screen, "settings_value_dev_pin_code").text() == "4321"
 
 
 def test_c04_virtual_keyboard_switches_qwerty_and_numpad_across_fields(harness: h.AppHarness) -> None:
@@ -133,9 +143,11 @@ def test_c04_virtual_keyboard_switches_qwerty_and_numpad_across_fields(harness: 
 
     h.click_widget(h.find_widget(dlg, "btn_patient_cancel"))
     h.click_widget(h.find_widget(harness.window, "btn_back"))
+    harness.window.unlock_developer_mode()
     h.click_widget(h.find_widget(harness.window, "btn_settings"))
-    modal = h.find_overlay(harness, "settings_modal", require_visible=True)
-    h.click_widget(h.find_settings_row_control(h.find_widget(modal, "settings_row_3")))
+    screen = h.find_widget(harness.window, "settings_screen")
+    h.click_widget(h.find_widget(screen, "settings_cat_dev_commissioning"))
+    h.click_widget(h.find_widget(screen, "settings_value_dev_pin_code"))
     kb_set = h.find_overlay(harness, "virtual_keyboard_overlay", require_visible=True)
     assert kb_set is not None and h.keyboard_mode(kb_set) == "numpad"
 
@@ -152,10 +164,15 @@ def test_c05_kiosk_toggle_with_modals_and_keyboard_positioning(make_app: object)
             assert ah.window.isFullScreen()
 
         h.click_widget(h.find_widget(ah.window, "btn_settings"))
-        s_modal = h.find_overlay(ah, "settings_modal", require_visible=True)
-        assert s_modal is not None
-        assert ah.window.rect().contains(h.widget_rect_in_window(s_modal, ah.window))
-        h.click_widget(h.find_widget(s_modal, "btn_settings_close"))
+        s_screen = h.find_widget(ah.window, "settings_screen")
+        assert s_screen is not None and s_screen.isVisible()
+        h.click_widget(h.find_widget(s_screen, "settings_cat_user_display_power"))
+        h.click_widget(h.find_widget(s_screen, "settings_action_power_reboot"))
+        c_dlg = h.find_overlay(ah, "confirm_action_dialog", require_visible=True)
+        assert c_dlg is not None
+        assert ah.window.rect().contains(h.widget_rect_in_window(c_dlg, ah.window))
+        h.click_widget(h.find_widget(c_dlg, "btn_confirm_action_cancel"))
+        h.click_widget(h.find_widget(s_screen, "btn_settings_back"))
 
         h.click_widget(h.find_widget(ah.window, "btn_patient"))
         h.click_widget(h.find_widget(ah.window, "btn_new_patient"))
@@ -209,12 +226,10 @@ def test_c06_swappable_custom_adapters_drive_ui_without_mock(make_app: object) -
     assert len(ah.command_handler.record_calls) == 1
 
     h.click_widget(h.find_widget(ah.window, "btn_settings"))
-    modal = h.find_overlay(ah, "settings_modal", require_visible=True)
-    scroll = h.find_widget(modal, "settings_scroll_area")
-    row5 = h.find_widget(scroll, "settings_row_5")
-    h.scroll_into_view_via_drag(scroll, row5)
-    h.click_widget(h.find_settings_row_control(row5))
-    assert (5, True) in ah.settings_store.update_calls
+    screen = h.find_widget(ah.window, "settings_screen")
+    h.click_widget(h.find_widget(screen, "settings_cat_user_alarms"))
+    h.click_widget(h.find_widget(screen, "settings_toggle_alarms_audio_enabled"))
+    assert ("alarms.audio_enabled", False) in ah.settings_store.update_calls
 
 
 def test_c07_drag_scroll_plus_selection_and_edit_large_patient_ward(make_app: object) -> None:
@@ -237,30 +252,29 @@ def test_c07_drag_scroll_plus_selection_and_edit_large_patient_ward(make_app: ob
     assert str(target_rec.age) in h.find_line_edit(h.find_widget(dlg, "input_patient_age")).text()
 
 
-def test_c08_drag_scroll_and_row_controls_in_settings_modal(harness: h.AppHarness) -> None:
+def test_c08_drag_scroll_and_row_controls_in_settings_screen(harness: h.AppHarness) -> None:
+    harness.window.unlock_developer_mode()
     h.click_widget(h.find_widget(harness.window, "btn_settings"))
-    modal = h.find_overlay(harness, "settings_modal", require_visible=True)
-    scroll = h.find_widget(modal, "settings_scroll_area")
-    row8 = h.find_widget(scroll, "settings_row_8")
+    screen = h.find_widget(harness.window, "settings_screen")
+    h.click_widget(h.find_widget(screen, "settings_cat_dev_commissioning"))
+    harness.settings_store.update_calls.clear()
+    scroll = h.find_widget(screen, "settings_detail_scroll")
+    last_row = h.find_widget(scroll, "settings_row_dev_factory_reset")
 
-    h.scroll_into_view_via_drag(scroll, row8)
+    h.scroll_into_view_via_drag(scroll, last_row)
     assert harness.settings_store.update_calls == []
 
-    h.click_widget(h.find_settings_row_control(row8))
-    assert (8, True) in harness.settings_store.update_calls
-
-    row3 = h.find_widget(scroll, "settings_row_3")
-    h.scroll_into_view_via_drag(scroll, row3)
-    h.click_widget(h.find_settings_row_control(row3))
+    pin_row = h.find_widget(scroll, "settings_row_dev_pin_code")
+    h.scroll_into_view_via_drag(scroll, pin_row)
+    h.click_widget(h.find_widget(pin_row, "settings_value_dev_pin_code"))
     kb = h.find_overlay(harness, "virtual_keyboard_overlay", require_visible=True)
     assert kb is not None
     for _ in range(5):
         h.tap_keyboard_key(kb, "BACKSPACE")
-    h.type_via_keyboard(harness, "250", press_done=True)
+    h.type_via_keyboard(harness, "7890", press_done=True)
+    assert ("dev.pin_code", "7890") in harness.settings_store.update_calls
 
-    slots = {s.slot_index: s.value for s in harness.settings_store.list_settings()}
-    assert slots[8] is True
-    assert str(slots[3]) == "250"
+    assert harness.settings_store.get_value("dev.pin_code") == "7890"
 
 
 def test_c09_alarm_threshold_and_fault_recovery_updates_vitals_and_ppg(harness: h.AppHarness) -> None:

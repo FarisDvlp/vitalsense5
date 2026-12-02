@@ -1,0 +1,778 @@
+"""Comprehensive unit & integration tests for User/Developer SettingsScreen, UART TX, and Persistence."""
+
+from __future__ import annotations
+
+from collections import deque
+import json
+from pathlib import Path
+import threading
+import time
+from typing import Any
+
+import numpy as np
+import pytest
+from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QAbstractButton, QApplication, QLabel, QLineEdit, QPushButton
+
+from vitalsense5.adapters import (
+    DesktopMockSystemControl,
+    InMemorySettingsStore,
+    JsonSettingsStore,
+    MockVitalDataAdapter,
+    NoOpAlarmAudio,
+    compute_vital_alarms,
+    thresholds_from_settings,
+)
+from vitalsense5.algorithms.core.edge_pipeline import PPGEdgePipeline
+from vitalsense5.backend import SerialVitalAdapter
+from vitalsense5.contracts import (
+    AlarmLevel,
+    AlarmThresholds,
+    DiagnosticsPort,
+    HardwareCommandPort,
+    SettingScope,
+)
+from vitalsense5.main import create_app
+from vitalsense5.theme import app_base_qss, load_bundled_fonts
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication([])
+    prev_qss = app.styleSheet() if isinstance(app, QApplication) else ""
+    load_bundled_fonts()
+    if isinstance(app, QApplication):
+        app.setStyleSheet(app_base_qss())
+    yield app
+    if isinstance(app, QApplication):
+        app.setStyleSheet(prev_qss)
+
+
+class _FakeSerialPipe:
+    """In-memory bidirectional serial pipe simulating ESP32-S3 UART1 NDJSON + ACK/ERR."""
+
+    def __init__(self, *, auto_ack: bool = True, fail_cmd: str | None = None) -> None:
+        self.auto_ack = auto_ack
+        self.fail_cmd = fail_cmd
+        self.rx_queue: deque[bytes] = deque()
+        self.tx_lines: list[str] = []
+        self._cond = threading.Condition()
+        self.closed = False
+
+    def feed_rx(self, payload: dict[str, Any]) -> None:
+        line = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        with self._cond:
+            self.rx_queue.append(line)
+            self._cond.notify_all()
+
+    def readline(self) -> bytes:
+        with self._cond:
+            if not self.rx_queue and not self.closed:
+                self._cond.wait(timeout=0.05)
+            if self.rx_queue:
+                return self.rx_queue.popleft()
+            return b""
+
+    def write(self, data: bytes) -> int:
+        text = data.decode("utf-8").strip()
+        self.tx_lines.append(text)
+        if self.auto_ack:
+            try:
+                cmd_obj = json.loads(text)
+                cmd = str(cmd_obj.get("cmd", "unknown"))
+                if self.fail_cmd is not None and cmd == self.fail_cmd:
+                    self.feed_rx({"type": "err", "cmd": cmd, "ok": 0, "err": "out_of_range"})
+                else:
+                    self.feed_rx({"type": "ack", "cmd": cmd, "ok": 1})
+            except Exception:
+                pass
+        return len(data)
+
+    def flush(self) -> None:
+        pass
+
+    def reset_input_buffer(self) -> None:
+        pass
+
+    def close(self) -> None:
+        with self._cond:
+            self.closed = True
+            self._cond.notify_all()
+
+
+# ===========================================================================
+# 1. SerialVitalAdapter UART TX, ACK/ERR, Timeout, On-Connect Sync & Diagnostics
+# ===========================================================================
+
+
+def test_serial_adapter_uart_tx_commands_ack_err_and_timeout() -> None:
+    pipe = _FakeSerialPipe(auto_ack=True)
+    adapter = SerialVitalAdapter(
+        port="/dev/ttyAMA0",
+        baudrate=460800,
+        serial_factory=lambda _p, _b, timeout=0.5: pipe,
+    )
+    assert isinstance(adapter, HardwareCommandPort)
+    assert isinstance(adapter, DiagnosticsPort)
+
+    adapter.configure_hardware_sync(
+        sensor_mode="Finger Clip",
+        led_red_pa=48,
+        led_ir_pa=52,
+        ir_threshold=65000,
+    )
+    adapter.start()
+    try:
+        # Feed first telemetry packet to trigger on-connect hardware sync
+        pipe.feed_rx(
+            {
+                "type": "t",
+                "up": 120,
+                "src": "clip",
+                "clip": 1,
+                "ob": 1,
+                "f": 1,
+                "v": 8.12,
+                "i": 340.0,
+                "soc": 88,
+                "chg": 0,
+                "drp": 2,
+            }
+        )
+        pipe.feed_rx({"type": "s", "seq": 1, "ts": 1000, "r": 62000, "ir": 85000, "src": "clip", "f": 1})
+
+        # Wait for background on-connect sync commands to arrive
+        deadline = time.monotonic() + 2.0
+        while len(pipe.tx_lines) < 3 and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+        synced = [json.loads(line) for line in pipe.tx_lines[:3]]
+        assert synced[0] == {"cmd": "set_sensor_mode", "mode": "clip"}
+        assert synced[1] == {"cmd": "set_led_current", "red": 48, "ir": 52}
+        assert synced[2] == {"cmd": "set_ir_threshold", "threshold": 65000}
+
+        # Explicit commands
+        ok, msg = adapter.send_sensor_mode("On-Board")
+        assert ok and "ACK" in msg
+        assert json.loads(pipe.tx_lines[-1]) == {"cmd": "set_sensor_mode", "mode": "onboard"}
+
+        ok, msg = adapter.send_led_current(40, 44)
+        assert ok and "ACK" in msg
+        assert json.loads(pipe.tx_lines[-1]) == {"cmd": "set_led_current", "red": 40, "ir": 44}
+
+        ok, msg = adapter.send_ir_threshold(70000)
+        assert ok and "ACK" in msg
+        assert json.loads(pipe.tx_lines[-1]) == {"cmd": "set_ir_threshold", "threshold": 70000}
+
+        ok, msg = adapter.send_reset_sensor()
+        assert ok and "ACK" in msg
+        assert json.loads(pipe.tx_lines[-1]) == {"cmd": "reset_sensor"}
+
+        ok, msg = adapter.request_status()
+        assert ok and "ACK" in msg
+        assert json.loads(pipe.tx_lines[-1]) == {"cmd": "get_status"}
+
+        # ERR response handling
+        pipe.fail_cmd = "set_led_current"
+        ok, msg = adapter.send_led_current(200, 200)
+        assert not ok and "out_of_range" in msg
+        pipe.fail_cmd = None
+
+        # Timeout handling
+        pipe.auto_ack = False
+        ok, msg = adapter.send_command({"cmd": "get_status"}, timeout_s=0.1)
+        assert not ok and "timeout" in msg.lower()
+
+        # DiagnosticsSnapshot reflects captured telemetry & raw samples
+        diag = adapter.diagnostics_snapshot()
+        assert diag.uart_port == "/dev/ttyAMA0"
+        assert diag.baudrate == 460800
+        assert diag.esp32_uptime_s == 120
+        assert diag.queue_drops == 2
+        assert diag.clip_present is True
+        assert diag.onboard_present is True
+        assert diag.raw_red == 62000
+        assert diag.raw_ir == 85000
+        assert abs(diag.battery_voltage_v - 8.12) < 1e-3
+        assert abs(diag.battery_current_ma - 340.0) < 1e-3
+    finally:
+        adapter.stop()
+
+
+def test_serial_adapter_pipeline_knobs_and_sqi_gate_bypass() -> None:
+    pipe_engine = PPGEdgePipeline(fs=200.0, use_pure_python=True)
+    adapter = SerialVitalAdapter(pipeline=pipe_engine)
+
+    adapter.reconfigure_pipeline(
+        inference_interval_s=2.0,
+        ppg_channel="IR (AC)",
+        sqi_gate_enabled=False,
+        heartbeat_timeout_s=4.5,
+    )
+    assert adapter._inference_interval_s == 2.0  # noqa: SLF001
+    assert adapter._ppg_channel == "IR (AC)"  # noqa: SLF001
+    assert adapter._heartbeat_timeout_s == 4.5  # noqa: SLF001
+    assert pipe_engine.sqi_gate_enabled is False
+
+    # Verify noisy signal is NOT rejected by SQI when sqi_gate_enabled=False
+    rng = np.random.default_rng(42)
+    noisy = rng.normal(loc=50000.0, scale=2000.0, size=2000)
+    res_bypassed = pipe_engine.process_window(noisy, fs=200.0)
+    assert "SQI_REJECTED" not in res_bypassed["status"]
+
+    pipe_engine.sqi_gate_enabled = True
+    res_gated = pipe_engine.process_window(noisy, fs=200.0)
+    assert "SQI_REJECTED" in res_gated["status"]
+
+    # Dynamic alarm thresholds
+    strict = AlarmThresholds(spo2_crit_low=94.0, spo2_warn_low=96.0, bp_sys_crit_high=140)
+    alarms = compute_vital_alarms(
+        prv_rmssd_ms=70.0,
+        rr_brpm=16.0,
+        pi_percent=3.0,
+        spo2_percent=93.0,
+        bp_sys_mmhg=145,
+        bp_dia_mmhg=80,
+        thresholds=strict,
+    )
+    assert alarms["SpO2"] == AlarmLevel.CRITICAL
+    assert alarms["BP"] == AlarmLevel.CRITICAL
+
+
+# ===========================================================================
+# 2. 5x-Tap Developer Unlock (PIN Off vs PIN On, Wrong PIN, Auto-Unlock, Lock)
+# ===========================================================================
+
+
+def test_developer_mode_5x_tap_unlock_pin_flow_and_lock(qapp: QApplication) -> None:
+    store = InMemorySettingsStore()
+    win = create_app(settings_store=store, dev_mode=False, kiosk=False, tick_ms=100)
+    win.show()
+    QApplication.processEvents()
+
+    QTest.mouseClick(win.main_screen.btn_settings, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    ss = win.settings_screen
+    assert not ss.developer_unlocked
+    assert not ss.lbl_dev_mode_badge.isVisible()
+
+    # 5x tap on "Settings" title with PIN OFF -> immediate unlock
+    title = ss.header_bar.lbl_screen_title
+    for _ in range(5):
+        QTest.mouseClick(title, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert ss.developer_unlocked
+    assert ss.lbl_dev_mode_badge.isVisible()
+
+    # Enable PIN & customize to "1357", then Lock Developer Mode
+    ss.select_category("dev.commissioning")
+    QApplication.processEvents()
+    pin_toggle = ss.findChild(QAbstractButton, "settings_toggle_dev_pin_enabled")
+    assert pin_toggle is not None
+    QTest.mouseClick(pin_toggle, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert store.get_value("dev.pin_enabled") is True
+
+    store.update_setting("dev.pin_code", "1357")
+    lock_btn = ss.findChild(QPushButton, "settings_action_dev_lock_now")
+    assert lock_btn is not None
+    QTest.mouseClick(lock_btn, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert not ss.developer_unlocked
+    assert ss.selected_category == "user.sensor"
+
+    # 5x tap again with PIN ON -> opens DeveloperPinDialog
+    for _ in range(5):
+        QTest.mouseClick(title, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert win.developer_pin_dialog.isVisible()
+    assert not ss.developer_unlocked
+
+    # Wrong PIN rejected
+    win.developer_pin_dialog.input_pin.setText("9999")
+    QTest.mouseClick(win.developer_pin_dialog.btn_unlock, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert not ss.developer_unlocked
+    assert "Incorrect PIN" in win.developer_pin_dialog.lbl_error.text()
+
+    # Correct PIN unlocks
+    win.developer_pin_dialog.input_pin.setText("1357")
+    QTest.mouseClick(win.developer_pin_dialog.btn_unlock, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert ss.developer_unlocked
+    assert not win.developer_pin_dialog.isVisible()
+    win.close()
+
+
+# ===========================================================================
+# 3. Waveform, Brightness Dimmer, Debug HUD, Adapter Hot-Swap & Recording Lock
+# ===========================================================================
+
+
+def test_waveform_brightness_hud_hotswap_and_recording_lock(qapp: QApplication) -> None:
+    store = InMemorySettingsStore()
+    sys_ctrl = DesktopMockSystemControl()
+    audio = NoOpAlarmAudio()
+    swapped_modes: list[str] = []
+
+    def _factory(*, mode: str, serial_port: str, baudrate: int, mock_profile: str):
+        swapped_modes.append(mode)
+        return MockVitalDataAdapter(initial_profile=mock_profile)
+
+    win = create_app(
+        settings_store=store,
+        system_control=sys_ctrl,
+        alarm_audio=audio,
+        adapter_factory=_factory,
+        dev_mode=True,
+        kiosk=False,
+        tick_ms=100,
+    )
+    win.show()
+    QApplication.processEvents()
+
+    QTest.mouseClick(win.main_screen.btn_settings, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    ss = win.settings_screen
+
+    # Waveform category: sweep 5s, grid OFF, gain 1.5x
+    ss.select_category("user.waveform")
+    QApplication.processEvents()
+    dd_sweep = ss.findChild(QPushButton, "settings_dropdown_waveform_sweep_window_s")
+    assert dd_sweep is not None
+    QTest.mouseClick(dd_sweep, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    opt_5s = ss.findChild(QPushButton, "settings_dropdown_opt_waveform_sweep_window_s_0")
+    assert opt_5s is not None
+    QTest.mouseClick(opt_5s, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert win.main_screen.ppg_canvas.window_seconds == 5.0
+
+    grid_toggle = ss.findChild(QAbstractButton, "settings_toggle_waveform_show_grid")
+    assert grid_toggle is not None
+    QTest.mouseClick(grid_toggle, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert win.main_screen.ppg_canvas.show_grid is False
+
+    # Display & Power: brightness stepper -> software dimmer overlay visible; Shutdown -> Confirm modal
+    ss.select_category("user.display_power")
+    QApplication.processEvents()
+    minus_bright = ss.findChild(QPushButton, "settings_step_minus_display_brightness_pct")
+    assert minus_bright is not None
+    QTest.mouseClick(minus_bright, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert store.get_value("display.brightness_pct") == 90
+    assert win.brightness_overlay.isVisible()
+
+    btn_shutdown = ss.findChild(QPushButton, "settings_action_power_shutdown")
+    assert btn_shutdown is not None
+    QTest.mouseClick(btn_shutdown, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert win.confirm_action_dialog.isVisible()
+    QTest.mouseClick(win.confirm_action_dialog.btn_confirm, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert "shutdown" in sys_ctrl.actions_triggered
+
+    # Diagnostics & Debug HUD
+    ss.select_category("dev.diagnostics")
+    QApplication.processEvents()
+    hud_toggle = ss.findChild(QAbstractButton, "settings_toggle_diag_hud_overlay_enabled")
+    assert hud_toggle is not None
+    QTest.mouseClick(hud_toggle, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert store.get_value("diag.hud_overlay_enabled") is True
+    win.refresh_diagnostics_now()
+    ro_link = ss.findChild(QLabel, "settings_readonly_diag_esp32_link")
+    assert ro_link is not None and "Port:" in ro_link.text()
+
+    # Data Source live adapter hot-swap
+    ss.select_category("dev.source")
+    QApplication.processEvents()
+    dd_src = ss.findChild(QPushButton, "settings_dropdown_source_adapter_mode")
+    assert dd_src is not None
+    QTest.mouseClick(dd_src, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    opt_serial = ss.findChild(QPushButton, "settings_dropdown_opt_source_adapter_mode_0")
+    assert opt_serial is not None
+    QTest.mouseClick(opt_serial, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert swapped_modes == ["Serial (ESP32)"]
+
+    # Recording-lock enforcement while RECORD is active
+    QTest.mouseClick(ss.btn_back, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    QTest.mouseClick(win.main_screen.btn_record, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert win._recording_active is True  # noqa: SLF001
+
+    QTest.mouseClick(win.main_screen.btn_settings, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert ss.lbl_recording_banner.isVisible()
+
+    # Hardware-locked setting rejects tap with warning toast
+    ss.select_category("user.sensor")
+    QApplication.processEvents()
+    dd_mode = ss.findChild(QPushButton, "settings_dropdown_sensor_mode")
+    assert dd_mode is not None
+    QTest.mouseClick(dd_mode, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert not ss._dropdown_popover.isVisible()
+    assert "Stop recording" in win.toast_banner.text()
+
+    # Non-disruptive setting (alarms.audio_enabled) remains editable while recording
+    ss.select_category("user.alarms")
+    QApplication.processEvents()
+    audio_toggle = ss.findChild(QAbstractButton, "settings_toggle_alarms_audio_enabled")
+    assert audio_toggle is not None
+    QTest.mouseClick(audio_toggle, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert store.get_value("alarms.audio_enabled") is False
+    assert audio.enabled is False
+
+    # Factory reset (after stopping recording)
+    QTest.mouseClick(ss.btn_back, Qt.MouseButton.LeftButton)
+    QTest.mouseClick(win.main_screen.btn_record, Qt.MouseButton.LeftButton)
+    QTest.mouseClick(win.main_screen.btn_settings, Qt.MouseButton.LeftButton)
+    ss.select_category("dev.commissioning")
+    QApplication.processEvents()
+    btn_reset = ss.findChild(QPushButton, "settings_action_dev_factory_reset")
+    assert btn_reset is not None
+    QTest.mouseClick(btn_reset, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert win.confirm_action_dialog.isVisible()
+    QTest.mouseClick(win.confirm_action_dialog.btn_confirm, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert store.get_value("display.brightness_pct") == 100
+    assert store.get_value("waveform.show_grid") is True
+    assert not win.brightness_overlay.isVisible()
+    # Runtime active adapter mode stays synced with live MockVitalDataAdapter after factory reset
+    assert store.get_value("source.adapter_mode") == "Mock Simulator"
+    win.close()
+
+
+# ===========================================================================
+# 4. Debounced LED Current TX, 5x-Tap Timing Boundaries, Custom Port & Hot-Swap Sync
+# ===========================================================================
+
+
+def test_led_current_250ms_debounce_coalescing(qapp: QApplication) -> None:
+    pipe = _FakeSerialPipe(auto_ack=True)
+    adapter = SerialVitalAdapter(
+        port="/dev/ttyAMA0",
+        baudrate=460800,
+        serial_factory=lambda _p, _b, timeout=0.5: pipe,
+    )
+    store = InMemorySettingsStore()
+    win = create_app(
+        vital_port=adapter,
+        settings_store=store,
+        dev_mode=True,
+        kiosk=False,
+        tick_ms=100,
+    )
+    try:
+        win.show()
+        QApplication.processEvents()
+        # Wait briefly for reader thread to bind _serial_conn
+        deadline = time.monotonic() + 1.5
+        while adapter._serial_conn is None and time.monotonic() < deadline:  # noqa: SLF001
+            time.sleep(0.02)
+        assert adapter._serial_conn is not None  # noqa: SLF001
+
+        QTest.mouseClick(win.main_screen.btn_settings, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        win.settings_screen.select_category("dev.esp32")
+        QApplication.processEvents()
+
+        plus_red = win.settings_screen.findChild(QPushButton, "settings_step_plus_hw_led_red_pa")
+        plus_ir = win.settings_screen.findChild(QPushButton, "settings_step_plus_hw_led_ir_pa")
+        assert plus_red is not None and plus_ir is not None
+
+        # Rapidly tap Red +3 times (36 -> 48) and IR +2 times (36 -> 44) within debounce window
+        QTest.mouseClick(plus_red, Qt.MouseButton.LeftButton)
+        QTest.mouseClick(plus_red, Qt.MouseButton.LeftButton)
+        QTest.mouseClick(plus_red, Qt.MouseButton.LeftButton)
+        QTest.mouseClick(plus_ir, Qt.MouseButton.LeftButton)
+        QTest.mouseClick(plus_ir, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+
+        # Before 250ms expires, no set_led_current should have been transmitted yet
+        led_cmds_before = [
+            json.loads(line) for line in pipe.tx_lines if "set_led_current" in line
+        ]
+        assert len(led_cmds_before) == 0
+
+        # Wait past 250ms debounce window
+        QTest.qWait(340)
+        QApplication.processEvents()
+
+        led_cmds_after = [
+            json.loads(line) for line in pipe.tx_lines if "set_led_current" in line
+        ]
+        assert len(led_cmds_after) == 1
+        assert led_cmds_after[0] == {"cmd": "set_led_current", "red": 48, "ir": 44}
+    finally:
+        win.close()
+        adapter.stop()
+
+
+def test_5x_tap_timing_boundaries(qapp: QApplication, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = InMemorySettingsStore()
+    win = create_app(settings_store=store, dev_mode=False, kiosk=False, tick_ms=100)
+    try:
+        win.show()
+        QApplication.processEvents()
+        QTest.mouseClick(win.main_screen.btn_settings, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        ss = win.settings_screen
+        title = ss.header_bar.lbl_screen_title
+
+        fake_now = [100.0]
+        monkeypatch.setattr("vitalsense5.screens.settings_screen.time.monotonic", lambda: fake_now[0])
+
+        # 4 taps within 2.5s -> must NOT unlock
+        for _ in range(4):
+            QTest.mouseClick(title, Qt.MouseButton.LeftButton)
+            fake_now[0] += 0.3
+        QApplication.processEvents()
+        assert not ss.developer_unlocked
+
+        # 5th tap arrives 3.0s after 1st tap -> window expired, must NOT unlock
+        fake_now[0] = 103.1
+        QTest.mouseClick(title, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert not ss.developer_unlocked
+
+        # 5 taps spread 0.7s apart (total 2.8s > 2.5s) -> must NOT unlock
+        ss._tap_timestamps.clear()  # noqa: SLF001
+        fake_now[0] = 200.0
+        for _ in range(5):
+            QTest.mouseClick(title, Qt.MouseButton.LeftButton)
+            fake_now[0] += 0.7
+        QApplication.processEvents()
+        assert not ss.developer_unlocked
+
+        # 5 taps within 2.0s -> unlocks
+        ss._tap_timestamps.clear()  # noqa: SLF001
+        fake_now[0] = 300.0
+        for _ in range(5):
+            QTest.mouseClick(title, Qt.MouseButton.LeftButton)
+            fake_now[0] += 0.4
+        QApplication.processEvents()
+        assert ss.developer_unlocked
+    finally:
+        win.close()
+
+
+def test_hotswap_serial_on_connect_sync_and_missing_port_resilience(qapp: QApplication) -> None:
+    store = InMemorySettingsStore()
+    store.update_setting("sensor.mode", "On-Board")
+    store.update_setting("hw.led_red_pa", 56)
+    store.update_setting("hw.led_ir_pa", 60)
+    store.update_setting("hw.ir_finger_threshold", 75000)
+
+    pipe = _FakeSerialPipe(auto_ack=True)
+    created_serials: list[SerialVitalAdapter] = []
+
+    def _factory(*, mode: str, serial_port: str, baudrate: int, mock_profile: str):
+        if mode == "Mock Simulator":
+            return MockVitalDataAdapter(initial_profile=mock_profile)
+        if serial_port == "/dev/nonexistent_vs5_port":
+            def _fail_open(_p, _b, timeout=0.5):
+                raise OSError("Port does not exist")
+            ad = SerialVitalAdapter(port=serial_port, baudrate=baudrate, serial_factory=_fail_open)
+        else:
+            ad = SerialVitalAdapter(
+                port=serial_port,
+                baudrate=baudrate,
+                serial_factory=lambda _p, _b, timeout=0.5: pipe,
+            )
+        created_serials.append(ad)
+        return ad
+
+    win = create_app(
+        settings_store=store,
+        adapter_factory=_factory,
+        dev_mode=True,
+        kiosk=False,
+        tick_ms=100,
+    )
+    try:
+        win.show()
+        QApplication.processEvents()
+        QTest.mouseClick(win.main_screen.btn_settings, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        ss = win.settings_screen
+
+        # Switch from Mock Simulator to Serial (ESP32)
+        ss.select_category("dev.source")
+        QApplication.processEvents()
+        dd_src = ss.findChild(QPushButton, "settings_dropdown_source_adapter_mode")
+        assert dd_src is not None
+        QTest.mouseClick(dd_src, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        opt_serial = ss.findChild(QPushButton, "settings_dropdown_opt_source_adapter_mode_0")
+        assert opt_serial is not None
+        QTest.mouseClick(opt_serial, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+
+        assert len(created_serials) == 1
+        # Feed first telemetry packet -> must trigger on-connect hardware sync because config was applied BEFORE start()
+        pipe.feed_rx({"type": "t", "up": 5, "src": "onboard", "clip": 0, "ob": 1, "f": 1, "v": 8.0, "i": 200, "soc": 80, "chg": 0, "drp": 0})
+        deadline = time.monotonic() + 2.0
+        while len(pipe.tx_lines) < 3 and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+        synced = [json.loads(line) for line in pipe.tx_lines[:3]]
+        assert synced[0] == {"cmd": "set_sensor_mode", "mode": "onboard"}
+        assert synced[1] == {"cmd": "set_led_current", "red": 56, "ir": 60}
+        assert synced[2] == {"cmd": "set_ir_threshold", "threshold": 75000}
+
+        # Now switch serial port to a non-existent device -> must NOT hang UI or crash
+        store.update_setting("source.serial_port", "/dev/nonexistent_vs5_port")
+        win.settings_coordinator.handle_setting_changed("source.serial_port", "/dev/nonexistent_vs5_port")
+        QTest.qWait(120)
+        QApplication.processEvents()
+        assert len(created_serials) == 2
+        assert win._poll_timer.isActive()  # noqa: SLF001
+    finally:
+        win.close()
+        for ad in created_serials:
+            ad.stop()
+
+
+def test_custom_serial_port_editor_and_mock_mode_no_spurious_hotswap(qapp: QApplication) -> None:
+    store = InMemorySettingsStore()
+    hotswap_calls: list[tuple[str, str, int]] = []
+
+    def _factory(*, mode: str, serial_port: str, baudrate: int, mock_profile: str):
+        hotswap_calls.append((mode, serial_port, baudrate))
+        return MockVitalDataAdapter(initial_profile=mock_profile)
+
+    win = create_app(
+        settings_store=store,
+        adapter_factory=_factory,
+        dev_mode=True,
+        kiosk=False,
+        tick_ms=100,
+    )
+    try:
+        win.show()
+        QApplication.processEvents()
+        QTest.mouseClick(win.main_screen.btn_settings, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        ss = win.settings_screen
+
+        # Diagnostics tab populates immediately on selection (no 1s wait)
+        ss.select_category("dev.diagnostics")
+        QApplication.processEvents()
+        ro_link = ss.findChild(QLabel, "settings_readonly_diag_esp32_link")
+        assert ro_link is not None and "Port:" in ro_link.text()
+
+        # In Mock Simulator mode, open Data Source -> UART Serial Port -> Custom...
+        ss.select_category("dev.source")
+        QApplication.processEvents()
+        dd_port = ss.findChild(QPushButton, "settings_dropdown_source_serial_port")
+        assert dd_port is not None
+        QTest.mouseClick(dd_port, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+
+        # Find "Custom..." option button inside popover
+        custom_opt = next(
+            (
+                b
+                for b in ss._dropdown_popover.findChildren(QPushButton)  # noqa: SLF001
+                if b.text() == "Custom..."
+            ),
+            None,
+        )
+        assert custom_opt is not None
+        QTest.mouseClick(custom_opt, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+
+        # Inline QLineEdit appears and VirtualKeyboardOverlay opens
+        port_edit = ss.findChild(QLineEdit, "settings_value_source_serial_port")
+        assert port_edit is not None
+        port_edit.setText("/dev/ttyACM9")
+        port_edit.editingFinished.emit()
+        QTest.qWait(40)
+        QApplication.processEvents()
+
+        assert store.get_value("source.serial_port") == "/dev/ttyACM9"
+        # Dropdown returns with custom port selected, and NO spurious hotswap occurred in Mock mode
+        dd_port_after = ss.findChild(QPushButton, "settings_dropdown_source_serial_port")
+        assert dd_port_after is not None
+        assert "/dev/ttyACM9" in dd_port_after.text()
+        assert hotswap_calls == []
+
+        # Changing baudrate in Mock mode also must NOT trigger hotswap
+        dd_baud = ss.findChild(QPushButton, "settings_dropdown_source_baudrate")
+        assert dd_baud is not None
+        QTest.mouseClick(dd_baud, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        opt_115200 = ss.findChild(QPushButton, "settings_dropdown_opt_source_baudrate_0")
+        assert opt_115200 is not None
+        QTest.mouseClick(opt_115200, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        assert store.get_value("source.baudrate") == "115200"
+        assert hotswap_calls == []
+    finally:
+        win.close()
+
+
+def test_settings_screen_mnemonic_escaping_and_untruncated_action_buttons(
+    qapp: QApplication,
+) -> None:
+    from vitalsense5.contracts import SETTINGS_CATEGORIES, SettingControlType
+
+    store = InMemorySettingsStore()
+    win = create_app(settings_store=store, dev_mode=True, kiosk=False, tick_ms=100)
+    try:
+        win.show()
+        QApplication.processEvents()
+        QTest.mouseClick(win.main_screen.btn_settings, Qt.MouseButton.LeftButton)
+        QApplication.processEvents()
+        ss = win.settings_screen
+
+        # 1. Sidebar '&' must be escaped as '&&' so Qt renders literal '&' instead of a mnemonic
+        btn_disp = ss.findChild(QPushButton, "settings_cat_user_display_power")
+        assert btn_disp is not None
+        assert btn_disp.text() == "Display && Power"
+        for cat_id, _label, _scope in SETTINGS_CATEGORIES:
+            btn = ss.findChild(QPushButton, f"settings_cat_{cat_id.replace('.', '_')}")
+            assert btn is not None
+            # Strip escaped '&&' pairs; zero unescaped single '&' may remain
+            assert "&" not in btn.text().replace("&&", "")
+
+        # 2. Every ACTION button across all User & Developer categories must fit without elision
+        action_defs = [
+            d for d in store.list_settings() if d.control_type == SettingControlType.ACTION
+        ]
+        assert len(action_defs) == 8
+        categories_with_actions = sorted({d.category for d in action_defs})
+        checked_keys: set[str] = set()
+        for cat_id in categories_with_actions:
+            ss.select_category(cat_id)
+            QApplication.processEvents()
+            for defn in action_defs:
+                if defn.category != cat_id:
+                    continue
+                obj = f"settings_action_{defn.key.replace('.', '_').replace('-', '_')}"
+                btn = ss.findChild(QPushButton, obj)
+                assert btn is not None, f"Missing ACTION button {obj}"
+                raw = btn.text()
+                assert "&" not in raw.replace("&&", "")
+                display = raw.replace("&&", "&")
+                assert "..." not in display and "…" not in display, (
+                    f"ACTION button {obj} truncated: {display!r}"
+                )
+                assert btn.fontMetrics().horizontalAdvance(display) <= btn.width() - 20, (
+                    f"ACTION button {obj} text {display!r} overflows width {btn.width()}"
+                )
+                checked_keys.add(defn.key)
+        assert checked_keys == {d.key for d in action_defs}
+    finally:
+        win.close()

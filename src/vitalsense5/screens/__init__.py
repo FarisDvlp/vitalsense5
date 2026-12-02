@@ -4,13 +4,21 @@ from .main_screen import MainScreen
 from .main_window import MainWindow
 from .new_patient_dialog import NewPatientDialog
 from .patient_screen import ConfirmDeleteDialog, PatientScreen
-from .settings_modal import SettingsModal
+from .settings_screen import (
+    ConfirmActionDialog,
+    DeveloperPinDialog,
+    SettingsCoordinator,
+    SettingsScreen,
+)
 
 __all__ = [
+    "ConfirmActionDialog",
     "ConfirmDeleteDialog",
+    "DeveloperPinDialog",
     "MainScreen",
     "MainWindow",
     "NewPatientDialog",
     "PatientScreen",
-    "SettingsModal",
+    "SettingsCoordinator",
+    "SettingsScreen",
 ]

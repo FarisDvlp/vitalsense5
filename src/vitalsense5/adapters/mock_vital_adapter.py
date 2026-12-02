@@ -10,9 +10,11 @@ import time
 
 from vitalsense5.contracts import (
     AlarmLevel,
+    AlarmThresholds,
     CloudState,
     ConnectionState,
     DeviceStatus,
+    DiagnosticsSnapshot,
     SensorState,
     VitalSnapshot,
     WaveformBatch,
@@ -271,15 +273,18 @@ def compute_vital_alarms(
     spo2_percent: float | None,
     bp_sys_mmhg: int | None,
     bp_dia_mmhg: int | None,
+    thresholds: AlarmThresholds | None = None,
 ) -> dict[str, AlarmLevel]:
     """Compute clinical alarm levels for all 5 vital columns from physiological thresholds."""
+    th = thresholds if thresholds is not None else AlarmThresholds()
+
     if prv_rmssd_ms is None:
         prv_alarm = AlarmLevel.NORMAL
     elif not math.isfinite(prv_rmssd_ms):
         prv_alarm = AlarmLevel.WARNING
-    elif prv_rmssd_ms < 25.0 or prv_rmssd_ms > 160.0:
+    elif prv_rmssd_ms < th.prv_crit_low or prv_rmssd_ms > th.prv_crit_high:
         prv_alarm = AlarmLevel.CRITICAL
-    elif prv_rmssd_ms < 45.0 or prv_rmssd_ms > 120.0:
+    elif prv_rmssd_ms < th.prv_warn_low or prv_rmssd_ms > th.prv_warn_high:
         prv_alarm = AlarmLevel.WARNING
     else:
         prv_alarm = AlarmLevel.NORMAL
@@ -288,9 +293,9 @@ def compute_vital_alarms(
         rr_alarm = AlarmLevel.NORMAL
     elif not math.isfinite(rr_brpm):
         rr_alarm = AlarmLevel.WARNING
-    elif rr_brpm < 9.0 or rr_brpm > 28.0:
+    elif rr_brpm < th.rr_crit_low or rr_brpm > th.rr_crit_high:
         rr_alarm = AlarmLevel.CRITICAL
-    elif rr_brpm < 12.0 or rr_brpm > 20.0:
+    elif rr_brpm < th.rr_warn_low or rr_brpm > th.rr_warn_high:
         rr_alarm = AlarmLevel.WARNING
     else:
         rr_alarm = AlarmLevel.NORMAL
@@ -299,9 +304,9 @@ def compute_vital_alarms(
         pi_alarm = AlarmLevel.NORMAL
     elif not math.isfinite(pi_percent):
         pi_alarm = AlarmLevel.WARNING
-    elif pi_percent < 0.5:
+    elif pi_percent < th.pi_crit_low:
         pi_alarm = AlarmLevel.CRITICAL
-    elif pi_percent < 1.5 or pi_percent > 12.0:
+    elif pi_percent < th.pi_warn_low or pi_percent > th.pi_warn_high:
         pi_alarm = AlarmLevel.WARNING
     else:
         pi_alarm = AlarmLevel.NORMAL
@@ -310,9 +315,9 @@ def compute_vital_alarms(
         spo2_alarm = AlarmLevel.NORMAL
     elif not math.isfinite(spo2_percent):
         spo2_alarm = AlarmLevel.WARNING
-    elif spo2_percent < 90.0:
+    elif spo2_percent < th.spo2_crit_low:
         spo2_alarm = AlarmLevel.CRITICAL
-    elif spo2_percent < 95.0:
+    elif spo2_percent < th.spo2_warn_low:
         spo2_alarm = AlarmLevel.WARNING
     else:
         spo2_alarm = AlarmLevel.NORMAL
@@ -321,9 +326,19 @@ def compute_vital_alarms(
         bp_alarm = AlarmLevel.NORMAL
     elif not math.isfinite(bp_sys_mmhg) or not math.isfinite(bp_dia_mmhg):
         bp_alarm = AlarmLevel.WARNING
-    elif bp_sys_mmhg >= 160 or bp_dia_mmhg >= 100 or bp_sys_mmhg < 80 or bp_dia_mmhg < 50:
+    elif (
+        bp_sys_mmhg >= th.bp_sys_crit_high
+        or bp_dia_mmhg >= th.bp_dia_crit_high
+        or bp_sys_mmhg < th.bp_sys_crit_low
+        or bp_dia_mmhg < th.bp_dia_crit_low
+    ):
         bp_alarm = AlarmLevel.CRITICAL
-    elif bp_sys_mmhg >= 130 or bp_dia_mmhg >= 85 or bp_sys_mmhg < 90 or bp_dia_mmhg < 60:
+    elif (
+        bp_sys_mmhg >= th.bp_sys_warn_high
+        or bp_dia_mmhg >= th.bp_dia_warn_high
+        or bp_sys_mmhg < th.bp_sys_warn_low
+        or bp_dia_mmhg < th.bp_dia_warn_low
+    ):
         bp_alarm = AlarmLevel.WARNING
     else:
         bp_alarm = AlarmLevel.NORMAL
@@ -383,6 +398,7 @@ class MockVitalDataAdapter:
         self._last_pop_time = now
         self._recording_active = False
         self._recording_started_at: float | None = None
+        self._alarm_thresholds = AlarmThresholds()
 
     @property
     def profile(self) -> str:
@@ -411,6 +427,11 @@ class MockVitalDataAdapter:
             )
         with self._lock:
             self._profile = profile
+
+    def set_alarm_thresholds(self, thresholds: AlarmThresholds) -> None:
+        """Update dynamic clinical alarm thresholds."""
+        with self._lock:
+            self._alarm_thresholds = thresholds
 
     def set_recording_state(self, active: bool) -> None:
         """Update mock recording indicator and elapsed timer state."""
@@ -456,6 +477,7 @@ class MockVitalDataAdapter:
                 spo2_percent=spo2,
                 bp_sys_mmhg=bp_sys,
                 bp_dia_mmhg=bp_dia,
+                thresholds=self._alarm_thresholds,
             )
             return VitalSnapshot(
                 prv_rmssd_ms=prv,
@@ -532,6 +554,46 @@ class MockVitalDataAdapter:
                 recording_elapsed_s=elapsed_s,
                 sensor_source=spec.sensor_source,
                 status_message=spec.status_message,
+            )
+
+
+    def diagnostics_snapshot(self) -> DiagnosticsSnapshot:
+        """Return realistic simulated diagnostics telemetry (DiagnosticsPort)."""
+        with self._lock:
+            spec = _PROFILE_SPECS[self._profile]
+            uptime_s = max(0, int(time.monotonic() - self._start_epoch))
+            finger = spec.has_signal and spec.sensor_state != SensorState.FINGER_OFF
+            connected = spec.uart_state == ConnectionState.CONNECTED
+            raw_ir = 84200 if finger and connected else 4200
+            raw_red = 61500 if finger and connected else 3800
+            sqi_status = (
+                "OK"
+                if (finger and connected and spec.sensor_state == SensorState.OK)
+                else ("POOR" if spec.sensor_state == SensorState.POOR_SIGNAL else "NO_SIGNAL")
+            )
+            sqi_score = 0.94 if sqi_status == "OK" else (0.42 if sqi_status == "POOR" else 0.0)
+            return DiagnosticsSnapshot(
+                uart_port="mock://simulator",
+                baudrate=460800,
+                esp32_uptime_s=uptime_s,
+                queue_drops=0,
+                last_ack_summary=f"Mock profile: {self._profile}",
+                active_source=spec.sensor_source if connected else "none",
+                clip_present=False,
+                onboard_present=connected,
+                finger_detected=finger and connected,
+                raw_red=raw_red,
+                raw_ir=raw_ir,
+                battery_voltage_v=spec.battery_voltage,
+                battery_current_ma=340.0 if not spec.is_charging else -450.0,
+                battery_percent=spec.battery_percent,
+                is_charging=spec.is_charging,
+                ir_buffer_len=12000 if finger and connected else 0,
+                ir_buffer_capacity=12000,
+                sqi_status=sqi_status,
+                sqi_score=sqi_score,
+                last_inference_ms=48.5 if finger and connected else 0.0,
+                ui_fps=30.0,
             )
 
 

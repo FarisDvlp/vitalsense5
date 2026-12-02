@@ -82,6 +82,16 @@ class _BatteryIconWidget(QWidget):
         self.setStyleSheet("#battery_icon { background-color: transparent; border: none; }")
         self._battery_percent: int = 95
         self._is_charging: bool = False
+        self._low_warn_pct: int = 20
+        self._crit_pct: int = 10
+
+    def set_thresholds(self, warn_pct: int) -> None:
+        clamped = max(10, min(35, int(warn_pct)))
+        crit = min(10, clamped - 5)
+        if self._low_warn_pct != clamped or self._crit_pct != crit:
+            self._low_warn_pct = clamped
+            self._crit_pct = crit
+            self.update()
 
     def set_battery_state(self, percent: int | float | None, *, is_charging: bool = False) -> None:
         safe = _safe_battery_percent(percent)
@@ -95,10 +105,10 @@ class _BatteryIconWidget(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        if self._battery_percent <= 10:
+        if self._battery_percent <= self._crit_pct:
             border_color = QColor(COLORS.BATTERY_CRITICAL)
             fill_color = QColor(COLORS.BATTERY_CRITICAL)
-        elif self._battery_percent <= 20:
+        elif self._battery_percent <= self._low_warn_pct:
             border_color = QColor(COLORS.BATTERY_LOW)
             fill_color = QColor(COLORS.BATTERY_LOW)
         else:
@@ -191,6 +201,8 @@ class StatusHeaderBar(QWidget):
         self._title = title
         self._patient_name_raw = ""
         self._last_status = DeviceStatus()
+        self._low_battery_warn_pct: int = 20
+        self._low_battery_crit_pct: int = 10
 
         # Single VS5 logo SVG at exact Figma coordinates (31, 24, 87, 92)
         self.vs5_logo = _SvgBadgeWidget(
@@ -315,6 +327,14 @@ class StatusHeaderBar(QWidget):
         self._show_connection_status = bool(visible)
         self._apply_connection_labels(self._last_status)
 
+    def set_low_battery_warn_pct(self, percent: int) -> None:
+        """Configure amber low-battery warning threshold (10..35%); critical tracks min(10, val-5)%."""
+        clamped = max(10, min(35, int(percent)))
+        self._low_battery_warn_pct = clamped
+        self._low_battery_crit_pct = min(10, clamped - 5)
+        self.battery_icon.set_thresholds(clamped)
+        self.update_device_status(self._last_status)
+
     def update_device_status(self, status: DeviceStatus) -> None:
         self._last_status = status
 
@@ -326,9 +346,9 @@ class StatusHeaderBar(QWidget):
             self.battery_icon.set_battery_state(0, is_charging=bool(status.is_charging))
         else:
             self.lbl_battery_pct.setText(f"{pct}%")
-            if pct <= 10:
+            if pct <= self._low_battery_crit_pct:
                 self.lbl_battery_pct.setStyleSheet(f"color: {COLORS.BATTERY_CRITICAL}; background: transparent;")
-            elif pct <= 20:
+            elif pct <= self._low_battery_warn_pct:
                 self.lbl_battery_pct.setStyleSheet(f"color: {COLORS.BATTERY_LOW}; background: transparent;")
             else:
                 self.lbl_battery_pct.setStyleSheet(f"color: {COLORS.TEXT_PRIMARY}; background: transparent;")

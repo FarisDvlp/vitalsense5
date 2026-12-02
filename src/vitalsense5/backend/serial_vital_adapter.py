@@ -17,9 +17,11 @@ import numpy as np
 from vitalsense5.algorithms.core.edge_pipeline import PPGEdgePipeline
 from vitalsense5.contracts import (
     AlarmLevel,
+    AlarmThresholds,
     CloudState,
     ConnectionState,
     DeviceStatus,
+    DiagnosticsSnapshot,
     Gender,
     PatientRecord,
     PatientStorePort,
@@ -74,6 +76,50 @@ class _RedACNormalizer:
         return max(-1.0, min(1.0, float(normalized)))
 
 
+class _FilteredIRNormalizer:
+    """Lightweight O(1) bandpass-smoothed AC normalizer for 200 Hz Filtered IR display."""
+
+    def __init__(self, sample_rate_hz: float = 200.0) -> None:
+        fs = max(1.0, sample_rate_hz)
+        self._alpha_hp = 2.0 / (fs * 1.0 + 1.0)
+        self._alpha_lp = 2.0 / (fs * 0.04 + 1.0)  # ~8 Hz lowpass smoothing
+        self._dc: float | None = None
+        self._lp: float = 0.0
+        self._window = deque(maxlen=max(20, int(round(fs * 2.0))))
+
+    def reset(self) -> None:
+        self._dc = None
+        self._lp = 0.0
+        self._window.clear()
+
+    def push(self, raw_ir: float) -> float:
+        if self._dc is None:
+            self._dc = raw_ir
+            self._lp = 0.0
+            return 0.0
+        self._dc += self._alpha_hp * (raw_ir - self._dc)
+        ac = raw_ir - self._dc
+        self._lp += self._alpha_lp * (ac - self._lp)
+        self._window.append(abs(self._lp))
+        peak = max(self._window) if self._window else 0.0
+        if peak < 1e-6:
+            return 0.0
+        normalized = (self._lp / peak) * 0.85
+        return max(-1.0, min(1.0, float(normalized)))
+
+
+_SENSOR_MODE_WIRE_MAP: dict[str, str] = {
+    "auto": "auto",
+    "clip": "clip",
+    "finger clip": "clip",
+    "finger_clip": "clip",
+    "finger-clip": "clip",
+    "onboard": "onboard",
+    "on-board": "onboard",
+    "on_board": "onboard",
+}
+
+
 class SerialVitalAdapter:
     """Thread-safe UART1 NDJSON reader + PPGEdgePipeline adapter implementing VitalDataPort.
 
@@ -121,6 +167,7 @@ class SerialVitalAdapter:
         )
 
         self._lock = threading.Lock()
+        self._tx_lock = threading.Lock()
         self._running = False
         self._reader_thread: threading.Thread | None = None
         self._inference_thread: threading.Thread | None = None
@@ -129,6 +176,36 @@ class SerialVitalAdapter:
         self._ir_buffer: deque[float] = deque(maxlen=self._window_samples)
         self._waveform_queue: deque[float] = deque(maxlen=max(200, int(round(self._sample_rate_hz * 10.0))))
         self._red_normalizer = _RedACNormalizer(sample_rate_hz=self._sample_rate_hz)
+        self._ir_normalizer = _RedACNormalizer(sample_rate_hz=self._sample_rate_hz)
+        self._filtered_ir_normalizer = _FilteredIRNormalizer(sample_rate_hz=self._sample_rate_hz)
+        self._ppg_channel: str = "Red (AC)"
+        self._alarm_thresholds = AlarmThresholds()
+
+        # UART TX ACK synchronization state
+        self._ack_event: threading.Event | None = None
+        self._ack_expected_cmd: str | None = None
+        self._ack_response: tuple[bool, str] | None = None
+        self._last_ack_summary: str = "None"
+
+        # On-connect hardware sync configuration (pushed on first valid packet after connect)
+        self._hw_sync_pending: bool = False
+        self._sync_sensor_mode: str = "auto"
+        self._sync_led_red_pa: int = 36
+        self._sync_led_ir_pa: int = 36
+        self._sync_ir_threshold: int = 50000
+        self._has_hw_sync_config: bool = False
+
+        # Extended diagnostics state
+        self._esp32_uptime_s: int = 0
+        self._queue_drops: int = 0
+        self._clip_present: bool = False
+        self._onboard_present: bool = False
+        self._raw_red: int = 0
+        self._raw_ir: int = 0
+        self._battery_current_ma: float = 0.0
+        self._sqi_status: str = "--"
+        self._sqi_score: float = 0.0
+        self._last_inference_ms: float = 0.0
 
         self._last_packet_time: float | None = None
         self._uart_state = ConnectionState.DISCONNECTED
@@ -188,6 +265,10 @@ class SerialVitalAdapter:
             self._running = False
             conn = self._serial_conn
             self._serial_conn = None
+            ack_event = self._ack_event
+            if ack_event is not None:
+                self._ack_response = (False, "UART stopped")
+                ack_event.set()
 
         if conn is not None:
             try:
@@ -220,6 +301,7 @@ class SerialVitalAdapter:
                             pass
                         break
                     self._serial_conn = conn
+                    self._hw_sync_pending = self._has_hw_sync_config
                     self._status_message = f"Listening on {self._port}"
                 if hasattr(conn, "reset_input_buffer"):
                     conn.reset_input_buffer()
@@ -295,6 +377,15 @@ class SerialVitalAdapter:
 
     def _apply_pipeline_result(self, result: dict[str, Any]) -> None:
         with self._lock:
+            sqi_dict = result.get("sqi", {})
+            if isinstance(sqi_dict, dict):
+                self._sqi_status = str(sqi_dict.get("status", "--"))
+                rel_pow = float(sqi_dict.get("relative_power", 0.0))
+                self._sqi_score = rel_pow if math.isfinite(rel_pow) else 0.0
+            lat_ms = float(result.get("total_latency_ms", 0.0))
+            if math.isfinite(lat_ms):
+                self._last_inference_ms = lat_ms
+
             if self._sensor_state == SensorState.FINGER_OFF:
                 return
 
@@ -339,6 +430,7 @@ class SerialVitalAdapter:
                 spo2_percent=None,
                 bp_sys_mmhg=bp_sys,
                 bp_dia_mmhg=bp_dia,
+                thresholds=self._alarm_thresholds,
             )
             self._latest_vitals = VitalSnapshot(
                 prv_rmssd_ms=prv_rmssd,
@@ -363,6 +455,7 @@ class SerialVitalAdapter:
 
         pkt_type = msg.get("type")
         now = time.monotonic()
+        trigger_hw_sync = False
 
         with self._lock:
             self._last_packet_time = now
@@ -373,6 +466,42 @@ class SerialVitalAdapter:
                 self._handle_sample_packet(msg)
             elif pkt_type == "t":
                 self._handle_telemetry_packet(msg)
+            elif pkt_type in ("ack", "err"):
+                self._handle_ack_or_err_packet(msg)
+
+            if (
+                self._hw_sync_pending
+                and self._serial_conn is not None
+                and pkt_type in ("s", "t")
+            ):
+                self._hw_sync_pending = False
+                trigger_hw_sync = True
+
+        if trigger_hw_sync:
+            threading.Thread(
+                target=self._push_persisted_hardware_sync,
+                name="vitalsense5-hw-sync",
+                daemon=True,
+            ).start()
+
+    def _handle_ack_or_err_packet(self, msg: dict[str, Any]) -> None:
+        pkt_type = str(msg.get("type", ""))
+        cmd_name = str(msg.get("cmd", "unknown"))
+        ok = pkt_type == "ack" and int(msg.get("ok", 1)) == 1
+        if ok:
+            summary = f"ACK {cmd_name} (ok=1)"
+        else:
+            err_detail = str(msg.get("err", "error"))
+            summary = f"ERR {cmd_name}: {err_detail}"
+        self._last_ack_summary = summary
+
+        if self._ack_event is not None and (
+            self._ack_expected_cmd is None
+            or cmd_name == self._ack_expected_cmd
+            or cmd_name == "unknown"
+        ):
+            self._ack_response = (ok, summary)
+            self._ack_event.set()
 
     def _handle_sample_packet(self, msg: dict[str, Any]) -> None:
         try:
@@ -382,6 +511,9 @@ class SerialVitalAdapter:
             return
         if not (math.isfinite(raw_r) and math.isfinite(raw_ir)):
             return
+
+        self._raw_red = int(round(raw_r))
+        self._raw_ir = int(round(raw_ir))
 
         src = msg.get("src")
         if isinstance(src, str) and src:
@@ -405,7 +537,14 @@ class SerialVitalAdapter:
 
         self._ir_buffer.append(raw_ir)
         norm_r = self._red_normalizer.push(raw_r)
-        self._waveform_queue.append(norm_r)
+        norm_ir = self._ir_normalizer.push(raw_ir)
+        norm_filt_ir = self._filtered_ir_normalizer.push(raw_ir)
+        if self._ppg_channel == "IR (AC)":
+            self._waveform_queue.append(norm_ir)
+        elif self._ppg_channel == "Filtered IR":
+            self._waveform_queue.append(norm_filt_ir)
+        else:
+            self._waveform_queue.append(norm_r)
 
     def _handle_telemetry_packet(self, msg: dict[str, Any]) -> None:
         if "v" in msg:
@@ -413,6 +552,33 @@ class SerialVitalAdapter:
                 v = float(msg["v"])
                 if math.isfinite(v):
                     self._battery_voltage = v
+            except (TypeError, ValueError):
+                pass
+        if "i" in msg:
+            try:
+                curr = float(msg["i"])
+                if math.isfinite(curr):
+                    self._battery_current_ma = curr
+            except (TypeError, ValueError):
+                pass
+        if "up" in msg:
+            try:
+                self._esp32_uptime_s = max(0, int(msg["up"]))
+            except (TypeError, ValueError):
+                pass
+        if "drp" in msg:
+            try:
+                self._queue_drops = max(0, int(msg["drp"]))
+            except (TypeError, ValueError):
+                pass
+        if "clip" in msg:
+            try:
+                self._clip_present = bool(int(msg["clip"]))
+            except (TypeError, ValueError):
+                pass
+        if "ob" in msg:
+            try:
+                self._onboard_present = bool(int(msg["ob"]))
             except (TypeError, ValueError):
                 pass
         if "soc" in msg:
@@ -445,6 +611,8 @@ class SerialVitalAdapter:
         self._ir_buffer.clear()
         self._waveform_queue.clear()
         self._red_normalizer.reset()
+        self._ir_normalizer.reset()
+        self._filtered_ir_normalizer.reset()
         self._latest_vitals = self._empty_vitals()
 
     def _is_heartbeat_timed_out_locked(self) -> bool:
@@ -506,6 +674,202 @@ class SerialVitalAdapter:
                 recording_elapsed_s=0,
                 sensor_source=sensor_source,
                 status_message=status_msg,
+            )
+
+    # ------------------------------------------------------------------
+    # HardwareCommandPort & UART1 TX Command Protocol
+    # ------------------------------------------------------------------
+
+    def configure_hardware_sync(
+        self,
+        *,
+        sensor_mode: str,
+        led_red_pa: int,
+        led_ir_pa: int,
+        ir_threshold: int,
+    ) -> None:
+        """Store persisted hardware settings to auto-sync whenever UART connects."""
+        wire_mode = _SENSOR_MODE_WIRE_MAP.get(sensor_mode.strip().lower(), "auto")
+        with self._lock:
+            self._sync_sensor_mode = wire_mode
+            self._sync_led_red_pa = max(0, min(255, int(led_red_pa)))
+            self._sync_led_ir_pa = max(0, min(255, int(led_ir_pa)))
+            self._sync_ir_threshold = max(10000, min(200000, int(ir_threshold)))
+            self._has_hw_sync_config = True
+
+    def _push_persisted_hardware_sync(self) -> None:
+        with self._lock:
+            mode = self._sync_sensor_mode
+            red = self._sync_led_red_pa
+            ir = self._sync_led_ir_pa
+            thresh = self._sync_ir_threshold
+        self.send_sensor_mode(mode)
+        self.send_led_current(red, ir)
+        self.send_ir_threshold(thresh)
+
+    def send_command(
+        self,
+        payload: dict[str, Any],
+        *,
+        timeout_s: float = 0.5,
+    ) -> tuple[bool, str]:
+        """Thread-safely transmit one NDJSON command to ESP32-S3 and wait for ACK/ERR."""
+        cmd_name = str(payload.get("cmd", "unknown"))
+        wire_bytes = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+
+        with self._tx_lock:
+            with self._lock:
+                conn = self._serial_conn
+                if conn is None:
+                    self._last_ack_summary = f"ERR {cmd_name}: UART not connected"
+                    return False, "UART not connected"
+                ack_event = threading.Event()
+                self._ack_event = ack_event
+                self._ack_expected_cmd = cmd_name
+                self._ack_response = None
+
+            try:
+                conn.write(wire_bytes)
+                if hasattr(conn, "flush"):
+                    conn.flush()
+            except Exception as exc:
+                with self._lock:
+                    self._ack_event = None
+                    self._ack_expected_cmd = None
+                    self._last_ack_summary = f"ERR {cmd_name}: {exc}"
+                return False, f"UART write error: {exc}"
+
+            signaled = ack_event.wait(timeout=max(0.05, float(timeout_s)))
+            with self._lock:
+                resp = self._ack_response
+                self._ack_event = None
+                self._ack_expected_cmd = None
+                self._ack_response = None
+                if signaled and resp is not None:
+                    return resp
+                self._last_ack_summary = f"ERR {cmd_name}: ACK timeout"
+                return False, f"ACK timeout for {cmd_name}"
+
+    def send_sensor_mode(self, mode: str) -> tuple[bool, str]:
+        wire_mode = _SENSOR_MODE_WIRE_MAP.get(str(mode).strip().lower())
+        if wire_mode is None:
+            return False, f"Invalid sensor mode: {mode!r}"
+        with self._lock:
+            self._sync_sensor_mode = wire_mode
+            self._has_hw_sync_config = True
+        return self.send_command({"cmd": "set_sensor_mode", "mode": wire_mode})
+
+    def send_led_current(self, red_pa: int, ir_pa: int) -> tuple[bool, str]:
+        if red_pa < 0 or red_pa > 255 or ir_pa < 0 or ir_pa > 255:
+            return False, "LED PA out of range (0-255)"
+        with self._lock:
+            self._sync_led_red_pa = int(red_pa)
+            self._sync_led_ir_pa = int(ir_pa)
+            self._has_hw_sync_config = True
+        return self.send_command(
+            {"cmd": "set_led_current", "red": int(red_pa), "ir": int(ir_pa)}
+        )
+
+    def send_ir_threshold(self, threshold: int) -> tuple[bool, str]:
+        if threshold < 10000 or threshold > 200000:
+            return False, "IR threshold out of range (10000-200000)"
+        with self._lock:
+            self._sync_ir_threshold = int(threshold)
+            self._has_hw_sync_config = True
+        return self.send_command(
+            {"cmd": "set_ir_threshold", "threshold": int(threshold)}
+        )
+
+    def send_reset_sensor(self) -> tuple[bool, str]:
+        ok, msg = self.send_command({"cmd": "reset_sensor"})
+        with self._lock:
+            self._ir_buffer.clear()
+            self._waveform_queue.clear()
+            self._red_normalizer.reset()
+            self._ir_normalizer.reset()
+            self._filtered_ir_normalizer.reset()
+            self._latest_vitals = self._empty_vitals()
+        return ok, msg
+
+    def request_status(self) -> tuple[bool, str]:
+        return self.send_command({"cmd": "get_status"})
+
+    # ------------------------------------------------------------------
+    # Runtime Pipeline & Alarm Threshold Mutators
+    # ------------------------------------------------------------------
+
+    def set_inference_interval(self, interval_s: float) -> None:
+        with self._lock:
+            self._inference_interval_s = max(0.5, min(60.0, float(interval_s)))
+
+    def set_ppg_channel(self, channel: str) -> None:
+        if channel not in ("Red (AC)", "IR (AC)", "Filtered IR"):
+            raise ValueError(f"Unsupported PPG channel: {channel!r}")
+        with self._lock:
+            self._ppg_channel = channel
+
+    def set_sqi_gate_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            self._pipeline.sqi_gate_enabled = bool(enabled)
+
+    def set_heartbeat_timeout(self, timeout_s: float) -> None:
+        with self._lock:
+            self._heartbeat_timeout_s = max(0.5, min(30.0, float(timeout_s)))
+
+    def reconfigure_pipeline(
+        self,
+        *,
+        inference_interval_s: float | None = None,
+        ppg_channel: str | None = None,
+        sqi_gate_enabled: bool | None = None,
+        heartbeat_timeout_s: float | None = None,
+    ) -> None:
+        if inference_interval_s is not None:
+            self.set_inference_interval(inference_interval_s)
+        if ppg_channel is not None:
+            self.set_ppg_channel(ppg_channel)
+        if sqi_gate_enabled is not None:
+            self.set_sqi_gate_enabled(sqi_gate_enabled)
+        if heartbeat_timeout_s is not None:
+            self.set_heartbeat_timeout(heartbeat_timeout_s)
+
+    def set_alarm_thresholds(self, thresholds: AlarmThresholds) -> None:
+        with self._lock:
+            self._alarm_thresholds = thresholds
+
+    # ------------------------------------------------------------------
+    # DiagnosticsPort
+    # ------------------------------------------------------------------
+
+    def diagnostics_snapshot(self) -> DiagnosticsSnapshot:
+        with self._lock:
+            timed_out = self._is_heartbeat_timed_out_locked()
+            return DiagnosticsSnapshot(
+                uart_port=self._port,
+                baudrate=self._baudrate,
+                esp32_uptime_s=self._esp32_uptime_s,
+                queue_drops=self._queue_drops,
+                last_ack_summary=self._last_ack_summary,
+                active_source="none" if timed_out else self._active_source,
+                clip_present=False if timed_out else self._clip_present,
+                onboard_present=False if timed_out else self._onboard_present,
+                finger_detected=(
+                    False
+                    if timed_out
+                    else self._sensor_state != SensorState.FINGER_OFF
+                ),
+                raw_red=self._raw_red,
+                raw_ir=self._raw_ir,
+                battery_voltage_v=self._battery_voltage,
+                battery_current_ma=self._battery_current_ma,
+                battery_percent=self._battery_percent,
+                is_charging=self._is_charging,
+                ir_buffer_len=len(self._ir_buffer),
+                ir_buffer_capacity=self._window_samples,
+                sqi_status=self._sqi_status,
+                sqi_score=self._sqi_score,
+                last_inference_ms=self._last_inference_ms,
+                ui_fps=0.0,
             )
 
 

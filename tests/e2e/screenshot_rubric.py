@@ -508,7 +508,7 @@ def run_screenshot_rubric(output_dir: Path | str, window: Any = None) -> RubricR
         results.append(patient_res)
 
         # ------------------------------------------------------------------
-        # 3. SettingsModal
+        # 3a. SettingsScreen (User Scope)
         # ------------------------------------------------------------------
         btn_back = _find_widget(window, "btn_back")
         if btn_back is not None and btn_back.isVisible():
@@ -517,66 +517,109 @@ def run_screenshot_rubric(output_dir: Path | str, window: Any = None) -> RubricR
         if btn_settings is not None:
             _click(btn_settings, wait_ms=120)
 
-        settings_res, _ = _capture_and_check_base(
+        # Select Clinical Alarms so toggles, dropdown, and steppers are visible
+        cat_alarms = _find_widget(window, "settings_cat_user_alarms")
+        if cat_alarms is not None and cat_alarms.isVisible():
+            _click(cat_alarms, wait_ms=100)
+
+        settings_user_res, _ = _capture_and_check_base(
             window,
-            "settings_modal",
+            "settings_user_screen",
             out_dir,
-            required_colors=["#FF6161", "#90FF93", "#F0F0F0", "#D9D9D9"],
-            check_ededed_canvas=False,
+            required_colors=["#90FF93", "#F0F0F0", "#D9D9D9", "#226DAA"],
+            check_ededed_canvas=True,
         )
-        s_modal = _find_overlay(window, "settings_modal")
-        if s_modal is None or not s_modal.isVisible():
-            settings_res.errors.append("settings_modal is not visible after clicking btn_settings")
+        s_screen = _find_widget(window, "settings_screen")
+        if s_screen is None or not s_screen.isVisible():
+            settings_user_res.errors.append(
+                "settings_screen is not visible after clicking btn_settings"
+            )
         else:
-            s_scroll = _find_widget(s_modal, "settings_scroll_area")
-            s_close = _find_widget(s_modal, "btn_settings_close")
-            if s_close is None or not s_close.isVisible():
-                settings_res.errors.append("btn_settings_close missing or hidden on settings_modal")
-            close_rect = _global_rect(s_close, window) if s_close is not None else None
-            if close_rect is not None:
-                _check_window_bounds([("btn_settings_close", close_rect)], settings_res.errors)
+            s_sidebar = _find_widget(s_screen, "settings_sidebar_scroll")
+            s_detail = _find_widget(s_screen, "settings_detail_panel")
+            s_back = _find_widget(s_screen, "btn_settings_back")
+            check_items = []
+            for nm, w in (
+                ("settings_sidebar_scroll", s_sidebar),
+                ("settings_detail_panel", s_detail),
+                ("btn_settings_back", s_back),
+            ):
+                if w is None or not w.isVisible():
+                    settings_user_res.errors.append(f"{nm} missing or hidden on SettingsScreen")
+                else:
+                    check_items.append((nm, _global_rect(w, window)))
+            _check_window_bounds(check_items, settings_user_res.errors)
+            _check_no_pairwise_overlap(check_items, settings_user_res.errors, context="SettingsScreen ")
 
-            vp_rect = _global_rect(s_scroll.viewport(), window) if s_scroll is not None else _global_rect(s_modal, window)
-            visible_rows: list[tuple[str, Any]] = []
-            for idx in range(1, 9):
-                row = _find_widget(s_modal, f"settings_row_{idx}")
-                if row is None:
-                    settings_res.errors.append(f"settings_row_{idx} missing")
+            for btn in s_screen.findChildren(QAbstractButton):
+                if not btn.isVisible():
                     continue
-                r_rect = _global_rect(row, window)
-                if row.isVisible() and vp_rect.intersects(r_rect):
-                    visible_rows.append((f"settings_row_{idx}", r_rect))
-                    # Check label vs control inside row
-                    labels = [lbl for lbl in row.findChildren(QLabel) if lbl.isVisible()]
-                    ctrls = [
-                        c
-                        for c in row.findChildren(QWidget)
-                        if c.isVisible()
-                        and c not in labels
-                        and c.mapTo(row, c.rect().topLeft()).x() >= row.width() * 0.45
-                    ]
-                    if labels and ctrls:
-                        l_rect = _global_rect(labels[0], window)
-                        c_rect = _global_rect(ctrls[0], window)
-                        _check_no_pairwise_overlap(
-                            [(f"row_{idx}_label", l_rect), (f"row_{idx}_ctrl", c_rect)],
-                            settings_res.errors,
-                            context=f"Settings row {idx} ",
-                        )
-                    if close_rect is not None and r_rect.intersects(close_rect):
-                        inter = r_rect.intersected(close_rect)
-                        if inter.width() > 2 and inter.height() > 2:
-                            settings_res.errors.append(
-                                f"btn_settings_close overlaps settings_row_{idx}"
-                            )
+                if btn.height() < 44:
+                    settings_user_res.errors.append(
+                        f"SettingsScreen button {btn.objectName()!r} height {btn.height()} < 44px"
+                    )
+                txt = btn.text()
+                if "&" in txt.replace("&&", ""):
+                    settings_user_res.errors.append(
+                        f"SettingsScreen button {btn.objectName()!r} has unescaped '&' mnemonic: {txt!r}"
+                    )
+                disp = txt.replace("&&", "&")
+                if btn.objectName().startswith("settings_action_") and ("..." in disp or "…" in disp):
+                    settings_user_res.errors.append(
+                        f"SettingsScreen ACTION button {btn.objectName()!r} text truncated: {disp!r}"
+                    )
 
-            _check_no_pairwise_overlap(visible_rows, settings_res.errors, context="SettingsModal ")
+        settings_user_res.passed = len(settings_user_res.errors) == 0
+        results.append(settings_user_res)
 
-            if s_close is not None and s_close.isVisible():
-                _click(s_close, wait_ms=100)
+        # ------------------------------------------------------------------
+        # 3b. SettingsScreen (Developer Scope)
+        # ------------------------------------------------------------------
+        if hasattr(window, "unlock_developer_mode"):
+            window.unlock_developer_mode()
+            _pump(80)
+        cat_esp32 = _find_widget(window, "settings_cat_dev_esp32")
+        if cat_esp32 is not None and cat_esp32.isVisible():
+            _click(cat_esp32, wait_ms=100)
 
-        settings_res.passed = len(settings_res.errors) == 0
-        results.append(settings_res)
+        settings_dev_res, _ = _capture_and_check_base(
+            window,
+            "settings_dev_screen",
+            out_dir,
+            required_colors=["#F0F0F0", "#D9D9D9", "#226DAA"],
+            check_ededed_canvas=True,
+        )
+        dev_badge = _find_widget(window, "lbl_dev_mode_badge")
+        if dev_badge is None or not dev_badge.isVisible():
+            settings_dev_res.errors.append("lbl_dev_mode_badge missing or hidden in Developer Mode")
+        else:
+            _check_window_bounds(
+                [("lbl_dev_mode_badge", _global_rect(dev_badge, window))],
+                settings_dev_res.errors,
+            )
+        if s_screen is not None and s_screen.isVisible():
+            for btn in s_screen.findChildren(QAbstractButton):
+                if not btn.isVisible():
+                    continue
+                txt = btn.text()
+                if "&" in txt.replace("&&", ""):
+                    settings_dev_res.errors.append(
+                        f"SettingsScreen dev button {btn.objectName()!r} has unescaped '&' mnemonic: {txt!r}"
+                    )
+                disp = txt.replace("&&", "&")
+                if btn.objectName().startswith("settings_action_") and ("..." in disp or "…" in disp):
+                    settings_dev_res.errors.append(
+                        f"SettingsScreen dev ACTION button {btn.objectName()!r} text truncated: {disp!r}"
+                    )
+        if hasattr(window, "lock_developer_mode"):
+            window.lock_developer_mode()
+            _pump(60)
+        s_back = _find_widget(window, "btn_settings_back")
+        if s_back is not None and s_back.isVisible():
+            _click(s_back, wait_ms=100)
+
+        settings_dev_res.passed = len(settings_dev_res.errors) == 0
+        results.append(settings_dev_res)
 
         # ------------------------------------------------------------------
         # 4. NewPatientDialog (centered, keyboard dismissed)

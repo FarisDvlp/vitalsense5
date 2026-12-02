@@ -48,16 +48,23 @@ def load_contracts() -> SimpleNamespace:
         SensorState=_get("SensorState"),
         AlarmLevel=_get("AlarmLevel"),
         SettingControlType=_get("SettingControlType"),
+        SettingScope=_get("SettingScope"),
+        SettingDefinition=_get("SettingDefinition"),
+        AlarmThresholds=_get("AlarmThresholds"),
+        DiagnosticsSnapshot=_get("DiagnosticsSnapshot"),
         Gender=_get("Gender"),
         VitalSnapshot=_get("VitalSnapshot"),
         WaveformBatch=_get("WaveformBatch"),
         DeviceStatus=_get("DeviceStatus"),
         PatientRecord=_get("PatientRecord"),
-        SettingSlot=_get("SettingSlot"),
         VitalDataPort=_get("VitalDataPort"),
         PatientStorePort=_get("PatientStorePort"),
         SettingsPort=_get("SettingsPort"),
         SessionCommandPort=_get("SessionCommandPort"),
+        HardwareCommandPort=_get("HardwareCommandPort"),
+        DiagnosticsPort=_get("DiagnosticsPort"),
+        SystemControlPort=_get("SystemControlPort"),
+        AlarmAudioPort=_get("AlarmAudioPort"),
     )
 
 
@@ -313,57 +320,31 @@ class FakePatientStore:
 
 
 class FakeSettingsStore:
-    """In-memory SettingsPort test double matching Figma's 8 slots."""
+    """In-memory SettingsPort spy wrapping the canonical VitalSense5 settings registry."""
 
     def __init__(
         self,
         contracts: SimpleNamespace,
-        slots: list[Any] | None = None,
+        definitions: list[Any] | None = None,
     ) -> None:
+        from vitalsense5.adapters import InMemorySettingsStore
+
         self._c = contracts
-        if slots is None:
-            t_toggle = contracts.SettingControlType.TOGGLE
-            t_value = contracts.SettingControlType.VALUE
-            t_drop = contracts.SettingControlType.DROPDOWN
-            self._slots = [
-                contracts.SettingSlot(1, "SETTINGS 1", "SETTINGS 1", t_toggle, False),
-                contracts.SettingSlot(2, "SETTINGS 2", "SETTINGS 2", t_toggle, True),
-                contracts.SettingSlot(3, "SETTINGS 3", "SETTINGS 3", t_value, "000"),
-                contracts.SettingSlot(
-                    4,
-                    "SETTINGS 4",
-                    "SETTINGS 4",
-                    t_drop,
-                    "Option A",
-                    options=["Option A", "Option B", "Option C"],
-                ),
-                contracts.SettingSlot(5, "SETTINGS 5", "SETTINGS 5", t_toggle, False),
-                contracts.SettingSlot(6, "SETTINGS 6", "SETTINGS 6", t_toggle, False),
-                contracts.SettingSlot(7, "SETTINGS 7", "SETTINGS 7", t_toggle, False),
-                contracts.SettingSlot(8, "SETTINGS 8", "SETTINGS 8", t_toggle, False),
-            ]
-        else:
-            self._slots = list(slots)
-        self.update_calls: list[tuple[int, Any]] = []
+        self._inner = InMemorySettingsStore(definitions=definitions)
+        self.update_calls: list[tuple[str, Any]] = []
 
-    def list_settings(self) -> list[Any]:
-        return list(self._slots)
+    def list_settings(self, scope: Any = None) -> list[Any]:
+        return self._inner.list_settings(scope=scope)
 
-    def update_setting(self, slot_index: int, value: bool | str | int | float) -> Any:
-        self.update_calls.append((slot_index, value))
-        for idx, slot in enumerate(self._slots):
-            if slot.slot_index == slot_index:
-                updated = self._c.SettingSlot(
-                    slot.slot_index,
-                    slot.key,
-                    slot.label,
-                    slot.control_type,
-                    value,
-                    list(slot.options),
-                )
-                self._slots[idx] = updated
-                return updated
-        raise KeyError(f"Unknown setting slot_index: {slot_index}")
+    def get_value(self, key: str) -> Any:
+        return self._inner.get_value(key)
+
+    def update_setting(self, key: str, value: bool | str | int | float) -> Any:
+        self.update_calls.append((key, value))
+        return self._inner.update_setting(key, value)
+
+    def reset_defaults(self) -> list[Any]:
+        return self._inner.reset_defaults()
 
 
 class FakeSessionCommandHandler:
@@ -416,9 +397,19 @@ def qapp() -> Any:
     return app
 
 
+@pytest.fixture(autouse=True)
+def _restore_qapp_stylesheet(qapp: Any) -> Any:
+    """Prevent create_app() QApplication stylesheet mutations from leaking into unit tests."""
+    prev_qss = qapp.styleSheet() if hasattr(qapp, "styleSheet") else ""
+    yield
+    if hasattr(qapp, "setStyleSheet"):
+        qapp.setStyleSheet(prev_qss)
+
+
 @pytest.fixture
 def make_app(qapp: Any) -> Callable[..., AppHarness]:
     """Factory fixture creating an isolated MainWindow with injected test doubles."""
+    prev_qss = qapp.styleSheet() if hasattr(qapp, "styleSheet") else ""
     created_windows: list[Any] = []
     created_ports: list[FakeVitalDataPort] = []
 
@@ -427,6 +418,7 @@ def make_app(qapp: Any) -> Callable[..., AppHarness]:
         patients: list[Any] | None = None,
         settings: list[Any] | None = None,
         kiosk: bool = False,
+        dev_mode: bool = False,
         active_patient_id: str | None = None,
         patient_count: int | None = None,
     ) -> AppHarness:
@@ -449,7 +441,7 @@ def make_app(qapp: Any) -> Callable[..., AppHarness]:
         patient_store = FakePatientStore(
             contracts, patients=patients, active_id=active_patient_id
         )
-        settings_store = FakeSettingsStore(contracts, slots=settings)
+        settings_store = FakeSettingsStore(contracts, definitions=settings)
         command_handler = FakeSessionCommandHandler()
 
         win = main_mod.create_app(
@@ -457,6 +449,7 @@ def make_app(qapp: Any) -> Callable[..., AppHarness]:
             patient_store=patient_store,
             settings_store=settings_store,
             command_handler=command_handler,
+            dev_mode=dev_mode,
             kiosk=kiosk,
         )
         win.show()
@@ -490,6 +483,8 @@ def make_app(qapp: Any) -> Callable[..., AppHarness]:
             top.deleteLater()
         except RuntimeError:
             pass
+    if hasattr(qapp, "setStyleSheet"):
+        qapp.setStyleSheet(prev_qss)
     qapp.processEvents()
 
 

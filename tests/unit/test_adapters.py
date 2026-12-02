@@ -15,26 +15,36 @@ from vitalsense5.adapters import (
     PATIENT_BOUNDS,
     SIMULATION_PROFILES,
     VITAL_ALARM_KEYS,
+    DesktopMockSystemControl,
     InMemoryPatientStore,
     InMemorySettingsStore,
+    JsonSettingsStore,
     MockSessionCommandHandler,
     MockVitalDataAdapter,
+    NoOpAlarmAudio,
     compute_vital_alarms,
     synthesize_ppg_sample,
+    thresholds_from_settings,
 )
 from vitalsense5.contracts import (
+    AlarmAudioPort,
     AlarmLevel,
+    AlarmThresholds,
     CloudState,
     ConnectionState,
     DeviceStatus,
+    DiagnosticsPort,
+    DiagnosticsSnapshot,
     PatientRecord,
     PatientStorePort,
     SensorState,
     SessionCommandPort,
     SettingControlType,
-    SettingSlot,
+    SettingDefinition,
+    SettingScope,
     SettingsPort,
     SimulationControlPort,
+    SystemControlPort,
     VitalDataPort,
     VitalSnapshot,
     WaveformBatch,
@@ -87,9 +97,12 @@ def test_protocol_conformance_and_simulation_port_separation() -> None:
 
     assert isinstance(vital_adapter, VitalDataPort)
     assert isinstance(vital_adapter, SimulationControlPort)
+    assert isinstance(vital_adapter, DiagnosticsPort)
     assert isinstance(patient_store, PatientStorePort)
     assert isinstance(settings_store, SettingsPort)
     assert isinstance(command_handler, SessionCommandPort)
+    assert isinstance(DesktopMockSystemControl(), SystemControlPort)
+    assert isinstance(NoOpAlarmAudio(), AlarmAudioPort)
 
     class ProductionVitalStub:
         def start(self) -> None:
@@ -117,7 +130,15 @@ def test_enums_and_dto_positional_construction_and_immutability() -> None:
     assert {m.name for m in CloudState} == {"ONLINE", "OFFLINE", "SYNCING", "ERROR"}
     assert {m.name for m in SensorState} == {"OK", "FINGER_OFF", "POOR_SIGNAL", "CALIBRATING"}
     assert {m.name for m in AlarmLevel} == {"NORMAL", "WARNING", "CRITICAL"}
-    assert {m.name for m in SettingControlType} == {"TOGGLE", "VALUE", "DROPDOWN"}
+    assert {m.name for m in SettingControlType} == {
+        "TOGGLE",
+        "VALUE",
+        "DROPDOWN",
+        "STEPPER",
+        "ACTION",
+        "READONLY",
+    }
+    assert {m.name for m in SettingScope} == {"USER", "DEVELOPER"}
 
     patient = PatientRecord("p-1", "Patient Number 1", 34, 170, 68)
     assert patient.patient_id == "p-1"
@@ -126,26 +147,18 @@ def test_enums_and_dto_positional_construction_and_immutability() -> None:
     assert patient.height_cm == 170
     assert patient.weight_kg == 68
 
-    slot_default_opts = SettingSlot(1, "SETTINGS 1", "SETTINGS 1", SettingControlType.TOGGLE, False)
-    slot_kw_opts = SettingSlot(
-        4,
-        "SETTINGS 4",
-        "SETTINGS 4",
-        SettingControlType.DROPDOWN,
-        "Option A",
-        options=["Option A", "Option B"],
+    defn_default = SettingDefinition(
+        key="sensor.mode",
+        category="user.sensor",
+        label="Sensor Input Mode",
+        scope=SettingScope.USER,
+        control_type=SettingControlType.DROPDOWN,
+        value="Auto",
+        default="Auto",
+        options=("Auto", "Finger Clip", "On-Board"),
     )
-    slot_pos_opts = SettingSlot(
-        4,
-        "SETTINGS 4",
-        "SETTINGS 4",
-        SettingControlType.DROPDOWN,
-        "Option B",
-        ["Option A", "Option B"],
-    )
-    assert slot_default_opts.options == []
-    assert slot_kw_opts.options == ["Option A", "Option B"]
-    assert slot_pos_opts.value == "Option B"
+    assert defn_default.options == ("Auto", "Finger Clip", "On-Board")
+    assert defn_default.value == "Auto"
 
     snapshot = VitalSnapshot()
     assert snapshot.prv_rmssd_ms is None
@@ -166,7 +179,7 @@ def test_enums_and_dto_positional_construction_and_immutability() -> None:
     with pytest.raises(FrozenInstanceError):
         patient.name = "Changed"  # type: ignore[misc]
     with pytest.raises(FrozenInstanceError):
-        slot_default_opts.value = True  # type: ignore[misc]
+        defn_default.value = "On-Board"  # type: ignore[misc]
     with pytest.raises(FrozenInstanceError):
         snapshot.bpm = 80  # type: ignore[misc]
     with pytest.raises(FrozenInstanceError):
@@ -452,59 +465,65 @@ def test_in_memory_patient_store_rejects_invalid_fields(
 
 def test_in_memory_settings_store_defaults_updates_and_errors() -> None:
     store = InMemorySettingsStore()
-    slots = store.list_settings()
-    assert len(slots) == 8
-    assert [s.slot_index for s in slots] == list(range(1, 9))
-    assert [s.key for s in slots] == [f"SETTINGS {i}" for i in range(1, 9)]
+    all_defs = store.list_settings()
+    user_defs = store.list_settings(scope=SettingScope.USER)
+    dev_defs = store.list_settings(scope=SettingScope.DEVELOPER)
+    assert len(all_defs) == len(user_defs) + len(dev_defs)
+    assert len(user_defs) >= 12
+    assert len(dev_defs) >= 15
 
-    assert slots[0].control_type == SettingControlType.TOGGLE and slots[0].value is False
-    assert slots[1].control_type == SettingControlType.TOGGLE and slots[1].value is True
-    assert slots[2].control_type == SettingControlType.VALUE and slots[2].value == "000"
-    assert slots[3].control_type == SettingControlType.DROPDOWN
-    assert slots[3].value == "Option A"
-    assert slots[3].options == ["Option A", "Option B", "Option C"]
-    for idx in range(4, 8):
-        assert slots[idx].control_type == SettingControlType.TOGGLE and slots[idx].value is False
+    assert store.get_value("sensor.mode") == "Auto"
+    assert store.get_value("alarms.visual_enabled") is True
+    assert store.get_value("alarms.profile") == "Adult"
+    assert store.get_value("alarms.spo2_critical_low") == 90
+    assert store.get_value("display.brightness_pct") == 100
+    assert store.get_value("dev.pin_enabled") is False
+    assert store.get_value("dev.pin_code") == "5555"
 
-    # Mutating returned options list must not affect store state
-    slots[3].options.append("Tampered")
-    assert store.list_settings()[3].options == ["Option A", "Option B", "Option C"]
+    # Update toggle, dropdown, stepper, value
+    assert store.update_setting("alarms.visual_enabled", False).value is False
+    assert store.update_setting("sensor.mode", "Finger Clip").value == "Finger Clip"
+    assert store.update_setting("display.brightness_pct", 60).value == 60
+    assert store.update_setting("dev.pin_code", "1234").value == "1234"
 
-    updated_toggle = store.update_setting(1, True)
-    assert updated_toggle.value is True
-    updated_val = store.update_setting(3, " 125 ")
-    assert updated_val.value == "125"
-    updated_drop = store.update_setting(4, "Option C")
-    assert updated_drop.value == "Option C"
+    # Profile preset synchronization: Pediatric populates thresholds; manual tweak flips to Custom
+    store.update_setting("alarms.profile", "Pediatric")
+    assert store.get_value("alarms.spo2_critical_low") == 92
+    assert store.get_value("alarms.bp_sys_high") == 130
+    assert store.get_value("alarms.rr_high") == 40
+    assert thresholds_from_settings(store).bp_sys_crit_high == 130
 
-    persisted = {s.slot_index: s for s in store.list_settings()}
-    assert persisted[1].value is True
-    assert persisted[3].value == "125"
-    assert persisted[4].value == "Option C"
+    store.update_setting("alarms.spo2_critical_low", 88)
+    assert store.get_value("alarms.profile") == "Custom"
+    custom_th = thresholds_from_settings(store)
+    assert custom_th.spo2_crit_low == 88.0
+    assert custom_th.spo2_warn_low == 93.0
 
-    with pytest.raises(KeyError):
-        store.update_setting(0, True)
-    with pytest.raises(KeyError):
-        store.update_setting(9, True)
-    with pytest.raises(KeyError):
-        store.update_setting(True, True)
-    with pytest.raises(KeyError):
-        store.update_setting(False, True)
-    with pytest.raises(KeyError):
-        store.update_setting(1.0, True)  # type: ignore[arg-type]
-    with pytest.raises(KeyError):
-        store.update_setting("1", True)  # type: ignore[arg-type]
+    # Reset defaults restores everything
+    store.reset_defaults()
+    assert store.get_value("sensor.mode") == "Auto"
+    assert store.get_value("alarms.profile") == "Adult"
+    assert store.get_value("dev.pin_code") == "5555"
 
+    # Validation errors
+    with pytest.raises(KeyError):
+        store.update_setting("unknown.key", True)
     with pytest.raises(ValueError):
-        store.update_setting(1, "true")
+        store.update_setting("alarms.visual_enabled", "true")
     with pytest.raises(ValueError):
-        store.update_setting(3, True)
+        store.update_setting("sensor.mode", "InvalidSensor")
     with pytest.raises(ValueError):
-        store.update_setting(3, "   ")
+        store.update_setting("display.brightness_pct", 5)  # below min 20
     with pytest.raises(ValueError):
-        store.update_setting(4, "Invalid Option")
+        store.update_setting("display.brightness_pct", 150)  # above max 100
     with pytest.raises(ValueError):
-        store.update_setting(4, False)
+        store.update_setting("dev.pin_code", "12ab")
+    with pytest.raises(ValueError):
+        store.update_setting("dev.pin_code", "123")
+    with pytest.raises(ValueError):
+        store.update_setting("power.shutdown", True)  # ACTION is immutable
+    with pytest.raises(ValueError):
+        store.update_setting("sensor.active_status", "Mock")  # READONLY is immutable
 
 
 def test_mock_session_command_handler_save_and_record() -> None:
@@ -558,12 +577,33 @@ def test_in_memory_patient_store_explicit_active_id_and_seq_collision_skip() -> 
 
 def test_in_memory_settings_store_numeric_and_invalid_value_types() -> None:
     store = InMemorySettingsStore()
-    assert store.update_setting(3, 42).value == 42
-    assert store.update_setting(3, 3.5).value == 3.5
+    assert store.update_setting("pipeline.heartbeat_timeout_s", 3.5).value == 3.5
+    assert store.update_setting("hw.led_red_pa", 64).value == 64
 
     for bad_val in (float("nan"), float("inf"), float("-inf"), True, ["bad"]):
         with pytest.raises(ValueError):
-            store.update_setting(3, bad_val)  # type: ignore[arg-type]
+            store.update_setting("pipeline.heartbeat_timeout_s", bad_val)  # type: ignore[arg-type]
+
+
+def test_json_settings_store_atomic_persistence_and_corrupt_recovery(tmp_path: Path) -> None:
+    cfg = tmp_path / "settings.json"
+    store1 = JsonSettingsStore(path=cfg)
+    store1.update_setting("sensor.mode", "On-Board")
+    store1.update_setting("display.brightness_pct", 70)
+    store1.update_setting("hw.led_red_pa", 48)
+    assert cfg.is_file()
+
+    # Reload in fresh instance
+    store2 = JsonSettingsStore(path=cfg)
+    assert store2.get_value("sensor.mode") == "On-Board"
+    assert store2.get_value("display.brightness_pct") == 70
+    assert store2.get_value("hw.led_red_pa") == 48
+
+    # Corrupt file recovery backs up to .corrupt and resets cleanly to defaults
+    cfg.write_text("{corrupt json!!!", encoding="utf-8")
+    store3 = JsonSettingsStore(path=cfg)
+    assert store3.get_value("sensor.mode") == "Auto"
+    assert (tmp_path / "settings.json.corrupt").is_file()
 
 
 def test_in_memory_patient_store_gender_and_delete_fallback() -> None:

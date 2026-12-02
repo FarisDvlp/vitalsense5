@@ -62,6 +62,7 @@ class PPGEdgePipeline:
         """
         self.fs = float(fs)
         self.use_pure_python = bool(use_pure_python)
+        self.sqi_gate_enabled: bool = True
         self.rr_estimator = RREstimator(fs=self.fs)
         self.prv_estimator = PRVEstimator(fs=self.fs)
         self.bp_estimator = BPEstimator(
@@ -213,7 +214,7 @@ class PPGEdgePipeline:
             "status": str(sqi_res.status),
         }
 
-        if not sqi_res.is_valid:
+        if self.sqi_gate_enabled and not sqi_res.is_valid:
             return _reject(f"SQI_REJECTED: {sqi_res.status}", sqi_dict=sqi_dict)
 
         # 3. Single-Pass Signal Preprocessing
@@ -237,8 +238,9 @@ class PPGEdgePipeline:
         total_latency_ms = float((time.perf_counter() - t0) * 1000.0)
 
         # Determine overall validity
+        sqi_ok = sqi_res.is_valid if self.sqi_gate_enabled else True
         overall_valid = bool(
-            sqi_res.is_valid
+            sqi_ok
             and res_rr.get("is_valid", False)
             and res_prv.get("is_valid", False)
             and res_bp.get("is_valid", False)

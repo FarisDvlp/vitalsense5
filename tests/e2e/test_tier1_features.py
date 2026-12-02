@@ -264,10 +264,10 @@ def test_f3_patient_button_navigates_to_patient_screen(harness: h.AppHarness) ->
     assert not main_screen.isVisible()
 
 
-def test_f3_settings_button_opens_settings_modal(harness: h.AppHarness) -> None:
+def test_f3_settings_button_opens_settings_screen(harness: h.AppHarness) -> None:
     h.click_widget(h.find_widget(harness.window, "btn_settings"))
-    modal = h.find_overlay(harness, "settings_modal", require_visible=True)
-    assert modal is not None and modal.isVisible()
+    screen = h.find_widget(harness.window, "settings_screen")
+    assert screen is not None and screen.isVisible()
 
 
 def test_f3_record_button_shows_recording_state_and_timer(harness: h.AppHarness) -> None:
@@ -510,51 +510,53 @@ def test_f5_modal_geometry_and_button_colors_match_figma(harness: h.AppHarness) 
 # ===========================================================================
 
 
-def test_f6_settings_modal_displays_all_8_slots(harness: h.AppHarness) -> None:
+def test_f6_settings_screen_displays_user_categories(harness: h.AppHarness) -> None:
     h.click_widget(h.find_widget(harness.window, "btn_settings"))
-    modal = h.find_overlay(harness, "settings_modal", require_visible=True)
-    assert modal is not None
+    screen = h.find_widget(harness.window, "settings_screen")
+    assert screen is not None and screen.isVisible()
+    assert screen.width() == 1280 and screen.height() == 720
 
-    card = h.find_modal_card(modal, 669, 437)
-    assert abs(card.width() - 669) <= 24
-    assert abs(card.height() - 437) <= 24
-
-    scroll = h.find_widget(modal, "settings_scroll_area")
-    for idx in range(1, 9):
-        row = h.find_widget(scroll, f"settings_row_{idx}")
-        assert f"SETTINGS {idx}" in h.joined_text(row)
+    for cat_id in ("user_sensor", "user_alarms", "user_waveform", "user_display_power"):
+        cat_btn = h.find_widget(screen, f"settings_cat_{cat_id}")
+        assert cat_btn is not None and cat_btn.isVisible()
 
 
-def test_f6_settings_toggle_off_to_on_updates_store_and_color(harness: h.AppHarness) -> None:
+def test_f6_settings_toggle_on_to_off_and_back_updates_store_and_color(harness: h.AppHarness) -> None:
     h.click_widget(h.find_widget(harness.window, "btn_settings"))
-    modal = h.find_overlay(harness, "settings_modal", require_visible=True)
-    row1 = h.find_widget(modal, "settings_row_1")
-    ctrl = h.find_settings_row_control(row1)
-    h.click_widget(ctrl)
+    screen = h.find_widget(harness.window, "settings_screen")
+    h.click_widget(h.find_widget(screen, "settings_cat_user_alarms"))
+    row = h.find_widget(screen, "settings_row_alarms_visual_enabled")
+    toggle = h.find_widget(row, "settings_toggle_alarms_visual_enabled")
+    h.click_widget(toggle)
 
-    assert (1, True) in harness.settings_store.update_calls
-    assert "ON" in h.joined_text(row1).upper()
-    assert h.region_has_color(row1, "#90FF93", tolerance=22, min_pixels=15)
+    assert ("alarms.visual_enabled", False) in harness.settings_store.update_calls
+    assert "OFF" in toggle.text().upper()
+    assert h.region_has_color(row, "#FF6161", tolerance=22, min_pixels=15)
+
+    h.click_widget(toggle)
+    assert ("alarms.visual_enabled", True) in harness.settings_store.update_calls
+    assert "ON" in toggle.text().upper()
+    assert h.region_has_color(row, "#90FF93", tolerance=22, min_pixels=15)
 
 
-def test_f6_settings_toggle_on_to_off_updates_store_and_color(harness: h.AppHarness) -> None:
+def test_f6_settings_stepper_updates_store_and_profile(harness: h.AppHarness) -> None:
     h.click_widget(h.find_widget(harness.window, "btn_settings"))
-    modal = h.find_overlay(harness, "settings_modal", require_visible=True)
-    row2 = h.find_widget(modal, "settings_row_2")
-    ctrl = h.find_settings_row_control(row2)
-    h.click_widget(ctrl)
+    screen = h.find_widget(harness.window, "settings_screen")
+    h.click_widget(h.find_widget(screen, "settings_cat_user_alarms"))
+    plus_btn = h.find_widget(screen, "settings_step_plus_alarms_spo2_critical_low")
+    h.click_widget(plus_btn)
 
-    assert (2, False) in harness.settings_store.update_calls
-    assert "OFF" in h.joined_text(row2).upper()
-    assert h.region_has_color(row2, "#FF6161", tolerance=22, min_pixels=15)
+    assert ("alarms.spo2_critical_low", 91) in harness.settings_store.update_calls
+    assert harness.settings_store.get_value("alarms.profile") == "Custom"
 
 
-def test_f6_settings_value_slot_updates_via_numpad(harness: h.AppHarness) -> None:
+def test_f6_settings_value_pin_updates_via_numpad(harness: h.AppHarness) -> None:
+    harness.window.unlock_developer_mode()
     h.click_widget(h.find_widget(harness.window, "btn_settings"))
-    modal = h.find_overlay(harness, "settings_modal", require_visible=True)
-    row3 = h.find_widget(modal, "settings_row_3")
-    ctrl = h.find_settings_row_control(row3)
-    h.click_widget(ctrl)
+    screen = h.find_widget(harness.window, "settings_screen")
+    h.click_widget(h.find_widget(screen, "settings_cat_dev_commissioning"))
+    edit = h.find_widget(screen, "settings_value_dev_pin_code")
+    h.click_widget(edit)
     h.pump_events(60)
 
     kb = h.find_overlay(harness, "virtual_keyboard_overlay", require_visible=True)
@@ -562,29 +564,32 @@ def test_f6_settings_value_slot_updates_via_numpad(harness: h.AppHarness) -> Non
     assert h.keyboard_mode(kb) == "numpad"
     for _ in range(4):
         h.tap_keyboard_key(kb, "BACKSPACE")
-    h.type_via_keyboard(harness, "125", press_done=True)
+    h.type_via_keyboard(harness, "2468", press_done=True)
     h.pump_events(60)
 
-    assert any(slot == 3 and str(val) == "125" for slot, val in harness.settings_store.update_calls)
-    assert "125" in h.joined_text(row3)
+    assert any(key == "dev.pin_code" and str(val) == "2468" for key, val in harness.settings_store.update_calls)
+    assert edit.text() == "2468"
 
 
-def test_f6_settings_dropdown_slot_selects_option(harness: h.AppHarness) -> None:
+def test_f6_settings_dropdown_selects_option(harness: h.AppHarness) -> None:
     h.click_widget(h.find_widget(harness.window, "btn_settings"))
-    modal = h.find_overlay(harness, "settings_modal", require_visible=True)
-    row4 = h.find_widget(modal, "settings_row_4")
-    h.select_settings_dropdown(harness, row4, "Option B")
+    screen = h.find_widget(harness.window, "settings_screen")
+    dd = h.find_widget(screen, "settings_dropdown_sensor_mode")
+    h.click_widget(dd)
+    opt = h.find_widget(screen, "settings_dropdown_opt_sensor_mode_1")
+    h.click_widget(opt)
 
-    assert any(slot == 4 and val == "Option B" for slot, val in harness.settings_store.update_calls)
-    assert "Option B" in h.joined_text(row4)
+    assert any(key == "sensor.mode" and val == "Finger Clip" for key, val in harness.settings_store.update_calls)
+    assert dd.text() == "Finger Clip"
 
 
-def test_f6_settings_close_button_dismisses_modal(harness: h.AppHarness) -> None:
+def test_f6_settings_back_button_returns_to_main_screen(harness: h.AppHarness) -> None:
     h.click_widget(h.find_widget(harness.window, "btn_settings"))
-    modal = h.find_overlay(harness, "settings_modal", require_visible=True)
-    assert modal is not None
-    h.click_widget(h.find_widget(modal, "btn_settings_close"))
-    assert h.find_overlay(harness, "settings_modal", require_visible=True) is None
+    screen = h.find_widget(harness.window, "settings_screen")
+    assert screen.isVisible()
+    h.click_widget(h.find_widget(screen, "btn_settings_back"))
+    assert not screen.isVisible()
+    assert h.find_widget(harness.window, "main_screen").isVisible()
 
     h.click_widget(h.find_widget(harness.window, "btn_patient"))
     assert h.find_widget(harness.window, "patient_screen").isVisible()
@@ -701,24 +706,26 @@ def test_f8_patient_list_drag_does_not_mis_select_card(make_app: object) -> None
     assert ah.patient_store.get_active_patient().patient_id == initial_active
 
 
-def test_f8_settings_modal_drag_scrolls_to_row_8(harness: h.AppHarness) -> None:
+def test_f8_settings_screen_drag_scrolls_detail_rows(harness: h.AppHarness) -> None:
+    harness.window.unlock_developer_mode()
     h.click_widget(h.find_widget(harness.window, "btn_settings"))
-    modal = h.find_overlay(harness, "settings_modal", require_visible=True)
-    assert modal is not None
-    scroll = h.find_widget(modal, "settings_scroll_area")
-    row8 = h.find_widget(scroll, "settings_row_8")
+    screen = h.find_widget(harness.window, "settings_screen")
+    h.click_widget(h.find_widget(screen, "settings_cat_dev_commissioning"))
+    scroll = h.find_widget(screen, "settings_detail_scroll")
+    last_row = h.find_widget(scroll, "settings_row_dev_factory_reset")
 
-    h.scroll_into_view_via_drag(scroll, row8)
+    h.scroll_into_view_via_drag(scroll, last_row)
     vp = scroll.viewport()
-    center_in_vp = row8.mapTo(vp, row8.rect().center())
+    center_in_vp = last_row.mapTo(vp, last_row.rect().center())
     assert 0 <= center_in_vp.y() <= vp.height()
 
 
-def test_f8_settings_modal_drag_does_not_toggle_rows(harness: h.AppHarness) -> None:
+def test_f8_settings_screen_drag_does_not_toggle_rows(harness: h.AppHarness) -> None:
     h.click_widget(h.find_widget(harness.window, "btn_settings"))
-    modal = h.find_overlay(harness, "settings_modal", require_visible=True)
-    assert modal is not None
-    scroll = h.find_widget(modal, "settings_scroll_area")
+    screen = h.find_widget(harness.window, "settings_screen")
+    h.click_widget(h.find_widget(screen, "settings_cat_user_alarms"))
+    harness.settings_store.update_calls.clear()
+    scroll = h.find_widget(screen, "settings_detail_scroll")
 
     h.touch_drag(scroll, dy_px=-150, start_ratio=(0.82, 0.25))
     assert harness.settings_store.update_calls == []
@@ -769,9 +776,12 @@ def test_f9_cli_help_documents_expected_flags() -> None:
         assert flag in proc.stdout, f"CLI --help missing {flag}"
 
 
-def test_f9_cli_main_windowed_launches_and_exits_cleanly(qapp: object) -> None:
+def test_f9_cli_main_windowed_launches_and_exits_cleanly(
+    qapp: object, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from PyQt6.QtCore import QTimer
 
+    monkeypatch.setenv("VITALSENSE5_SETTINGS_PATH", str(tmp_path / "settings.json"))
     main_mod = h.load_main_module()
     QTimer.singleShot(120, qapp.quit)
     rc = main_mod.main(["--windowed", "--mock", "--tick-ms", "20"])

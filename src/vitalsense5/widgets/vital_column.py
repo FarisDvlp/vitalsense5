@@ -134,6 +134,8 @@ class VitalColumnWidget(QFrame):
         self._letter_spacing_px = letter_spacing_px
         self._show_bpm = show_bpm
         self._alarm = AlarmLevel.NORMAL
+        self._raw_alarm = AlarmLevel.NORMAL
+        self._visual_alarms_enabled = True
 
         self.setObjectName(object_name)
         self.setFixedSize(width_px, height_px)
@@ -190,6 +192,15 @@ class VitalColumnWidget(QFrame):
         _apply_column_alarm_qss(self, AlarmLevel.NORMAL)
         self._layout_value_and_unit("--")
 
+    def set_visual_alarms_enabled(self, enabled: bool) -> None:
+        self._visual_alarms_enabled = bool(enabled)
+        effective = self._raw_alarm if self._visual_alarms_enabled else AlarmLevel.NORMAL
+        self._alarm = effective
+        _apply_column_alarm_qss(self, effective)
+        self.lbl_value.setStyleSheet(
+            f"color: {_alarm_value_fg(effective)}; background: transparent;"
+        )
+
     def set_value(
         self,
         value: float | int | None,
@@ -200,7 +211,7 @@ class VitalColumnWidget(QFrame):
     ) -> None:
         if stale or not _is_finite_number(value):
             text = "--"
-            effective_alarm = AlarmLevel.NORMAL
+            raw_alarm = AlarmLevel.NORMAL
         else:
             numeric = float(value)  # type: ignore[arg-type]
             if self.vital_key == "PI":
@@ -210,8 +221,10 @@ class VitalColumnWidget(QFrame):
                     text = f"{numeric:.1f}"
             else:
                 text = f"{round(numeric)}"
-            effective_alarm = alarm
+            raw_alarm = alarm
 
+        self._raw_alarm = raw_alarm
+        effective_alarm = raw_alarm if self._visual_alarms_enabled else AlarmLevel.NORMAL
         self._alarm = effective_alarm
         _apply_column_alarm_qss(self, effective_alarm)
         self.lbl_value.setStyleSheet(
@@ -297,6 +310,8 @@ class BPColumnWidget(QFrame):
         self.vital_key = "BP"
         self._accent_color = accent_color
         self._alarm = AlarmLevel.NORMAL
+        self._raw_alarm = AlarmLevel.NORMAL
+        self._visual_alarms_enabled = True
 
         self.setObjectName(object_name)
         self.setFixedSize(width_px, height_px)
@@ -386,6 +401,15 @@ class BPColumnWidget(QFrame):
 
         _apply_column_alarm_qss(self, AlarmLevel.NORMAL)
 
+    def set_visual_alarms_enabled(self, enabled: bool) -> None:
+        self._visual_alarms_enabled = bool(enabled)
+        effective = self._raw_alarm if self._visual_alarms_enabled else AlarmLevel.NORMAL
+        self._alarm = effective
+        _apply_column_alarm_qss(self, effective)
+        fg = _alarm_value_fg(effective)
+        self.lbl_sys_value.setStyleSheet(f"color: {fg}; background: transparent;")
+        self.lbl_dia_value.setStyleSheet(f"color: {fg}; background: transparent;")
+
     def set_bp(
         self,
         sys_mmhg: int | float | None,
@@ -397,12 +421,14 @@ class BPColumnWidget(QFrame):
         if stale or not _is_finite_number(sys_mmhg) or not _is_finite_number(dia_mmhg):
             sys_txt = "--"
             dia_txt = "--"
-            effective_alarm = AlarmLevel.NORMAL
+            raw_alarm = AlarmLevel.NORMAL
         else:
             sys_txt = str(int(float(sys_mmhg)))  # type: ignore[arg-type]
             dia_txt = str(int(float(dia_mmhg)))  # type: ignore[arg-type]
-            effective_alarm = alarm
+            raw_alarm = alarm
 
+        self._raw_alarm = raw_alarm
+        effective_alarm = raw_alarm if self._visual_alarms_enabled else AlarmLevel.NORMAL
         self._alarm = effective_alarm
         _apply_column_alarm_qss(self, effective_alarm)
         fg = _alarm_value_fg(effective_alarm)

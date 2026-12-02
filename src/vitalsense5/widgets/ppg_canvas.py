@@ -60,6 +60,9 @@ class PPGCanvasWidget(QWidget):
         self._device_status = DeviceStatus()
         self._suppress_trace = False
         self._overlay_mode: str = "none"
+        self._show_grid: bool = True
+        self._gain_mode: str = "Auto"
+        self._gain_multiplier: float = 1.0
 
         self.lbl_ppg_overlay = QLabel("", self)
         self.lbl_ppg_overlay.setObjectName("lbl_ppg_overlay")
@@ -79,6 +82,59 @@ class PPGCanvasWidget(QWidget):
     @property
     def sweep_index(self) -> int:
         return self._write_idx
+
+    @property
+    def window_seconds(self) -> float:
+        return self._window_seconds
+
+    @property
+    def show_grid(self) -> bool:
+        return self._show_grid
+
+    @property
+    def gain_mode(self) -> str:
+        return self._gain_mode
+
+    @property
+    def gain_multiplier(self) -> float:
+        return self._gain_multiplier
+
+    def set_sweep_window(self, seconds: float) -> None:
+        """Resize the ring buffer for a new sweep window duration (e.g. 5s, 10s, 15s)."""
+        new_win = max(1.0, float(seconds))
+        if abs(new_win - self._window_seconds) < 1e-6:
+            return
+        self._window_seconds = new_win
+        self._max_samples = max(16, int(round(self._sample_rate_hz * self._window_seconds)))
+        ratio = self._gap_seconds / self._window_seconds
+        self._gap_samples = max(0, min(self._max_samples - 1, int(round(self._max_samples * ratio))))
+        self._reset_sweep_buffer()
+        self._clear_on_next_sample = False
+        self.update()
+
+    def set_show_grid(self, enabled: bool) -> None:
+        """Toggle 0.5 s vertical and horizontal reference grid lines."""
+        flag = bool(enabled)
+        if self._show_grid != flag:
+            self._show_grid = flag
+            self.update()
+
+    def set_gain_mode(self, mode: str) -> None:
+        """Set amplitude gain mode ('Auto', '0.5x', '1.0x', '1.5x', '2.0x')."""
+        cleaned = str(mode).strip()
+        gain_map = {
+            "Auto": 1.0,
+            "0.5x": 0.5,
+            "1.0x": 1.0,
+            "1.5x": 1.5,
+            "2.0x": 2.0,
+        }
+        mult = gain_map.get(cleaned)
+        if mult is None:
+            return
+        self._gain_mode = cleaned
+        self._gain_multiplier = mult
+        self.update()
 
     def _reset_sweep_buffer(self) -> None:
         self._slots = [None] * self._max_samples
@@ -245,21 +301,22 @@ class PPGCanvasWidget(QWidget):
         painter.fillRect(inner, QColor(COLORS.PPG_BG))
 
         # 3. 2px #C9C9C9 grid (0.5s horizontal intervals across window_seconds)
-        grid_pen = QPen(QColor(COLORS.PPG_GRID), BORDERS.PPG_GRID_LINE_WIDTH)
-        painter.setPen(grid_pen)
+        if self._show_grid:
+            grid_pen = QPen(QColor(COLORS.PPG_GRID), BORDERS.PPG_GRID_LINE_WIDTH)
+            painter.setPen(grid_pen)
 
-        grid_cols = max(1, int(round(self._window_seconds / 0.5)))
-        col_step = float(inner.width()) / float(grid_cols)
-        for col in range(1, grid_cols):
-            xi = int(round(float(inner.left()) + col * col_step))
-            if xi < inner.right():
-                painter.drawLine(xi, inner.top(), xi, inner.bottom())
+            grid_cols = max(1, int(round(self._window_seconds / 0.5)))
+            col_step = float(inner.width()) / float(grid_cols)
+            for col in range(1, grid_cols):
+                xi = int(round(float(inner.left()) + col * col_step))
+                if xi < inner.right():
+                    painter.drawLine(xi, inner.top(), xi, inner.bottom())
 
-        y_pos = float(inner.top()) + float(LAYOUT.PPG_GRID_V_SPACING)
-        while y_pos < float(inner.bottom()):
-            yi = int(round(y_pos))
-            painter.drawLine(inner.left(), yi, inner.right(), yi)
-            y_pos += float(LAYOUT.PPG_GRID_V_SPACING)
+            y_pos = float(inner.top()) + float(LAYOUT.PPG_GRID_V_SPACING)
+            while y_pos < float(inner.bottom()):
+                yi = int(round(y_pos))
+                painter.drawLine(inner.left(), yi, inner.right(), yi)
+                y_pos += float(LAYOUT.PPG_GRID_V_SPACING)
 
         # 4. 2px #313131 antialiased ICU-sweep PPG waveform trace + 0.25s blank erase gap
         if not self._suppress_trace and self._last_written_idx is not None:
@@ -279,7 +336,8 @@ class PPGCanvasWidget(QWidget):
 
             def _point_at(idx: int) -> QPointF:
                 raw_val = self._slots[idx]
-                val = 0.0 if raw_val is None else max(-1.0, min(1.0, raw_val))
+                scaled = 0.0 if raw_val is None else raw_val * self._gain_multiplier
+                val = max(-1.0, min(1.0, scaled))
                 px = left_x + idx * step_x
                 py = max(min_y, min(max_y, mid_y - val * amp_y))
                 return QPointF(px, py)
