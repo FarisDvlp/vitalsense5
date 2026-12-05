@@ -8,9 +8,10 @@ detrending, 60-second window segmentation, and post-SQI Z-score normalization.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 import numpy as np
 import scipy.signal
+import scipy.stats
 
 
 @dataclass(frozen=True)
@@ -227,16 +228,49 @@ def zscore_normalize(
 normalize_zscore = zscore_normalize
 
 
+def orient_ppg_polarity(
+    raw_signal: np.ndarray,
+    filtered_signal: Optional[np.ndarray] = None,
+    fs: float = 200.0,
+    min_abs_skewness: float = 0.05,
+) -> Tuple[np.ndarray, np.ndarray, bool]:
+    """Auto-orient inverted optical PPG signals (e.g. raw MAX30102 absorption counts).
+
+    Raw MAX30102 photodiode counts drop during systolic blood-volume surges, yielding
+    negative skewness. When ``skewness(filtered) < -min_abs_skewness``, reflects
+    ``raw_signal`` around its DC mean (preserving positive DC for PI/SpO2) and negates
+    ``filtered_signal`` so systolic crests are positive.
+    """
+    raw = np.asarray(raw_signal, dtype=np.float64)
+    filt = (
+        apply_bandpass_filter(raw, lowcut=0.5, highcut=8.0, fs=fs, order=4)
+        if filtered_signal is None
+        else np.asarray(filtered_signal, dtype=np.float64)
+    )
+    if len(filt) < 3 or float(np.std(filt)) < 1e-8:
+        return raw, filt, False
+
+    skew_val = float(scipy.stats.skew(filt))
+    if np.isfinite(skew_val) and skew_val < -abs(float(min_abs_skewness)):
+        dc_mean = float(np.mean(raw))
+        oriented_raw = (2.0 * dc_mean) - raw
+        oriented_filt = -filt
+        return oriented_raw, oriented_filt, True
+    return raw, filt, False
+
+
 def preprocess_window(
     raw_signal: np.ndarray,
-    fs: float = 200.0
+    fs: float = 200.0,
+    filtered_signal: Optional[np.ndarray] = None,
 ) -> PreprocessResult:
     """
     Full preprocessing pipeline for a single 60-second PPG window buffer.
 
     Performs:
     1. Input validation (1D, finite, length >= 28).
-    2. 4th-order zero-phase Butterworth bandpass filter (0.5–8.0 Hz).
+    2. 4th-order zero-phase Butterworth bandpass filter (0.5–8.0 Hz), skipped if
+       ``filtered_signal`` is already supplied.
     3. Linear baseline detrending.
     4. Post-filtering Z-score standardization.
 
@@ -246,6 +280,8 @@ def preprocess_window(
         1D raw PPG buffer (typically 12,000 samples @ 200 Hz).
     fs : float, default=200.0
         Sampling frequency in Hz.
+    filtered_signal : Optional[np.ndarray], default=None
+        Optional pre-filtered bandpass buffer to avoid redundant filtfilt passes.
 
     Returns
     -------
@@ -271,7 +307,14 @@ def preprocess_window(
             std=0.0
         )
 
-    filtered = apply_bandpass_filter(raw_signal, lowcut=0.5, highcut=8.0, fs=fs, order=4)
+    if filtered_signal is not None:
+        filtered = np.asarray(filtered_signal, dtype=np.float64)
+        if filtered.ndim != 1 or len(filtered) != len(raw_signal):
+            raise ValueError(
+                f"filtered_signal length ({len(filtered)}) != raw_signal ({len(raw_signal)})"
+            )
+    else:
+        filtered = apply_bandpass_filter(raw_signal, lowcut=0.5, highcut=8.0, fs=fs, order=4)
     detrended = detrend_signal(filtered, type='linear')
     normalized, mean_val, std_val = zscore_normalize(detrended)
 

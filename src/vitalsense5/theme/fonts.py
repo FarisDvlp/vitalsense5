@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import site
+import sys
 import weakref
 from pathlib import Path
 
@@ -32,7 +34,17 @@ def get_assets_dir() -> Path:
     override = os.environ.get("VITALSENSE5_ASSETS_DIR", "").strip()
     if override:
         return Path(override)
-    return Path(__file__).resolve().parents[3] / "assets"
+    repo_assets = Path(__file__).resolve().parents[3] / "assets"
+    if repo_assets.is_dir():
+        return repo_assets
+    installed_assets = Path(sys.prefix) / "share" / "vitalsense5" / "assets"
+    if installed_assets.is_dir():
+        return installed_assets
+    if site.USER_BASE:
+        user_assets = Path(site.USER_BASE) / "share" / "vitalsense5" / "assets"
+        if user_assets.is_dir():
+            return user_assets
+    return repo_assets
 
 
 def get_fonts_dir() -> Path:

@@ -6,7 +6,7 @@ import math
 from collections.abc import Sequence
 
 from PyQt6.QtCore import QPointF, QRect, Qt
-from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen
+from PyQt6.QtGui import QColor, QPainter, QPen, QPixmap, QPolygonF
 from PyQt6.QtWidgets import QLabel, QWidget
 
 from vitalsense5.contracts.models import (
@@ -60,6 +60,8 @@ class PPGCanvasWidget(QWidget):
         self._device_status = DeviceStatus()
         self._suppress_trace = False
         self._overlay_mode: str = "none"
+        self._last_overlay_key: tuple[str, str, str, bool] | None = None
+        self._bg_pixmap: QPixmap | None = None
         self._show_grid: bool = True
         self._gain_mode: str = "Auto"
         self._gain_multiplier: float = 1.0
@@ -110,6 +112,7 @@ class PPGCanvasWidget(QWidget):
         self._gap_samples = max(0, min(self._max_samples - 1, int(round(self._max_samples * ratio))))
         self._reset_sweep_buffer()
         self._clear_on_next_sample = False
+        self._bg_pixmap = None
         self.update()
 
     def set_show_grid(self, enabled: bool) -> None:
@@ -117,6 +120,7 @@ class PPGCanvasWidget(QWidget):
         flag = bool(enabled)
         if self._show_grid != flag:
             self._show_grid = flag
+            self._bg_pixmap = None
             self.update()
 
     def set_gain_mode(self, mode: str) -> None:
@@ -198,51 +202,65 @@ class PPGCanvasWidget(QWidget):
             status.uart_state == ConnectionState.DISCONNECTED
             or status.esp32_state == ConnectionState.DISCONNECTED
         ):
-            self._suppress_trace = True
-            self._clear_on_next_sample = True
-            self._overlay_mode = "center"
-            self._style_overlay(
-                "UART / ESP32 DISCONNECTED",
-                COLORS.ALARM_CRITICAL,
-            )
+            suppress = True
+            clear_next = True
+            mode = "center"
+            text = "UART / ESP32 DISCONNECTED"
+            color = COLORS.ALARM_CRITICAL
         elif (
             status.uart_state == ConnectionState.RECONNECTING
             or status.esp32_state == ConnectionState.RECONNECTING
         ):
-            self._suppress_trace = True
-            self._clear_on_next_sample = True
-            self._overlay_mode = "center"
-            self._style_overlay(
-                "RECONNECTING UART / ESP32...",
-                COLORS.ALARM_WARNING,
-            )
+            suppress = True
+            clear_next = True
+            mode = "center"
+            text = "RECONNECTING UART / ESP32..."
+            color = COLORS.ALARM_WARNING
         elif status.sensor_state == SensorState.FINGER_OFF:
-            self._suppress_trace = True
-            self._clear_on_next_sample = True
-            self._overlay_mode = "center"
-            self._style_overlay(
-                "FINGER OFF — SENSOR DETACHED",
-                COLORS.ALARM_CRITICAL,
-            )
+            suppress = True
+            clear_next = True
+            mode = "center"
+            text = "FINGER OFF — SENSOR DETACHED"
+            color = COLORS.ALARM_CRITICAL
         elif status.sensor_state == SensorState.CALIBRATING:
-            self._suppress_trace = False
-            self._overlay_mode = "center"
-            self._style_overlay(
-                "CALIBRATING SENSOR...",
-                COLORS.BRAND_BLUE,
+            suppress = False
+            clear_next = False
+            mode = "center"
+            raw_msg = (status.status_message or "").strip()
+            text = (
+                raw_msg.upper()
+                if raw_msg.lower().startswith("calibrating")
+                else "CALIBRATING SENSOR..."
             )
+            color = COLORS.BRAND_BLUE
         elif status.sensor_state == SensorState.POOR_SIGNAL:
-            self._suppress_trace = False
-            self._overlay_mode = "top_right"
-            self._style_overlay(
-                "POOR SIGNAL QUALITY",
-                COLORS.ALARM_WARNING,
-            )
+            suppress = False
+            clear_next = False
+            mode = "top_right"
+            text = "POOR SIGNAL QUALITY"
+            color = COLORS.ALARM_WARNING
         else:
-            self._suppress_trace = False
-            self._overlay_mode = "none"
+            suppress = False
+            clear_next = False
+            mode = "none"
+            text = ""
+            color = ""
+
+        if clear_next:
+            self._clear_on_next_sample = True
+
+        overlay_key = (mode, text, color, suppress)
+        if overlay_key == self._last_overlay_key:
+            return
+        self._last_overlay_key = overlay_key
+        self._suppress_trace = suppress
+        self._overlay_mode = mode
+
+        if mode == "none":
             self.lbl_ppg_overlay.setVisible(False)
             self.lbl_ppg_overlay.setText("")
+        else:
+            self._style_overlay(text, color)
 
         self._position_overlay()
         self.update()
@@ -282,7 +300,51 @@ class PPGCanvasWidget(QWidget):
 
     def resizeEvent(self, event: object) -> None:
         super().resizeEvent(event)
+        self._bg_pixmap = None
         self._position_overlay()
+
+    def _ensure_background_cache(self, w: int, h: int) -> QPixmap:
+        if (
+            self._bg_pixmap is not None
+            and self._bg_pixmap.width() == w
+            and self._bg_pixmap.height() == h
+        ):
+            return self._bg_pixmap
+
+        pm = QPixmap(max(1, w), max(1, h))
+        p = QPainter(pm)
+        bw = BORDERS.PPG_OUTER_WIDTH
+
+        # 1. Outer 5px #D2D2D2 border
+        p.fillRect(QRect(0, 0, w, h), QColor(COLORS.PPG_BORDER))
+
+        inner = QRect(bw, bw, max(1, w - 2 * bw), max(1, h - 2 * bw))
+        p.setClipRect(inner)
+
+        # 2. Inner #E4E4E4 background
+        p.fillRect(inner, QColor(COLORS.PPG_BG))
+
+        # 3. 2px #C9C9C9 grid (0.5s horizontal intervals across window_seconds)
+        if self._show_grid:
+            grid_pen = QPen(QColor(COLORS.PPG_GRID), BORDERS.PPG_GRID_LINE_WIDTH)
+            p.setPen(grid_pen)
+
+            grid_cols = max(1, int(round(self._window_seconds / 0.5)))
+            col_step = float(inner.width()) / float(grid_cols)
+            for col in range(1, grid_cols):
+                xi = int(round(float(inner.left()) + col * col_step))
+                if xi < inner.right():
+                    p.drawLine(xi, inner.top(), xi, inner.bottom())
+
+            y_pos = float(inner.top()) + float(LAYOUT.PPG_GRID_V_SPACING)
+            while y_pos < float(inner.bottom()):
+                yi = int(round(y_pos))
+                p.drawLine(inner.left(), yi, inner.right(), yi)
+                y_pos += float(LAYOUT.PPG_GRID_V_SPACING)
+
+        p.end()
+        self._bg_pixmap = pm
+        return pm
 
     def paintEvent(self, event: object) -> None:
         painter = QPainter(self)
@@ -290,33 +352,13 @@ class PPGCanvasWidget(QWidget):
         h = self.height()
         bw = BORDERS.PPG_OUTER_WIDTH
 
-        # 1. Outer 5px #D2D2D2 border
-        painter.fillRect(QRect(0, 0, w, h), QColor(COLORS.PPG_BORDER))
+        # 1-3. Blit cached border + background + grid pixmap
+        bg_pm = self._ensure_background_cache(w, h)
+        painter.drawPixmap(0, 0, bg_pm)
 
         inner = QRect(bw, bw, max(1, w - 2 * bw), max(1, h - 2 * bw))
         painter.save()
         painter.setClipRect(inner)
-
-        # 2. Inner #E4E4E4 background
-        painter.fillRect(inner, QColor(COLORS.PPG_BG))
-
-        # 3. 2px #C9C9C9 grid (0.5s horizontal intervals across window_seconds)
-        if self._show_grid:
-            grid_pen = QPen(QColor(COLORS.PPG_GRID), BORDERS.PPG_GRID_LINE_WIDTH)
-            painter.setPen(grid_pen)
-
-            grid_cols = max(1, int(round(self._window_seconds / 0.5)))
-            col_step = float(inner.width()) / float(grid_cols)
-            for col in range(1, grid_cols):
-                xi = int(round(float(inner.left()) + col * col_step))
-                if xi < inner.right():
-                    painter.drawLine(xi, inner.top(), xi, inner.bottom())
-
-            y_pos = float(inner.top()) + float(LAYOUT.PPG_GRID_V_SPACING)
-            while y_pos < float(inner.bottom()):
-                yi = int(round(y_pos))
-                painter.drawLine(inner.left(), yi, inner.right(), yi)
-                y_pos += float(LAYOUT.PPG_GRID_V_SPACING)
 
         # 4. 2px #313131 antialiased ICU-sweep PPG waveform trace + 0.25s blank erase gap
         if not self._suppress_trace and self._last_written_idx is not None:
@@ -333,23 +375,54 @@ class PPGCanvasWidget(QWidget):
             amp_y = max(4.0, (float(inner.height()) / 2.0) - 16.0)
             min_y = float(inner.top() + 2)
             max_y = float(inner.bottom() - 2)
+            gain = self._gain_multiplier
+            slots = self._slots
+
+            def _y_at(idx: int) -> float:
+                raw_val = slots[idx]
+                scaled = 0.0 if raw_val is None else raw_val * gain
+                val = -1.0 if scaled < -1.0 else (1.0 if scaled > 1.0 else scaled)
+                py = mid_y - val * amp_y
+                return min_y if py < min_y else (max_y if py > max_y else py)
 
             def _point_at(idx: int) -> QPointF:
-                raw_val = self._slots[idx]
-                scaled = 0.0 if raw_val is None else raw_val * self._gain_multiplier
-                val = max(-1.0, min(1.0, scaled))
-                px = left_x + idx * step_x
-                py = max(min_y, min(max_y, mid_y - val * amp_y))
-                return QPointF(px, py)
+                return QPointF(left_x + idx * step_x, _y_at(idx))
 
             def _draw_segment(start_idx: int, end_idx: int) -> None:
-                if end_idx - start_idx + 1 < 2:
+                count = end_idx - start_idx + 1
+                if count < 2:
                     return
-                path = QPainterPath()
-                path.moveTo(_point_at(start_idx))
-                for idx in range(start_idx + 1, end_idx + 1):
-                    path.lineTo(_point_at(idx))
-                painter.drawPath(path)
+                pts: list[QPointF] = []
+                # Decimate to <= 1 min/max envelope pair per pixel column when dense
+                if step_x < 0.5:
+                    cur_col = int(left_x + start_idx * step_x)
+                    col_min_y = _y_at(start_idx)
+                    col_max_y = col_min_y
+                    for idx in range(start_idx + 1, end_idx + 1):
+                        col = int(left_x + idx * step_x)
+                        py = _y_at(idx)
+                        if col == cur_col:
+                            if py < col_min_y:
+                                col_min_y = py
+                            elif py > col_max_y:
+                                col_max_y = py
+                        else:
+                            cx = float(cur_col)
+                            pts.append(QPointF(cx, col_min_y))
+                            if col_max_y != col_min_y:
+                                pts.append(QPointF(cx, col_max_y))
+                            cur_col = col
+                            col_min_y = py
+                            col_max_y = py
+                    cx = float(cur_col)
+                    pts.append(QPointF(cx, col_min_y))
+                    if col_max_y != col_min_y:
+                        pts.append(QPointF(cx, col_max_y))
+                else:
+                    for idx in range(start_idx, end_idx + 1):
+                        pts.append(QPointF(left_x + idx * step_x, _y_at(idx)))
+                if len(pts) >= 2:
+                    painter.drawPolyline(QPolygonF(pts))
 
             if not self._has_wrapped:
                 _draw_segment(0, self._write_idx - 1)

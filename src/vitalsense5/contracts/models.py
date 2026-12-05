@@ -5,6 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
+import hashlib
+import hmac
+import secrets
 from typing import Any
 
 
@@ -178,6 +181,7 @@ class DiagnosticsSnapshot:
     baudrate: int = 460800
     esp32_uptime_s: int = 0
     queue_drops: int = 0
+    uart_packet_drops: int = 0
     last_ack_summary: str = "None"
     active_source: str = "none"
     clip_present: bool = False
@@ -308,6 +312,27 @@ def thresholds_from_settings(store: Any) -> AlarmThresholds:
     )
 
 
+def hash_pin(pin: str, *, salt_hex: str | None = None) -> str:
+    """Return a salted SHA-256 hash string for a 4-digit developer PIN."""
+    salt = salt_hex if salt_hex is not None else secrets.token_hex(16)
+    digest = hashlib.sha256(f"{salt}:{pin}".encode("utf-8")).hexdigest()
+    return f"sha256${salt}${digest}"
+
+
+def verify_pin(entered_pin: str, stored_secret: str) -> bool:
+    """Verify an entered PIN against either a salted sha256$ hash or legacy plaintext."""
+    entered = str(entered_pin).strip()
+    stored = str(stored_secret).strip()
+    if stored.startswith("sha256$"):
+        parts = stored.split("$")
+        if len(parts) != 3:
+            return False
+        _, salt, expected_digest = parts
+        actual_digest = hashlib.sha256(f"{salt}:{entered}".encode("utf-8")).hexdigest()
+        return hmac.compare_digest(actual_digest, expected_digest)
+    return hmac.compare_digest(entered, stored)
+
+
 __all__ = [
     "AlarmLevel",
     "AlarmThresholds",
@@ -325,5 +350,7 @@ __all__ = [
     "SettingScope",
     "VitalSnapshot",
     "WaveformBatch",
+    "hash_pin",
     "thresholds_from_settings",
+    "verify_pin",
 ]

@@ -506,7 +506,13 @@ bool SensorManager::applyCommand(const FirmwareCommand& cmd, uint32_t now_ms) {
                 onboard_present_ && onboard_configured_
             );
             transitionToSource_(desired);
-            return true;
+            if (cmd.mode_policy == SensorModePolicy::CLIP) {
+                return active_source_ == SensorSource::CLIP;
+            }
+            if (cmd.mode_policy == SensorModePolicy::ONBOARD) {
+                return active_source_ == SensorSource::ONBOARD;
+            }
+            return active_source_ != SensorSource::NONE;
         }
         case CommandType::SET_LED_CURRENT: {
             led_red_pa_ = cmd.led_red_pa;

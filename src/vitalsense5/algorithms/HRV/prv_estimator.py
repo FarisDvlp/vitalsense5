@@ -283,7 +283,11 @@ class PRVEstimator:
         }
 
     def estimate(
-        self, ppg_buffer: np.ndarray, is_filtered: bool = False, fs: Optional[float] = None
+        self,
+        ppg_buffer: np.ndarray,
+        is_filtered: bool = False,
+        fs: Optional[float] = None,
+        precomputed_peaks: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
         """
         Estimate complete PRV time and frequency metrics from a 60-second PPG buffer.
@@ -356,7 +360,11 @@ class PRVEstimator:
 
         # 5. Systolic crest detection
         try:
-            peaks = detect_systolic_peaks(proc_sig, fs=fs_val, min_distance_sec=0.25)
+            peaks = (
+                np.asarray(precomputed_peaks, dtype=np.int64)
+                if precomputed_peaks is not None
+                else detect_systolic_peaks(proc_sig, fs=fs_val, min_distance_sec=0.25)
+            )
         except Exception as err:
             return _invalid(f"ERROR_PEAKS: {err}")
 

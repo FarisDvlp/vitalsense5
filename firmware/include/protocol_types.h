@@ -88,6 +88,13 @@ struct FirmwareCommand {
 };
 
 /**
+ * @brief Execution result ACK/ERR returned from Core 1 -> Core 0 via g_cmdAckQueue.
+ */
+struct CommandAck {
+    char line[160];
+};
+
+/**
  * @brief Convert SensorSource / numeric source code to protocol string ("clip", "onboard", "none").
  */
 inline const char* sensorSourceToString(uint8_t source) {
@@ -114,6 +121,85 @@ inline const char* sensorModePolicyToString(SensorModePolicy policy) {
             return "onboard";
         default:
             return "auto";
+    }
+}
+
+/**
+ * @brief Convert CommandType to its wire protocol string name.
+ */
+inline const char* commandTypeToString(CommandType type) {
+    switch (type) {
+        case CommandType::SET_SENSOR_MODE:
+            return "set_sensor_mode";
+        case CommandType::SET_LED_CURRENT:
+            return "set_led_current";
+        case CommandType::SET_IR_THRESHOLD:
+            return "set_ir_threshold";
+        case CommandType::RESET_SENSOR:
+            return "reset_sensor";
+        case CommandType::GET_STATUS:
+            return "get_status";
+        default:
+            return "unknown";
+    }
+}
+
+/**
+ * @brief Format post-execution ACK or ERR NDJSON line for a FirmwareCommand.
+ */
+inline int formatCommandResultAck(
+    char* buf,
+    size_t buf_size,
+    const FirmwareCommand& cmd,
+    bool ok,
+    const char* err_reason = "sensor_exec_failed"
+) {
+    if (buf == nullptr || buf_size == 0) {
+        return 0;
+    }
+    const char* cmd_name = commandTypeToString(cmd.type);
+    if (!ok) {
+        const char* reason = (err_reason != nullptr && err_reason[0] != '\0')
+                                 ? err_reason
+                                 : "sensor_exec_failed";
+        return snprintf(
+            buf,
+            buf_size,
+            "{\"type\":\"err\",\"cmd\":\"%s\",\"ok\":0,\"err\":\"%s\"}\n",
+            cmd_name,
+            reason
+        );
+    }
+    switch (cmd.type) {
+        case CommandType::SET_SENSOR_MODE:
+            return snprintf(
+                buf,
+                buf_size,
+                "{\"type\":\"ack\",\"cmd\":\"set_sensor_mode\",\"mode\":\"%s\",\"ok\":1}\n",
+                sensorModePolicyToString(cmd.mode_policy)
+            );
+        case CommandType::SET_LED_CURRENT:
+            return snprintf(
+                buf,
+                buf_size,
+                "{\"type\":\"ack\",\"cmd\":\"set_led_current\",\"red\":%u,\"ir\":%u,\"ok\":1}\n",
+                static_cast<unsigned int>(cmd.led_red_pa),
+                static_cast<unsigned int>(cmd.led_ir_pa)
+            );
+        case CommandType::SET_IR_THRESHOLD:
+            return snprintf(
+                buf,
+                buf_size,
+                "{\"type\":\"ack\",\"cmd\":\"set_ir_threshold\",\"threshold\":%lu,\"ok\":1}\n",
+                static_cast<unsigned long>(cmd.ir_threshold)
+            );
+        default:
+            return snprintf(
+                buf,
+                buf_size,
+                "{\"type\":\"ack\",\"cmd\":\"%s\",\"ok\":1}\n",
+                cmd_name
+            );
     }
 }
 

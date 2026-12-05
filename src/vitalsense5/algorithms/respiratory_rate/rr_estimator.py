@@ -305,7 +305,11 @@ class RREstimator:
         return fused_rr, confidence
 
     def estimate(
-        self, ppg_buffer: np.ndarray, is_filtered: bool = False, fs: Optional[float] = None
+        self,
+        ppg_buffer: np.ndarray,
+        is_filtered: bool = False,
+        fs: Optional[float] = None,
+        precomputed_peaks: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
         """
         Estimate respiratory rate from a 60-second PPG window buffer.
@@ -398,7 +402,11 @@ class RREstimator:
                 prep_res = preprocess_window(buffer, fs=fs_val)
                 proc_sig = prep_res.normalized
 
-            peaks = detect_systolic_peaks(proc_sig, fs=fs_val)
+            peaks = (
+                np.asarray(precomputed_peaks, dtype=np.int64)
+                if precomputed_peaks is not None
+                else detect_systolic_peaks(proc_sig, fs=fs_val)
+            )
             troughs = detect_diastolic_troughs(proc_sig, peaks, fs=fs_val)
         except Exception as e:
             elapsed = (time.perf_counter() - t0) * 1000.0

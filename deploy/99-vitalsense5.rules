@@ -1,0 +1,13 @@
+# VitalSense5 udev rules for Raspberry Pi 5 UART0, USB-Serial, and Backlight access
+# Install to: /etc/udev/rules.d/99-vitalsense5.rules
+# Reload with: sudo udevadm control --reload-rules && sudo udevadm trigger
+
+# Raspberry Pi 5 hardware UART0 (GPIO 14/15 -> /dev/ttyAMA0)
+KERNEL=="ttyAMA0", GROUP="dialout", MODE="0660"
+
+# USB-to-Serial debug/commissioning adapters
+KERNEL=="ttyUSB[0-9]*", GROUP="dialout", MODE="0660"
+KERNEL=="ttyACM[0-9]*", GROUP="dialout", MODE="0660"
+
+# Hardware display backlight control (if supported by DSI/PWM/HID backlight driver)
+SUBSYSTEM=="backlight", ACTION=="add", RUN+="/bin/chgrp video /sys/class/backlight/%k/brightness", RUN+="/bin/chmod g+w /sys/class/backlight/%k/brightness"

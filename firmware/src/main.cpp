@@ -28,6 +28,7 @@ namespace vs5 {
 // Inter-core FreeRTOS queues and synchronization primitives
 QueueHandle_t        g_ppgSampleQueue   = nullptr;
 QueueHandle_t        g_cmdQueue         = nullptr;
+QueueHandle_t        g_cmdAckQueue      = nullptr;
 SemaphoreHandle_t    g_powerHealthMutex = nullptr;
 PowerHealthTelemetry g_powerHealthState{};
 
@@ -98,10 +99,15 @@ static void taskSensorAcquisitionEntry(void* pvParameters) {
 
         const uint32_t now_ms = millis();
 
-        // 1. Process any pending downstream commands from Core 0
+        // 1. Process any pending downstream commands from Core 0 and post post-execution ACK/ERR
         FirmwareCommand cmd{};
         while (g_cmdQueue != nullptr && xQueueReceive(g_cmdQueue, &cmd, 0) == pdTRUE) {
-            s_sensorManager.applyCommand(cmd, now_ms);
+            const bool exec_ok = s_sensorManager.applyCommand(cmd, now_ms);
+            if (g_cmdAckQueue != nullptr) {
+                CommandAck ack{};
+                formatCommandResultAck(ack.line, sizeof(ack.line), cmd, exec_ok);
+                xQueueSend(g_cmdAckQueue, &ack, 0);
+            }
         }
 
         // 2. Drain active MAX30102 FIFO at 200 Hz (0..N samples per 2 ms tick)
@@ -176,6 +182,10 @@ void setup() {
     vs5::g_cmdQueue = xQueueCreate(
         vs5::config::CMD_QUEUE_DEPTH,
         sizeof(vs5::FirmwareCommand)
+    );
+    vs5::g_cmdAckQueue = xQueueCreate(
+        vs5::config::CMD_QUEUE_DEPTH,
+        sizeof(vs5::CommandAck)
     );
     vs5::g_powerHealthMutex = xSemaphoreCreateMutex();
 

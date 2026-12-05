@@ -190,16 +190,21 @@ class VitalColumnWidget(QFrame):
             self.lbl_bpm.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
 
         _apply_column_alarm_qss(self, AlarmLevel.NORMAL)
+        self._last_rendered_alarm: AlarmLevel = AlarmLevel.NORMAL
+        self._last_rendered_text: str = "--"
+        self._last_rendered_bpm_text: str = "HR -- BPM"
         self._layout_value_and_unit("--")
 
     def set_visual_alarms_enabled(self, enabled: bool) -> None:
         self._visual_alarms_enabled = bool(enabled)
         effective = self._raw_alarm if self._visual_alarms_enabled else AlarmLevel.NORMAL
         self._alarm = effective
-        _apply_column_alarm_qss(self, effective)
-        self.lbl_value.setStyleSheet(
-            f"color: {_alarm_value_fg(effective)}; background: transparent;"
-        )
+        if effective != self._last_rendered_alarm:
+            self._last_rendered_alarm = effective
+            _apply_column_alarm_qss(self, effective)
+            self.lbl_value.setStyleSheet(
+                f"color: {_alarm_value_fg(effective)}; background: transparent;"
+            )
 
     def set_value(
         self,
@@ -226,18 +231,25 @@ class VitalColumnWidget(QFrame):
         self._raw_alarm = raw_alarm
         effective_alarm = raw_alarm if self._visual_alarms_enabled else AlarmLevel.NORMAL
         self._alarm = effective_alarm
-        _apply_column_alarm_qss(self, effective_alarm)
-        self.lbl_value.setStyleSheet(
-            f"color: {_alarm_value_fg(effective_alarm)}; background: transparent;"
-        )
-        self.lbl_value.setText(text)
-        self._layout_value_and_unit(text)
+        if effective_alarm != self._last_rendered_alarm:
+            self._last_rendered_alarm = effective_alarm
+            _apply_column_alarm_qss(self, effective_alarm)
+            self.lbl_value.setStyleSheet(
+                f"color: {_alarm_value_fg(effective_alarm)}; background: transparent;"
+            )
+        if text != self._last_rendered_text:
+            self._last_rendered_text = text
+            self.lbl_value.setText(text)
+            self._layout_value_and_unit(text)
 
         if self.lbl_bpm is not None:
             if stale or not _is_finite_number(bpm):
-                self.lbl_bpm.setText("HR -- BPM")
+                bpm_txt = "HR -- BPM"
             else:
-                self.lbl_bpm.setText(f"HR {int(float(bpm))} BPM")  # type: ignore[arg-type]
+                bpm_txt = f"HR {int(float(bpm))} BPM"  # type: ignore[arg-type]
+            if bpm_txt != self._last_rendered_bpm_text:
+                self._last_rendered_bpm_text = bpm_txt
+                self.lbl_bpm.setText(bpm_txt)
 
     def update_vital(
         self,
@@ -400,15 +412,21 @@ class BPColumnWidget(QFrame):
         self.lbl_dia_unit.setGeometry(282, 136, 62, 30)
 
         _apply_column_alarm_qss(self, AlarmLevel.NORMAL)
+        self._last_rendered_alarm: AlarmLevel = AlarmLevel.NORMAL
+        self._last_sys_txt: str = "--"
+        self._last_dia_txt: str = "--"
+        self._last_pr_txt: str = "--"
 
     def set_visual_alarms_enabled(self, enabled: bool) -> None:
         self._visual_alarms_enabled = bool(enabled)
         effective = self._raw_alarm if self._visual_alarms_enabled else AlarmLevel.NORMAL
         self._alarm = effective
-        _apply_column_alarm_qss(self, effective)
-        fg = _alarm_value_fg(effective)
-        self.lbl_sys_value.setStyleSheet(f"color: {fg}; background: transparent;")
-        self.lbl_dia_value.setStyleSheet(f"color: {fg}; background: transparent;")
+        if effective != self._last_rendered_alarm:
+            self._last_rendered_alarm = effective
+            _apply_column_alarm_qss(self, effective)
+            fg = _alarm_value_fg(effective)
+            self.lbl_sys_value.setStyleSheet(f"color: {fg}; background: transparent;")
+            self.lbl_dia_value.setStyleSheet(f"color: {fg}; background: transparent;")
 
     def set_bp(
         self,
@@ -430,27 +448,33 @@ class BPColumnWidget(QFrame):
         self._raw_alarm = raw_alarm
         effective_alarm = raw_alarm if self._visual_alarms_enabled else AlarmLevel.NORMAL
         self._alarm = effective_alarm
-        _apply_column_alarm_qss(self, effective_alarm)
-        fg = _alarm_value_fg(effective_alarm)
-        self.lbl_sys_value.setStyleSheet(f"color: {fg}; background: transparent;")
-        self.lbl_dia_value.setStyleSheet(f"color: {fg}; background: transparent;")
+        if effective_alarm != self._last_rendered_alarm:
+            self._last_rendered_alarm = effective_alarm
+            _apply_column_alarm_qss(self, effective_alarm)
+            fg = _alarm_value_fg(effective_alarm)
+            self.lbl_sys_value.setStyleSheet(f"color: {fg}; background: transparent;")
+            self.lbl_dia_value.setStyleSheet(f"color: {fg}; background: transparent;")
 
-        _fit_font_size(
-            self.lbl_sys_value,
-            sys_txt,
-            max_width_px=self.lbl_sys_value.width() - 2,
-            steps=_BP_VALUE_SCALE_STEPS,
-            weight=TYPOGRAPHY.VITAL_VALUE_BP.weight,
-        )
-        _fit_font_size(
-            self.lbl_dia_value,
-            dia_txt,
-            max_width_px=self.lbl_dia_value.width() - 2,
-            steps=_BP_VALUE_SCALE_STEPS,
-            weight=TYPOGRAPHY.VITAL_VALUE_BP.weight,
-        )
-        self.lbl_sys_value.setText(sys_txt)
-        self.lbl_dia_value.setText(dia_txt)
+        if sys_txt != self._last_sys_txt:
+            self._last_sys_txt = sys_txt
+            _fit_font_size(
+                self.lbl_sys_value,
+                sys_txt,
+                max_width_px=self.lbl_sys_value.width() - 2,
+                steps=_BP_VALUE_SCALE_STEPS,
+                weight=TYPOGRAPHY.VITAL_VALUE_BP.weight,
+            )
+            self.lbl_sys_value.setText(sys_txt)
+        if dia_txt != self._last_dia_txt:
+            self._last_dia_txt = dia_txt
+            _fit_font_size(
+                self.lbl_dia_value,
+                dia_txt,
+                max_width_px=self.lbl_dia_value.width() - 2,
+                steps=_BP_VALUE_SCALE_STEPS,
+                weight=TYPOGRAPHY.VITAL_VALUE_BP.weight,
+            )
+            self.lbl_dia_value.setText(dia_txt)
 
     def set_pr(
         self,
@@ -463,14 +487,16 @@ class BPColumnWidget(QFrame):
         else:
             pr_txt = str(round(float(bpm)))  # type: ignore[arg-type]
 
-        _fit_font_size(
-            self.lbl_pr_value,
-            pr_txt,
-            max_width_px=self.lbl_pr_value.width() - 2,
-            steps=_PR_VALUE_SCALE_STEPS,
-            weight=TYPOGRAPHY.PR_VALUE.weight,
-        )
-        self.lbl_pr_value.setText(pr_txt)
+        if pr_txt != self._last_pr_txt:
+            self._last_pr_txt = pr_txt
+            _fit_font_size(
+                self.lbl_pr_value,
+                pr_txt,
+                max_width_px=self.lbl_pr_value.width() - 2,
+                steps=_PR_VALUE_SCALE_STEPS,
+                weight=TYPOGRAPHY.PR_VALUE.weight,
+            )
+            self.lbl_pr_value.setText(pr_txt)
 
     def update_bp(
         self,

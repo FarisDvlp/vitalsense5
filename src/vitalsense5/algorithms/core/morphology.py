@@ -542,7 +542,8 @@ segment_beats = extract_beat_segments
 def extract_all_fiducials(
     signal: np.ndarray,
     fs: float = 200.0,
-    min_distance_sec: float = 0.25
+    min_distance_sec: float = 0.25,
+    precomputed_peaks: Optional[np.ndarray] = None,
 ) -> FiducialResult:
     """
     Full morphological feature extraction facade for a single window.
@@ -588,7 +589,10 @@ def extract_all_fiducials(
             beats=[]
         )
 
-    peaks = detect_systolic_peaks(signal, fs=fs, min_distance_sec=min_distance_sec)
+    if precomputed_peaks is not None:
+        peaks = np.asarray(precomputed_peaks, dtype=np.int64)
+    else:
+        peaks = detect_systolic_peaks(signal, fs=fs, min_distance_sec=min_distance_sec)
     if len(peaks) == 0:
         return FiducialResult(
             systolic_peaks=empty_int,

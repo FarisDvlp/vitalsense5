@@ -21,6 +21,7 @@ from vitalsense5.contracts import (
     SettingsPort,
     thresholds_from_settings,
 )
+from vitalsense5.contracts.models import hash_pin, verify_pin
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,7 @@ _CUSTOM_DROPDOWN_KEYS: frozenset[str] = frozenset({"source.serial_port"})
 _THRESHOLD_KEYS: frozenset[str] = frozenset(
     {"alarms.spo2_critical_low", "alarms.bp_sys_high", "alarms.rr_high"}
 )
+_PIN_HASH_KEY = "dev.pin_hash"
 
 
 def build_default_setting_definitions() -> list[SettingDefinition]:
@@ -73,12 +75,12 @@ def build_default_setting_definitions() -> list[SettingDefinition]:
         SettingDefinition(
             key="alarms.audio_enabled",
             category="user.alarms",
-            label="Audible Alarm Buzzer",
+            label="Audible Alarms (Visual-Only Mode)",
             scope=SettingScope.USER,
             control_type=SettingControlType.TOGGLE,
             value=True,
             default=True,
-            description="Enable audible alarm alerts on RPi 5 audio/GPIO buzzer.",
+            description="No audio/buzzer hardware attached in pilot — alarms are visual-only.",
         ),
         SettingDefinition(
             key="alarms.profile",
@@ -708,6 +710,13 @@ class InMemorySettingsStore:
                 self._defs[key] = replace(defn, value=defn.default)
             return [self._defs[k] for k in self._order]
 
+    def verify_developer_pin(self, entered_pin: str) -> bool:
+        """Verify an entered 4-digit PIN against the configured developer PIN."""
+        with self._lock:
+            defn = self._defs.get("dev.pin_code")
+            expected = str(defn.value) if defn is not None and defn.value is not None else "5555"
+        return verify_pin(entered_pin, expected)
+
 
 def resolve_default_settings_path() -> Path:
     """Resolve default JSON settings file path per settings_plan.md Section 6.3."""
@@ -735,6 +744,7 @@ class JsonSettingsStore(InMemorySettingsStore):
         super().__init__(definitions=definitions)
         self._path = Path(path) if path is not None else resolve_default_settings_path()
         self._unknown_values: dict[str, Any] = {}
+        self._persisted_pin_hash: str | None = None
         self._load_from_disk()
 
     @property
@@ -768,6 +778,9 @@ class JsonSettingsStore(InMemorySettingsStore):
             ordered_items = list(values.items())
             ordered_items.sort(key=lambda kv: 0 if kv[0] == "alarms.profile" else 1)
             for key, val in ordered_items:
+                if key == _PIN_HASH_KEY and isinstance(val, str) and val.startswith("sha256$"):
+                    self._persisted_pin_hash = val
+                    continue
                 if key not in self._defs:
                     self._unknown_values[key] = val
                     continue
@@ -779,6 +792,8 @@ class JsonSettingsStore(InMemorySettingsStore):
                 try:
                     validated = _validate_value_for_definition(defn, val)
                     self._defs[key] = replace(defn, value=validated)
+                    if key == "dev.pin_code" and self._persisted_pin_hash is None:
+                        self._persisted_pin_hash = hash_pin(str(validated))
                 except Exception as exc:
                     logger.warning(
                         "Ignoring invalid persisted setting %s=%r (%s); keeping default.",
@@ -794,6 +809,12 @@ class JsonSettingsStore(InMemorySettingsStore):
             if defn.control_type in (SettingControlType.ACTION, SettingControlType.READONLY):
                 continue
             if key in _TRANSIENT_KEYS or defn.value is None:
+                continue
+            if key == "dev.pin_code":
+                # Persist salted SHA-256 hash on disk instead of plaintext PIN
+                if self._persisted_pin_hash is None:
+                    self._persisted_pin_hash = hash_pin(str(defn.value))
+                values[_PIN_HASH_KEY] = self._persisted_pin_hash
                 continue
             values[key] = defn.value
 
@@ -818,6 +839,8 @@ class JsonSettingsStore(InMemorySettingsStore):
     ) -> SettingDefinition:
         with self._lock:
             updated = self._update_locked(key, value)
+            if key == "dev.pin_code":
+                self._persisted_pin_hash = hash_pin(str(updated.value))
             if key not in _TRANSIENT_KEYS:
                 self._persist_locked()
             return updated
@@ -827,8 +850,19 @@ class JsonSettingsStore(InMemorySettingsStore):
             for key in self._order:
                 defn = self._defs[key]
                 self._defs[key] = replace(defn, value=defn.default)
+            defn_pin = self._defs.get("dev.pin_code")
+            default_pin = str(defn_pin.default) if defn_pin is not None else "5555"
+            self._persisted_pin_hash = hash_pin(default_pin)
             self._persist_locked()
             return [self._defs[k] for k in self._order]
+
+    def verify_developer_pin(self, entered_pin: str) -> bool:
+        with self._lock:
+            if self._persisted_pin_hash is not None:
+                return verify_pin(entered_pin, self._persisted_pin_hash)
+            defn = self._defs.get("dev.pin_code")
+            expected = str(defn.value) if defn is not None and defn.value is not None else "5555"
+        return verify_pin(entered_pin, expected)
 
 
 __all__ = [
@@ -838,6 +872,8 @@ __all__ = [
     "SCHEMA_VERSION",
     "SETTINGS_CATEGORIES",
     "build_default_setting_definitions",
+    "hash_pin",
     "resolve_default_settings_path",
     "thresholds_from_settings",
+    "verify_pin",
 ]

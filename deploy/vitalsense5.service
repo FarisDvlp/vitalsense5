@@ -1,0 +1,28 @@
+[Unit]
+Description=VitalSense5 Clinical PPG Kiosk Monitor
+After=graphical.target systemd-udev-settle.service
+Wants=graphical.target
+
+[Service]
+Type=simple
+User=vitalsense
+Group=vitalsense
+SupplementaryGroups=dialout video input
+WorkingDirectory=/opt/vitalsense5
+Environment=DISPLAY=:0
+Environment=QT_QPA_PLATFORM=xcb
+Environment=VITALSENSE5_SERIAL=1
+# Leave serial port & baudrate unset here so persisted settings.json overrides take effect
+# (built-in defaults remain /dev/ttyAMA0 @ 460800 when unset in settings.json).
+Environment=VITALSENSE5_SETTINGS_PATH=/var/lib/vitalsense5/settings.json
+Environment=VITALSENSE5_LOG_DIR=/var/log/vitalsense5
+ExecStart=/opt/vitalsense5/.venv/bin/python -m vitalsense5 --kiosk --serial
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=graphical.target

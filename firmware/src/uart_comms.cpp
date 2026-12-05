@@ -21,6 +21,7 @@ namespace vs5 {
 // Extern inter-core synchronization primitives defined in main.cpp
 extern QueueHandle_t        g_ppgSampleQueue;
 extern QueueHandle_t        g_cmdQueue;
+extern QueueHandle_t        g_cmdAckQueue;
 extern SemaphoreHandle_t    g_powerHealthMutex;
 extern PowerHealthTelemetry g_powerHealthState;
 
@@ -261,15 +262,28 @@ void taskUartCommsEntry(void* pvParameters) {
                         ack_buf,
                         sizeof(ack_buf)
                     );
-                    Serial1.print(ack_buf);
 
-                    if (valid) {
-                        if (cmd.type == CommandType::GET_STATUS) {
-                            s_immediateTelemetryRequested = true;
-                        } else if (g_cmdQueue != nullptr) {
-                            xQueueSend(g_cmdQueue, &cmd, 0);
-                        }
+                    if (!valid) {
+                        // Parse/validation error: report immediately
+                        Serial1.print(ack_buf);
+                    } else if (cmd.type == CommandType::GET_STATUS) {
+                        // Handled directly on Core 0
+                        s_immediateTelemetryRequested = true;
+                        Serial1.print(ack_buf);
+                    } else if (g_cmdQueue == nullptr ||
+                               xQueueSend(g_cmdQueue, &cmd, 0) != pdTRUE) {
+                        // Queue full or unavailable: report failure instead of false ok:1
+                        char err_buf[160];
+                        formatCommandResultAck(
+                            err_buf,
+                            sizeof(err_buf),
+                            cmd,
+                            false,
+                            "cmd_queue_full"
+                        );
+                        Serial1.print(err_buf);
                     }
+                    // Otherwise Core 1 executes the command and posts the true ACK/ERR to g_cmdAckQueue
                 }
                 rx_pos = 0;
             } else if (!rx_overflow) {
@@ -280,6 +294,15 @@ void taskUartCommsEntry(void* pvParameters) {
                     rx_overflow = true;
                     rx_pos = 0;
                 }
+            }
+        }
+
+        // 2b. Transmit post-execution command ACK/ERR frames returned by Core 1
+        CommandAck cmd_ack{};
+        while (g_cmdAckQueue != nullptr &&
+               xQueueReceive(g_cmdAckQueue, &cmd_ack, 0) == pdTRUE) {
+            if (cmd_ack.line[0] != '\0') {
+                Serial1.print(cmd_ack.line);
             }
         }
 

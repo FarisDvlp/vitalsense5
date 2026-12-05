@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import datetime
+import threading
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -1423,6 +1424,8 @@ def _parse_sweep_window(raw: object) -> float:
 class SettingsCoordinator(QObject):
     """Translates SettingsPort updates and actions into live effects on MainWindow & ports."""
 
+    _hw_tx_finished = pyqtSignal(bool, str, object)
+
     def __init__(
         self,
         *,
@@ -1439,11 +1442,45 @@ class SettingsCoordinator(QObject):
         self._sys = system_control
         self._audio = alarm_audio
         self._adapter_factory = adapter_factory
+        self._hw_tx_finished.connect(self._on_hw_tx_finished)
 
         self._led_debounce_timer = QTimer(self)
         self._led_debounce_timer.setSingleShot(True)
         self._led_debounce_timer.setInterval(250)
         self._led_debounce_timer.timeout.connect(self._flush_led_current)
+
+    def _on_hw_tx_finished(self, ok: bool, msg: str, on_done: object) -> None:
+        if sip.isdeleted(self._window):
+            return
+        if callable(on_done):
+            on_done(ok, msg)
+        elif msg:
+            self._window._show_toast(msg, level="success" if ok else "warning")
+
+    def _dispatch_hw_tx(
+        self,
+        work_fn: Callable[[], tuple[bool, str]],
+        *,
+        on_done: Callable[[bool, str], None] | None = None,
+    ) -> None:
+        """Execute blocking UART TX commands off the Qt GUI thread."""
+
+        def _worker() -> None:
+            try:
+                ok, msg = work_fn()
+            except Exception as exc:
+                ok, msg = False, f"UART command failed: {exc}"
+            if not sip.isdeleted(self):
+                try:
+                    self._hw_tx_finished.emit(bool(ok), str(msg), on_done)
+                except RuntimeError:
+                    pass
+
+        threading.Thread(
+            target=_worker,
+            name="vitalsense5-uart-tx",
+            daemon=True,
+        ).start()
 
     def _safe_get(self, key: str, default: Any) -> Any:
         try:
@@ -1540,8 +1577,8 @@ class SettingsCoordinator(QObject):
 
         if key == "sensor.mode":
             if isinstance(vp, HardwareCommandPort):
-                ok, msg = vp.send_sensor_mode(str(value))
-                self._window._show_toast(msg, level="success" if ok else "warning")
+                mode_val = str(value)
+                self._dispatch_hw_tx(lambda port=vp, m=mode_val: port.send_sensor_mode(m))
             else:
                 self._window._show_toast(f"Sensor mode: {value}", level="info")
             return
@@ -1595,8 +1632,8 @@ class SettingsCoordinator(QObject):
 
         if key == "hw.ir_finger_threshold":
             if isinstance(vp, HardwareCommandPort):
-                ok, msg = vp.send_ir_threshold(int(round(float(value))))  # type: ignore[arg-type]
-                self._window._show_toast(msg, level="success" if ok else "warning")
+                thresh = int(round(float(value)))  # type: ignore[arg-type]
+                self._dispatch_hw_tx(lambda port=vp, t=thresh: port.send_ir_threshold(t))
             return
 
         if key == "source.adapter_mode":
@@ -1664,9 +1701,8 @@ class SettingsCoordinator(QObject):
 
         if key == "hw.reset_sensor":
             if isinstance(vp, HardwareCommandPort):
-                ok, msg = vp.send_reset_sensor()
                 self._window.main_screen.ppg_canvas.clear_waveform()
-                self._window._show_toast(msg, level="success" if ok else "warning")
+                self._dispatch_hw_tx(lambda port=vp: port.send_reset_sensor())
             else:
                 self._window.main_screen.ppg_canvas.clear_waveform()
                 self._window._show_toast("Sensor buffers cleared (Mock)", level="info")
@@ -1674,11 +1710,17 @@ class SettingsCoordinator(QObject):
 
         if key == "hw.get_status":
             if isinstance(vp, HardwareCommandPort):
-                ok, msg = vp.request_status()
-                self._window._show_toast(msg, level="success" if ok else "warning")
+                def _after_status(ok: bool, msg: str) -> None:
+                    self._window._show_toast(msg, level="success" if ok else "warning")
+                    self._window.refresh_diagnostics_now()
+
+                self._dispatch_hw_tx(
+                    lambda port=vp: port.request_status(),
+                    on_done=_after_status,
+                )
             else:
                 self._window._show_toast("Telemetry refreshed (Mock)", level="info")
-            self._window.refresh_diagnostics_now()
+                self._window.refresh_diagnostics_now()
             return
 
         if key == "dev.lock_now":
@@ -1711,14 +1753,24 @@ class SettingsCoordinator(QObject):
             self.apply_all_initial()
             self._window.settings_screen.reload_current_category()
             if isinstance(vp, HardwareCommandPort):
-                vp.send_sensor_mode(str(self._safe_get("sensor.mode", "Auto")))
-                vp.send_led_current(
-                    int(round(float(self._safe_get("hw.led_red_pa", 36)))),
-                    int(round(float(self._safe_get("hw.led_ir_pa", 36)))),
-                )
-                vp.send_ir_threshold(
-                    int(round(float(self._safe_get("hw.ir_finger_threshold", 50000))))
-                )
+                mode_val = str(self._safe_get("sensor.mode", "Auto"))
+                red_val = int(round(float(self._safe_get("hw.led_red_pa", 36))))
+                ir_val = int(round(float(self._safe_get("hw.led_ir_pa", 36))))
+                thresh_val = int(round(float(self._safe_get("hw.ir_finger_threshold", 50000))))
+
+                def _sync_factory_hw(
+                    port: HardwareCommandPort = vp,
+                    m: str = mode_val,
+                    r: int = red_val,
+                    ir: int = ir_val,
+                    t: int = thresh_val,
+                ) -> tuple[bool, str]:
+                    port.send_sensor_mode(m)
+                    port.send_led_current(r, ir)
+                    port.send_ir_threshold(t)
+                    return True, ""
+
+                self._dispatch_hw_tx(_sync_factory_hw)
             self._window._show_toast("Factory defaults restored", level="success")
             return
 
@@ -1727,8 +1779,7 @@ class SettingsCoordinator(QObject):
         if isinstance(vp, HardwareCommandPort):
             red = int(round(float(self._safe_get("hw.led_red_pa", 36))))
             ir = int(round(float(self._safe_get("hw.led_ir_pa", 36))))
-            ok, msg = vp.send_led_current(red, ir)
-            self._window._show_toast(msg, level="success" if ok else "warning")
+            self._dispatch_hw_tx(lambda port=vp, r=red, i=ir: port.send_led_current(r, i))
 
     def _apply_brightness(self, percent: int, *, show_toast: bool = False) -> None:
         pct = max(20, min(100, int(percent)))
@@ -1786,8 +1837,8 @@ class SettingsCoordinator(QObject):
         )
         link_txt = (
             f"Port: {snap.uart_port or '--'} @ {snap.baudrate} | "
-            f"Uptime: {snap.esp32_uptime_s}s | Drops: {snap.queue_drops} | "
-            f"Last: {snap.last_ack_summary}"
+            f"Uptime: {snap.esp32_uptime_s}s | Q-Drops: {snap.queue_drops} | "
+            f"UART-Drops: {snap.uart_packet_drops} | Last: {snap.last_ack_summary}"
         )
         sensors_txt = (
             f"Active: {snap.active_source} | Clip: {int(snap.clip_present)} | "

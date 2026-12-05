@@ -15,6 +15,11 @@ from typing import Any
 import numpy as np
 
 from vitalsense5.algorithms.core.edge_pipeline import PPGEdgePipeline
+from vitalsense5.algorithms.core.morphology import detect_systolic_peaks
+from vitalsense5.algorithms.core.preprocessing import (
+    apply_bandpass_filter,
+    orient_ppg_polarity,
+)
 from vitalsense5.contracts import (
     AlarmLevel,
     AlarmThresholds,
@@ -50,17 +55,42 @@ def patient_record_to_demographics(patient: PatientRecord | None) -> dict[str, f
     }
 
 
+class _SlidingWindowMax:
+    """O(1) amortized sliding-window maximum using a monotonic decreasing deque."""
+
+    def __init__(self, maxlen: int) -> None:
+        self._maxlen = max(1, int(maxlen))
+        self._idx = 0
+        self._deque: deque[tuple[int, float]] = deque()
+
+    def reset(self) -> None:
+        self._idx = 0
+        self._deque.clear()
+
+    def push(self, val: float) -> float:
+        cur_idx = self._idx
+        self._idx += 1
+        dq = self._deque
+        while dq and dq[-1][1] <= val:
+            dq.pop()
+        dq.append((cur_idx, val))
+        cutoff = cur_idx - self._maxlen
+        while dq and dq[0][0] <= cutoff:
+            dq.popleft()
+        return dq[0][1]
+
+
 class _RedACNormalizer:
-    """Streaming DC-removal and adaptive amplitude normalizer for 18-bit Red PPG display."""
+    """O(1) streaming DC-removal and adaptive amplitude normalizer for 18-bit PPG display."""
 
     def __init__(self, sample_rate_hz: float = 200.0) -> None:
         self._alpha_dc = 2.0 / (max(1.0, sample_rate_hz) * 1.0 + 1.0)  # ~1s EMA
-        self._window = deque(maxlen=max(20, int(round(sample_rate_hz * 2.0))))
+        self._max_tracker = _SlidingWindowMax(max(20, int(round(sample_rate_hz * 2.0))))
         self._dc: float | None = None
 
     def reset(self) -> None:
         self._dc = None
-        self._window.clear()
+        self._max_tracker.reset()
 
     def push(self, raw_r: float) -> float:
         if self._dc is None:
@@ -68,8 +98,7 @@ class _RedACNormalizer:
             return 0.0
         self._dc += self._alpha_dc * (raw_r - self._dc)
         ac = raw_r - self._dc
-        self._window.append(abs(ac))
-        peak = max(self._window) if self._window else 0.0
+        peak = self._max_tracker.push(abs(ac))
         if peak < 1e-6:
             return 0.0
         normalized = (ac / peak) * 0.85
@@ -85,12 +114,12 @@ class _FilteredIRNormalizer:
         self._alpha_lp = 2.0 / (fs * 0.04 + 1.0)  # ~8 Hz lowpass smoothing
         self._dc: float | None = None
         self._lp: float = 0.0
-        self._window = deque(maxlen=max(20, int(round(fs * 2.0))))
+        self._max_tracker = _SlidingWindowMax(max(20, int(round(fs * 2.0))))
 
     def reset(self) -> None:
         self._dc = None
         self._lp = 0.0
-        self._window.clear()
+        self._max_tracker.reset()
 
     def push(self, raw_ir: float) -> float:
         if self._dc is None:
@@ -100,8 +129,7 @@ class _FilteredIRNormalizer:
         self._dc += self._alpha_hp * (raw_ir - self._dc)
         ac = raw_ir - self._dc
         self._lp += self._alpha_lp * (ac - self._lp)
-        self._window.append(abs(self._lp))
-        peak = max(self._window) if self._window else 0.0
+        peak = self._max_tracker.push(abs(self._lp))
         if peak < 1e-6:
             return 0.0
         normalized = (self._lp / peak) * 0.85
@@ -141,6 +169,7 @@ class SerialVitalAdapter:
         window_seconds: float = 60.0,
         inference_interval_s: float = 5.0,
         heartbeat_timeout_s: float = 2.0,
+        startup_grace_s: float = 5.0,
         patient_store: PatientStorePort | None = None,
         pipeline: PPGEdgePipeline | None = None,
         serial_factory: Callable[..., Any] | None = None,
@@ -155,8 +184,10 @@ class SerialVitalAdapter:
         self._baudrate = int(baudrate)
         self._sample_rate_hz = float(sample_rate_hz)
         self._window_samples = max(int(round(self._sample_rate_hz * 5.0)), int(round(self._sample_rate_hz * window_seconds)))
+        self._fast_bpm_samples = max(int(round(self._sample_rate_hz * 5.0)), 100)
         self._inference_interval_s = max(0.5, float(inference_interval_s))
         self._heartbeat_timeout_s = max(0.5, float(heartbeat_timeout_s))
+        self._startup_grace_s = max(0.5, float(startup_grace_s))
         self._patient_store = patient_store
         self._serial_factory = serial_factory
 
@@ -198,6 +229,12 @@ class SerialVitalAdapter:
         # Extended diagnostics state
         self._esp32_uptime_s: int = 0
         self._queue_drops: int = 0
+        self._uart_packet_drops: int = 0
+        self._sample_rx_count: int = 0
+        self._drop_events: deque[tuple[int, int]] = deque()
+        self._last_sample_seq: int | None = None
+        self._last_sample_ts_ms: int | None = None
+        self._last_sample_packet_time: float | None = None
         self._clip_present: bool = False
         self._onboard_present: bool = False
         self._raw_red: int = 0
@@ -207,6 +244,7 @@ class SerialVitalAdapter:
         self._sqi_score: float = 0.0
         self._last_inference_ms: float = 0.0
 
+        self._started_at: float | None = None
         self._last_packet_time: float | None = None
         self._uart_state = ConnectionState.DISCONNECTED
         self._esp32_state = ConnectionState.DISCONNECTED
@@ -242,6 +280,7 @@ class SerialVitalAdapter:
             if self._running:
                 return
             self._running = True
+            self._started_at = time.monotonic()
             self._uart_state = ConnectionState.RECONNECTING
             self._esp32_state = ConnectionState.RECONNECTING
             self._status_message = f"Connecting to {self._port}"
@@ -263,6 +302,7 @@ class SerialVitalAdapter:
         """Stop background threads and close the serial port."""
         with self._lock:
             self._running = False
+            self._started_at = None
             conn = self._serial_conn
             self._serial_conn = None
             ack_event = self._ack_event
@@ -348,13 +388,42 @@ class SerialVitalAdapter:
             time.sleep(0.25)
 
     def run_inference_once(self) -> bool:
-        """Execute one PPGEdgePipeline cycle if a full IR window is available."""
+        """Execute one PPGEdgePipeline cycle (or fast warm-up HR if 5s..60s buffered)."""
         with self._lock:
-            if len(self._ir_buffer) < self._window_samples:
-                return False
             if self._sensor_state == SensorState.FINGER_OFF:
                 return False
-            ir_window = np.array(self._ir_buffer, dtype=np.float64)
+            buf_len = len(self._ir_buffer)
+            if buf_len < self._fast_bpm_samples:
+                return False
+            if buf_len < self._window_samples:
+                ir_short = np.array(self._ir_buffer, dtype=np.float64)
+                is_full_window = False
+                window_drops = 0
+            else:
+                ir_window = np.array(self._ir_buffer, dtype=np.float64)
+                is_full_window = True
+                cutoff_sample = self._sample_rx_count - self._window_samples
+                while self._drop_events and self._drop_events[0][0] <= cutoff_sample:
+                    self._drop_events.popleft()
+                window_drops = sum(missed for _, missed in self._drop_events)
+
+        if not is_full_window:
+            self._run_fast_warmup_bpm(ir_short)
+            return False
+
+        # Guard against excessive UART packet discontinuities in the 60s window (>5% missing)
+        max_allowed_drops = max(10, int(round(self._window_samples * 0.05)))
+        if window_drops > max_allowed_drops:
+            logger.warning(
+                "Skipping PPG inference window due to excessive UART packet drops (%d > %d)",
+                window_drops,
+                max_allowed_drops,
+            )
+            with self._lock:
+                self._sqi_status = f"UART_PACKET_LOSS ({window_drops} dropped)"
+                if self._sensor_state != SensorState.FINGER_OFF:
+                    self._sensor_state = SensorState.POOR_SIGNAL
+            return True
 
         demographics = self._read_active_demographics()
         result = self._pipeline.process_window(
@@ -364,6 +433,52 @@ class SerialVitalAdapter:
         )
         self._apply_pipeline_result(result)
         return True
+
+    def _run_fast_warmup_bpm(self, ir_short: np.ndarray) -> None:
+        """Compute fast HR (BPM) during the 5s..60s warm-up window before full inference."""
+        try:
+            if float(np.std(ir_short)) < 1e-6:
+                return
+            filt = apply_bandpass_filter(
+                ir_short, lowcut=0.5, highcut=8.0, fs=self._sample_rate_hz, order=4
+            )
+            _, oriented_filt, _ = orient_ppg_polarity(
+                ir_short, filtered_signal=filt, fs=self._sample_rate_hz
+            )
+            std_f = float(np.std(oriented_filt))
+            if std_f < 1e-8:
+                return
+            norm_f = (oriented_filt - float(np.mean(oriented_filt))) / std_f
+            peaks = detect_systolic_peaks(norm_f, fs=self._sample_rate_hz, min_distance_sec=0.25)
+            if len(peaks) < 3:
+                return
+            ppi_ms = np.diff(peaks) * (1000.0 / self._sample_rate_hz)
+            valid_ppi = ppi_ms[(ppi_ms >= 250.0) & (ppi_ms <= 2000.0)]
+            if len(valid_ppi) < 2:
+                return
+            med_ppi = float(np.median(valid_ppi))
+            if med_ppi <= 0.0 or not math.isfinite(med_ppi):
+                return
+            bpm = int(round(60000.0 / med_ppi))
+            if not (30 <= bpm <= 220):
+                return
+            with self._lock:
+                if self._sensor_state == SensorState.FINGER_OFF:
+                    return
+                prev = self._latest_vitals
+                self._latest_vitals = VitalSnapshot(
+                    prv_rmssd_ms=prev.prv_rmssd_ms,
+                    rr_brpm=prev.rr_brpm,
+                    pi_percent=prev.pi_percent,
+                    spo2_percent=prev.spo2_percent,
+                    bp_sys_mmhg=prev.bp_sys_mmhg,
+                    bp_dia_mmhg=prev.bp_dia_mmhg,
+                    bpm=bpm,
+                    alarms=prev.alarms,
+                    timestamp=datetime.now(),
+                )
+        except Exception:
+            return
 
     def _read_active_demographics(self) -> dict[str, float] | None:
         if self._patient_store is None:
@@ -389,13 +504,11 @@ class SerialVitalAdapter:
             if self._sensor_state == SensorState.FINGER_OFF:
                 return
 
-            if not result.get("is_valid", False):
-                status = str(result.get("status", ""))
-                if "SQI_REJECTED" in status:
-                    self._sensor_state = SensorState.POOR_SIGNAL
+            status = str(result.get("status", ""))
+            if "SQI_REJECTED" in status:
+                self._sensor_state = SensorState.POOR_SIGNAL
                 return
 
-            self._sensor_state = SensorState.OK
             rr_dict = result.get("rr", {})
             prv_dict = result.get("prv", {})
             bp_dict = result.get("bp", {})
@@ -422,6 +535,12 @@ class SerialVitalAdapter:
             )
             mean_ppi = float(prv_dict.get("mean_ppi", 0.0)) if prv_dict.get("is_valid") else 0.0
             bpm = int(round(60000.0 / mean_ppi)) if mean_ppi > 0.0 and math.isfinite(mean_ppi) else None
+
+            any_valid = any(v is not None for v in (prv_rmssd, rr_brpm, bp_sys, bp_dia, bpm))
+            if not any_valid and not result.get("is_valid", False):
+                return
+
+            self._sensor_state = SensorState.OK
 
             alarms = compute_vital_alarms(
                 prv_rmssd_ms=prv_rmssd,
@@ -463,9 +582,9 @@ class SerialVitalAdapter:
             self._esp32_state = ConnectionState.CONNECTED
 
             if pkt_type == "s":
-                self._handle_sample_packet(msg)
+                self._handle_sample_packet(msg, now=now)
             elif pkt_type == "t":
-                self._handle_telemetry_packet(msg)
+                self._handle_telemetry_packet(msg, now=now)
             elif pkt_type in ("ack", "err"):
                 self._handle_ack_or_err_packet(msg)
 
@@ -503,7 +622,7 @@ class SerialVitalAdapter:
             self._ack_response = (ok, summary)
             self._ack_event.set()
 
-    def _handle_sample_packet(self, msg: dict[str, Any]) -> None:
+    def _handle_sample_packet(self, msg: dict[str, Any], *, now: float | None = None) -> None:
         try:
             raw_r = float(msg["r"])
             raw_ir = float(msg["ir"])
@@ -512,8 +631,32 @@ class SerialVitalAdapter:
         if not (math.isfinite(raw_r) and math.isfinite(raw_ir)):
             return
 
+        self._last_sample_packet_time = time.monotonic() if now is None else now
         self._raw_red = int(round(raw_r))
         self._raw_ir = int(round(raw_ir))
+
+        self._sample_rx_count += 1
+        # Monitor seq & ts for dropped UART sample packets
+        if "seq" in msg:
+            try:
+                seq = int(msg["seq"]) & 0xFFFFFFFF
+                if self._last_sample_seq is not None:
+                    delta = (seq - self._last_sample_seq) & 0xFFFFFFFF
+                    if 1 < delta < 0x80000000:
+                        missed = delta - 1
+                        self._uart_packet_drops += missed
+                        self._drop_events.append((self._sample_rx_count, missed))
+                        cutoff = self._sample_rx_count - self._window_samples
+                        while self._drop_events and self._drop_events[0][0] <= cutoff:
+                            self._drop_events.popleft()
+                self._last_sample_seq = seq
+            except (TypeError, ValueError):
+                pass
+        if "ts" in msg:
+            try:
+                self._last_sample_ts_ms = int(msg["ts"])
+            except (TypeError, ValueError):
+                pass
 
         src = msg.get("src")
         if isinstance(src, str) and src:
@@ -536,17 +679,15 @@ class SerialVitalAdapter:
             self._sensor_state = SensorState.CALIBRATING
 
         self._ir_buffer.append(raw_ir)
-        norm_r = self._red_normalizer.push(raw_r)
-        norm_ir = self._ir_normalizer.push(raw_ir)
-        norm_filt_ir = self._filtered_ir_normalizer.push(raw_ir)
+        # Only normalize the actively plotted channel (O(1) hot path)
         if self._ppg_channel == "IR (AC)":
-            self._waveform_queue.append(norm_ir)
+            self._waveform_queue.append(self._ir_normalizer.push(raw_ir))
         elif self._ppg_channel == "Filtered IR":
-            self._waveform_queue.append(norm_filt_ir)
+            self._waveform_queue.append(self._filtered_ir_normalizer.push(raw_ir))
         else:
-            self._waveform_queue.append(norm_r)
+            self._waveform_queue.append(self._red_normalizer.push(raw_r))
 
-    def _handle_telemetry_packet(self, msg: dict[str, Any]) -> None:
+    def _handle_telemetry_packet(self, msg: dict[str, Any], *, now: float | None = None) -> None:
         if "v" in msg:
             try:
                 v = float(msg["v"])
@@ -599,7 +740,15 @@ class SerialVitalAdapter:
         if "f" in msg:
             try:
                 if int(msg["f"]) == 0:
-                    self._set_finger_off_locked()
+                    # Do not let a single 1 Hz telemetry f=0 bypass the 250 ms debounce
+                    # while 200 Hz sample packets ("type":"s") are actively streaming.
+                    cur_ts = time.monotonic() if now is None else now
+                    sample_stream_active = (
+                        self._last_sample_packet_time is not None
+                        and (cur_ts - self._last_sample_packet_time) < 0.5
+                    )
+                    if not sample_stream_active:
+                        self._set_finger_off_locked()
                 elif self._sensor_state == SensorState.FINGER_OFF:
                     self._finger_off_streak = 0
                     self._sensor_state = SensorState.CALIBRATING
@@ -613,10 +762,13 @@ class SerialVitalAdapter:
         self._red_normalizer.reset()
         self._ir_normalizer.reset()
         self._filtered_ir_normalizer.reset()
+        self._drop_events.clear()
         self._latest_vitals = self._empty_vitals()
 
     def _is_heartbeat_timed_out_locked(self) -> bool:
         if self._last_packet_time is None:
+            if self._running and self._started_at is not None:
+                return (time.monotonic() - self._started_at) > self._startup_grace_s
             return False
         return (time.monotonic() - self._last_packet_time) > self._heartbeat_timeout_s
 
@@ -661,6 +813,15 @@ class SerialVitalAdapter:
                 esp32_state = ConnectionState.DISCONNECTED
                 sensor_source = "none"
                 status_msg = "UART / ESP32 heartbeat timeout"
+            elif (
+                self._sensor_state == SensorState.CALIBRATING
+                and uart_state == ConnectionState.CONNECTED
+                and len(self._ir_buffer) > 0
+                and len(self._ir_buffer) < self._window_samples
+            ):
+                elapsed_s = int(len(self._ir_buffer) / self._sample_rate_hz)
+                total_s = int(round(self._window_samples / self._sample_rate_hz))
+                status_msg = f"Calibrating: {elapsed_s}s / {total_s}s"
 
             return DeviceStatus(
                 uart_state=uart_state,
@@ -806,7 +967,11 @@ class SerialVitalAdapter:
         if channel not in ("Red (AC)", "IR (AC)", "Filtered IR"):
             raise ValueError(f"Unsupported PPG channel: {channel!r}")
         with self._lock:
-            self._ppg_channel = channel
+            if self._ppg_channel != channel:
+                self._ppg_channel = channel
+                self._red_normalizer.reset()
+                self._ir_normalizer.reset()
+                self._filtered_ir_normalizer.reset()
 
     def set_sqi_gate_enabled(self, enabled: bool) -> None:
         with self._lock:
@@ -849,6 +1014,7 @@ class SerialVitalAdapter:
                 baudrate=self._baudrate,
                 esp32_uptime_s=self._esp32_uptime_s,
                 queue_drops=self._queue_drops,
+                uart_packet_drops=self._uart_packet_drops,
                 last_ack_summary=self._last_ack_summary,
                 active_source="none" if timed_out else self._active_source,
                 clip_present=False if timed_out else self._clip_present,

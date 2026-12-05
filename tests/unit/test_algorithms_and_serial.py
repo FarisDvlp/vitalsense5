@@ -215,8 +215,15 @@ def test_serial_adapter_finger_off_and_heartbeat_timeout() -> None:
     adapter.ingest_ndjson_line('{"type":"s","seq":1,"ts":5,"r":90000,"ir":120000,"src":"onboard","f":1}')
     assert adapter.device_status().uart_state == ConnectionState.CONNECTED
 
-    # Telemetry f=0 triggers FINGER_OFF and clears waveform queue
+    # A single 1 Hz telemetry f=0 while sample packets are streaming must NOT bypass 250ms debounce
     adapter.ingest_ndjson_line('{"type":"t","up":12,"src":"onboard","f":0,"v":7.9,"soc":75,"chg":0}')
+    assert adapter.device_status().sensor_state != SensorState.FINGER_OFF
+
+    # 250ms (50 samples @ 200 Hz) of f=0 sample packets triggers FINGER_OFF and clears waveform queue
+    for seq in range(2, 52):
+        adapter.ingest_ndjson_line(
+            f'{{"type":"s","seq":{seq},"ts":{seq * 5},"r":1000,"ir":1000,"src":"onboard","f":0}}'
+        )
     assert adapter.device_status().sensor_state == SensorState.FINGER_OFF
     assert adapter.pop_waveform_samples().samples == []
     assert adapter.latest_vitals().bp_sys_mmhg is None
@@ -231,7 +238,9 @@ def test_serial_adapter_finger_off_and_heartbeat_timeout() -> None:
     assert status.esp32_state == ConnectionState.DISCONNECTED
 
 
-def test_resolve_vital_adapter_falls_back_to_mock_when_port_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_resolve_vital_adapter_never_falls_back_to_mock_when_serial_explicit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     store = InMemoryPatientStore()
     monkeypatch.delenv("VITALSENSE5_SERIAL", raising=False)
     adapter = _resolve_vital_adapter(
@@ -239,7 +248,7 @@ def test_resolve_vital_adapter_falls_back_to_mock_when_port_missing(monkeypatch:
         use_serial=True,
         serial_port="/nonexistent/ttyAMA0_missing",
     )
-    assert isinstance(adapter, MockVitalDataAdapter)
+    assert isinstance(adapter, SerialVitalAdapter)
 
     adapter_default = _resolve_vital_adapter(
         patient_store=store,
@@ -346,6 +355,8 @@ def test_serial_vital_adapter_tracks_sensor_source_and_finger_status() -> None:
     assert st.sensor_source == "onboard"
     assert st.sensor_state != SensorState.FINGER_OFF
 
+    # Telemetry f=0 triggers FINGER_OFF once sample stream is idle (>0.5s since last "s")
+    adapter._last_sample_packet_time = time.monotonic() - 1.0  # noqa: SLF001
     adapter.ingest_ndjson_line(
         '{"type":"t","up":5,"src":"clip","clip":1,"ob":1,"f":0,"v":8.1,"i":100,"soc":90,"chg":0,"drp":0}'
     )

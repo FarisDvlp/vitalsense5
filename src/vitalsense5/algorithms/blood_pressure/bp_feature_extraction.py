@@ -1018,6 +1018,7 @@ def extract_features_from_window(
     include_demographics: bool = False,
     demographics: Optional[Dict[str, float]] = None,
     feature_set: Optional[Union[str, int]] = None,
+    precomputed_peaks: Optional[np.ndarray] = None,
 ) -> Union[np.ndarray, Dict[str, float]]:
     """
     Extracts physiological & demographic features from a 60s PPG buffer.
@@ -1074,7 +1075,9 @@ def extract_features_from_window(
         norm = detrend_signal(filtered, type='linear')
 
     # 2. Fiducials & Beat-Level Features (Categories A, B, C: 57 features)
-    fiducials: FiducialResult = extract_all_fiducials(norm, fs=fs)
+    fiducials: FiducialResult = extract_all_fiducials(
+        norm, fs=fs, precomputed_peaks=precomputed_peaks
+    )
     beat_features_list: List[Dict[str, float]] = []
 
     for i, beat in enumerate(fiducials.beats):

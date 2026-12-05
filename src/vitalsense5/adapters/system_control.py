@@ -6,6 +6,7 @@ import importlib
 import logging
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -54,25 +55,75 @@ class LinuxRPiSystemControl:
                             return True, f"Backlight set to {pct}%"
                     except OSError as exc:
                         logger.debug("Backlight write failed for %s: %s", entry, exc)
-        return False, f"Software brightness set to {pct}%"
+
+        # Optional HDMI DDC/CI hardware brightness fallback if ddcutil is installed
+        ddcutil_bin = shutil.which("ddcutil")
+        if ddcutil_bin:
+            try:
+                proc = subprocess.run(
+                    [ddcutil_bin, "setvcp", "10", str(pct)],
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    return True, f"HDMI DDC backlight set to {pct}%"
+            except Exception as exc:
+                logger.debug("ddcutil brightness control unavailable: %s", exc)
+
+        return False, f"Software brightness set to {pct}% (HDMI dimmer)"
+
+    @staticmethod
+    def _run_systemctl_power_action(action: str, verb: str) -> tuple[bool, str]:
+        try:
+            proc = subprocess.run(
+                ["systemctl", action],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True, f"{verb} VitalSense5..."
+            # Fallback to non-interactive sudoers rule if Polkit is unavailable
+            sudo_bin = shutil.which("sudo")
+            if sudo_bin:
+                sudo_proc = subprocess.run(
+                    [sudo_bin, "-n", "systemctl", action],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    check=False,
+                )
+                if sudo_proc.returncode == 0:
+                    return True, f"{verb} VitalSense5..."
+            detail = (proc.stderr or proc.stdout or "").strip()
+            if detail:
+                return False, f"{verb} failed (rc={proc.returncode}): {detail}"
+            return False, f"{verb} failed (rc={proc.returncode})"
+        except Exception as exc:
+            return False, f"{verb} failed: {exc}"
 
     def reboot_device(self) -> tuple[bool, str]:
-        try:
-            subprocess.Popen(["systemctl", "reboot"])
-            return True, "Rebooting VitalSense5..."
-        except Exception as exc:
-            return False, f"Reboot failed: {exc}"
+        return self._run_systemctl_power_action("reboot", "Rebooting")
 
     def shutdown_device(self) -> tuple[bool, str]:
-        try:
-            subprocess.Popen(["systemctl", "poweroff"])
-            return True, "Shutting down VitalSense5..."
-        except Exception as exc:
-            return False, f"Shutdown failed: {exc}"
+        return self._run_systemctl_power_action("poweroff", "Shutting down")
+
+    @staticmethod
+    def _build_restart_argv() -> list[str]:
+        if sys.argv and Path(sys.argv[0]).name == "__main__.py":
+            return [sys.executable, "-m", "vitalsense5", *sys.argv[1:]]
+        return [sys.executable, *sys.argv]
 
     def restart_application(self) -> tuple[bool, str]:
+        if os.environ.get("INVOCATION_ID") or os.environ.get("NOTIFY_SOCKET"):
+            # Under systemd (Restart=always), exiting cleanly triggers a fresh service launch
+            sys.exit(42)
         try:
-            os.execv(sys.executable, [sys.executable, *sys.argv])
+            argv = self._build_restart_argv()
+            os.execv(sys.executable, argv)
             return True, "Restarting application..."
         except Exception as exc:
             return False, f"Restart failed: {exc}"

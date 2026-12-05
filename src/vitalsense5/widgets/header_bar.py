@@ -203,6 +203,11 @@ class StatusHeaderBar(QWidget):
         self._last_status = DeviceStatus()
         self._low_battery_warn_pct: int = 20
         self._low_battery_crit_pct: int = 10
+        self._local_only_mode: bool = False
+        self._last_clock_text: str | None = None
+        self._last_batt_key: tuple[int | None, bool, int, int] | None = None
+        self._last_cloud_key: tuple[CloudState, bool] | None = None
+        self._last_conn_key: tuple[ConnectionState, ConnectionState, bool] | None = None
 
         # Single VS5 logo SVG at exact Figma coordinates (31, 24, 87, 92)
         self.vs5_logo = _SvgBadgeWidget(
@@ -311,6 +316,9 @@ class StatusHeaderBar(QWidget):
         self.set_active_patient_name(name)
 
     def set_datetime_text(self, text: str) -> None:
+        if text == self._last_clock_text:
+            return
+        self._last_clock_text = text
         elided = self.lbl_datetime.fontMetrics().elidedText(
             text,
             Qt.TextElideMode.ElideRight,
@@ -323,8 +331,17 @@ class StatusHeaderBar(QWidget):
         day_name = _WEEKDAYS_ID[dt.weekday()]
         self.set_datetime_text(f"{dt:%d/%m} {day_name} {dt:%H:%M}")
 
+    def set_local_only_mode(self, enabled: bool) -> None:
+        """Display neutral 'LOCAL' badge when CloudState is OFFLINE in local-first pilot mode."""
+        flag = bool(enabled)
+        if self._local_only_mode != flag:
+            self._local_only_mode = flag
+            self._last_cloud_key = None
+            self.update_device_status(self._last_status)
+
     def set_uart_visible(self, visible: bool) -> None:
         self._show_connection_status = bool(visible)
+        self._last_conn_key = None
         self._apply_connection_labels(self._last_status)
 
     def set_low_battery_warn_pct(self, percent: int) -> None:
@@ -333,47 +350,65 @@ class StatusHeaderBar(QWidget):
         self._low_battery_warn_pct = clamped
         self._low_battery_crit_pct = min(10, clamped - 5)
         self.battery_icon.set_thresholds(clamped)
+        self._last_batt_key = None
         self.update_device_status(self._last_status)
 
     def update_device_status(self, status: DeviceStatus) -> None:
         self._last_status = status
 
-        # Battery
+        # Battery (diff-checked to avoid redundant QSS reparses at 30 Hz)
         pct = _safe_battery_percent(status.battery_percent)
-        if pct is None:
-            self.lbl_battery_pct.setText("--%")
-            self.lbl_battery_pct.setStyleSheet(f"color: {COLORS.TEXT_SECONDARY}; background: transparent;")
-            self.battery_icon.set_battery_state(0, is_charging=bool(status.is_charging))
-        else:
-            self.lbl_battery_pct.setText(f"{pct}%")
-            if pct <= self._low_battery_crit_pct:
-                self.lbl_battery_pct.setStyleSheet(f"color: {COLORS.BATTERY_CRITICAL}; background: transparent;")
-            elif pct <= self._low_battery_warn_pct:
-                self.lbl_battery_pct.setStyleSheet(f"color: {COLORS.BATTERY_LOW}; background: transparent;")
+        is_charging = bool(status.is_charging)
+        batt_key = (pct, is_charging, self._low_battery_warn_pct, self._low_battery_crit_pct)
+        if batt_key != self._last_batt_key:
+            self._last_batt_key = batt_key
+            if pct is None:
+                self.lbl_battery_pct.setText("--%")
+                self.lbl_battery_pct.setStyleSheet(f"color: {COLORS.TEXT_SECONDARY}; background: transparent;")
+                self.battery_icon.set_battery_state(0, is_charging=is_charging)
             else:
-                self.lbl_battery_pct.setStyleSheet(f"color: {COLORS.TEXT_PRIMARY}; background: transparent;")
-            self.battery_icon.set_battery_state(pct, is_charging=bool(status.is_charging))
+                self.lbl_battery_pct.setText(f"{pct}%")
+                if pct <= self._low_battery_crit_pct:
+                    self.lbl_battery_pct.setStyleSheet(f"color: {COLORS.BATTERY_CRITICAL}; background: transparent;")
+                elif pct <= self._low_battery_warn_pct:
+                    self.lbl_battery_pct.setStyleSheet(f"color: {COLORS.BATTERY_LOW}; background: transparent;")
+                else:
+                    self.lbl_battery_pct.setStyleSheet(f"color: {COLORS.TEXT_PRIMARY}; background: transparent;")
+                self.battery_icon.set_battery_state(pct, is_charging=is_charging)
 
-        # Cloud
-        if status.cloud_state == CloudState.ONLINE:
-            self.cloud_icon.set_tint_color(COLORS.CLOUD_ONLINE)
-            self.lbl_cloud_status.setVisible(False)
-            self.lbl_cloud_status.setText("")
-        elif status.cloud_state == CloudState.OFFLINE:
-            self.cloud_icon.set_tint_color(COLORS.CLOUD_OFFLINE)
-            self.lbl_cloud_status.setText("Cloud: Offline")
-            self.lbl_cloud_status.setStyleSheet(f"color: {COLORS.CLOUD_OFFLINE}; background: transparent;")
-            self.lbl_cloud_status.setVisible(True)
-        elif status.cloud_state == CloudState.SYNCING:
-            self.cloud_icon.set_tint_color(COLORS.BRAND_BLUE)
-            self.lbl_cloud_status.setText("Syncing...")
-            self.lbl_cloud_status.setStyleSheet(f"color: {COLORS.BRAND_BLUE}; background: transparent;")
-            self.lbl_cloud_status.setVisible(True)
-        else:
-            self.cloud_icon.set_tint_color(COLORS.ALARM_CRITICAL)
-            self.lbl_cloud_status.setText("Cloud Error")
-            self.lbl_cloud_status.setStyleSheet(f"color: {COLORS.ALARM_CRITICAL}; background: transparent;")
-            self.lbl_cloud_status.setVisible(True)
+        # Cloud (diff-checked)
+        cloud_key = (status.cloud_state, self._local_only_mode)
+        if cloud_key != self._last_cloud_key:
+            self._last_cloud_key = cloud_key
+            if status.cloud_state == CloudState.ONLINE:
+                self.cloud_icon.set_tint_color(COLORS.CLOUD_ONLINE)
+                self.lbl_cloud_status.setVisible(False)
+                self.lbl_cloud_status.setText("")
+            elif status.cloud_state == CloudState.OFFLINE:
+                if self._local_only_mode:
+                    self.cloud_icon.set_tint_color(COLORS.TEXT_SECONDARY)
+                    self.lbl_cloud_status.setText("LOCAL")
+                    self.lbl_cloud_status.setStyleSheet(
+                        f"color: {COLORS.TEXT_SECONDARY}; background: transparent;"
+                    )
+                    self.lbl_cloud_status.setVisible(True)
+                else:
+                    self.cloud_icon.set_tint_color(COLORS.CLOUD_OFFLINE)
+                    self.lbl_cloud_status.setText("Cloud: Offline")
+                    self.lbl_cloud_status.setStyleSheet(
+                        f"color: {COLORS.CLOUD_OFFLINE}; background: transparent;"
+                    )
+                    self.lbl_cloud_status.setVisible(True)
+            elif status.cloud_state == CloudState.SYNCING:
+                self.cloud_icon.set_tint_color(COLORS.BRAND_BLUE)
+                self.lbl_cloud_status.setText("Syncing...")
+                self.lbl_cloud_status.setStyleSheet(f"color: {COLORS.BRAND_BLUE}; background: transparent;")
+                self.lbl_cloud_status.setVisible(True)
+            else:
+                self.cloud_icon.set_tint_color(COLORS.ALARM_CRITICAL)
+                self.lbl_cloud_status.setText("Cloud Error")
+                self.lbl_cloud_status.setStyleSheet(f"color: {COLORS.ALARM_CRITICAL}; background: transparent;")
+                self.lbl_cloud_status.setVisible(True)
 
         self._apply_connection_labels(status)
 
@@ -381,6 +416,10 @@ class StatusHeaderBar(QWidget):
         self.update_device_status(status)
 
     def _apply_connection_labels(self, status: DeviceStatus) -> None:
+        conn_key = (status.uart_state, status.esp32_state, self._show_connection_status)
+        if conn_key == self._last_conn_key:
+            return
+        self._last_conn_key = conn_key
         uart_txt, uart_color = self._format_conn_line("UART", status.uart_state, pad_single=True)
         esp_txt, esp_color = self._format_conn_line("ESP32", status.esp32_state, pad_single=False)
         self.lbl_uart_status.setText(f"{uart_txt}\n{esp_txt}")

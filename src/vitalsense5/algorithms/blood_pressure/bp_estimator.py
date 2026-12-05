@@ -267,6 +267,7 @@ class BPEstimator:
         is_filtered: bool = False,
         fs: Optional[float] = None,
         demographics: Optional[Dict[str, float]] = None,
+        precomputed_peaks: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
         """
         Estimate Systolic (SBP), Diastolic (DBP), and Mean Arterial Pressure (MAP)
@@ -378,6 +379,7 @@ class BPEstimator:
                 include_demographics=use_demographics,
                 demographics=demographics,
                 feature_set=f_set,
+                precomputed_peaks=precomputed_peaks,
             )
         except Exception as e:
             return _invalid(f"FEATURE_EXTRACTION_ERROR: {e}")

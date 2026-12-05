@@ -9,8 +9,8 @@ description = "VitalSense5 PyQt6 ICU-style PPG monitor frontend"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "PyQt6>=6.10",
-    "Pillow>=11.0",
+    "PyQt6>=6.4",
+    "Pillow>=10.0",
     "numpy>=1.22.0",
     "scipy>=1.9.0",
     "pyserial>=3.5",
@@ -29,12 +29,12 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "vitalsense5.algorithms.blood_pressure" = ["models/*.json"]
-# Note: Bundled fonts/icons remain at repository-root `assets/` per PROJECT.md layout.
-# Editable installs (`pip install -e .`, requiring `setuptools`) and repo-root runs
-# (`PYTHONPATH=src`) resolve `assets/` automatically; non-editable installs should set
-# `VITALSENSE5_ASSETS_DIR` to the `assets/` directory path.
+
+[tool.setuptools.data-files]
+"share/vitalsense5/assets/fonts" = ["assets/fonts/*.ttf"]
+"share/vitalsense5/assets/icons" = ["assets/icons/*.svg"]
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 testpaths = ["tests"]
 addopts = "-q"

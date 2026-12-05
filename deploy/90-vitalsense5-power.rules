@@ -1,0 +1,13 @@
+// VitalSense5 Polkit rule allowing the 'vitalsense' service user to reboot/poweroff
+// via `systemctl reboot` and `systemctl poweroff` without root privileges.
+// Install to: /etc/polkit-1/rules.d/90-vitalsense5-power.rules
+
+polkit.addRule(function(action, subject) {
+    if ((action.id == "org.freedesktop.login1.reboot" ||
+         action.id == "org.freedesktop.login1.reboot-multiple-sessions" ||
+         action.id == "org.freedesktop.login1.power-off" ||
+         action.id == "org.freedesktop.login1.power-off-multiple-sessions") &&
+        subject.user == "vitalsense") {
+        return polkit.Result.YES;
+    }
+});

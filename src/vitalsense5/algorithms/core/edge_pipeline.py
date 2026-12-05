@@ -22,7 +22,12 @@ from typing import Any, Dict, Optional, Union
 
 import numpy as np
 
-from .preprocessing import preprocess_window
+from .morphology import detect_systolic_peaks
+from .preprocessing import (
+    apply_bandpass_filter,
+    orient_ppg_polarity,
+    preprocess_window,
+)
 from .sqi import SQIResult, evaluate_sqi
 from ..respiratory_rate.rr_estimator import RREstimator
 from ..HRV.prv_estimator import PRVEstimator
@@ -63,6 +68,7 @@ class PPGEdgePipeline:
         self.fs = float(fs)
         self.use_pure_python = bool(use_pure_python)
         self.sqi_gate_enabled: bool = True
+        self.auto_orient_polarity: bool = True
         self.rr_estimator = RREstimator(fs=self.fs)
         self.prv_estimator = PRVEstimator(fs=self.fs)
         self.bp_estimator = BPEstimator(
@@ -140,6 +146,11 @@ class PPGEdgePipeline:
                 }
             return {
                 "is_valid": False,
+                "rr_valid": False,
+                "prv_valid": False,
+                "bp_valid": False,
+                "bpm_valid": False,
+                "polarity_inverted": False,
                 "sqi": sqi_dict,
                 "rr": {
                     "rr_bpm": 0.0,
@@ -200,9 +211,18 @@ class PPGEdgePipeline:
                 f"INVALID_SHORT_BUFFER: Buffer length ({len(ppg_arr)}) < {min_samples} samples ({5.0}s @ {fs_val} Hz)"
             )
 
-        # 2. SQI Quality Gating (< 5 ms execution)
+        # 2. Single-Pass Bandpass + Auto Polarity Orientation + SQI Quality Gating
         try:
-            sqi_res = evaluate_sqi(ppg_arr, fs=fs_val)
+            raw_filtered = apply_bandpass_filter(ppg_arr, lowcut=0.5, highcut=8.0, fs=fs_val, order=4)
+            if self.auto_orient_polarity:
+                oriented_raw, oriented_filtered, polarity_inverted = orient_ppg_polarity(
+                    ppg_arr,
+                    filtered_signal=raw_filtered,
+                    fs=fs_val,
+                )
+            else:
+                oriented_raw, oriented_filtered, polarity_inverted = ppg_arr, raw_filtered, False
+            sqi_res = evaluate_sqi(oriented_raw, filtered_signal=oriented_filtered, fs=fs_val)
         except Exception as err:
             return _reject(f"SQI_EVALUATION_ERROR: {err}")
 
@@ -212,54 +232,80 @@ class PPGEdgePipeline:
             "perfusion_index": float(sqi_res.perfusion_index) if np.isfinite(sqi_res.perfusion_index) else 0.0,
             "relative_power": float(sqi_res.relative_power) if np.isfinite(sqi_res.relative_power) else 0.0,
             "status": str(sqi_res.status),
+            "polarity_inverted": bool(polarity_inverted),
         }
 
         if self.sqi_gate_enabled and not sqi_res.is_valid:
             return _reject(f"SQI_REJECTED: {sqi_res.status}", sqi_dict=sqi_dict)
 
-        # 3. Single-Pass Signal Preprocessing
+        # 3. Single-Pass Signal Preprocessing (reuses oriented_filtered -> zero duplicate filtfilt)
         try:
-            prep = preprocess_window(ppg_arr, fs=fs_val)
+            prep = preprocess_window(oriented_raw, fs=fs_val, filtered_signal=oriented_filtered)
         except Exception as err:
             return _reject(f"PREPROCESSING_ERROR: {err}", sqi_dict=sqi_dict)
 
-        # 4. Dispatch to Domain Estimators with is_filtered=True
+        # 4. Shared Systolic Peak Detection (runs once, reused by RR, PRV, and BP)
+        try:
+            shared_peaks = detect_systolic_peaks(prep.normalized, fs=fs_val, min_distance_sec=0.25)
+        except Exception:
+            shared_peaks = None
+
+        # 5. Dispatch to Domain Estimators with is_filtered=True & shared peaks
         # RR and PRV receive Z-score normalized buffer for peak detection;
         # BP receives detrended buffer to preserve true pulsatile AC amplitude dynamics
-        res_rr = self.rr_estimator.estimate(prep.normalized, is_filtered=True, fs=fs_val)
-        res_prv = self.prv_estimator.estimate(prep.normalized, is_filtered=True, fs=fs_val)
+        res_rr = self.rr_estimator.estimate(
+            prep.normalized,
+            is_filtered=True,
+            fs=fs_val,
+            precomputed_peaks=shared_peaks,
+        )
+        res_prv = self.prv_estimator.estimate(
+            prep.normalized,
+            is_filtered=True,
+            fs=fs_val,
+            precomputed_peaks=shared_peaks,
+        )
         res_bp = self.bp_estimator.estimate(
             prep.detrended,
             is_filtered=True,
             fs=fs_val,
             demographics=demographics,
+            precomputed_peaks=shared_peaks,
         )
 
         total_latency_ms = float((time.perf_counter() - t0) * 1000.0)
 
-        # Determine overall validity
+        # Determine per-vital and overall validity (decoupled so one failed estimator doesn't blank others)
         sqi_ok = sqi_res.is_valid if self.sqi_gate_enabled else True
-        overall_valid = bool(
-            sqi_ok
-            and res_rr.get("is_valid", False)
-            and res_prv.get("is_valid", False)
-            and res_bp.get("is_valid", False)
-        )
+        rr_valid = bool(res_rr.get("is_valid", False))
+        prv_valid = bool(res_prv.get("is_valid", False))
+        bp_valid = bool(res_bp.get("is_valid", False))
+        mean_ppi = float(res_prv.get("mean_ppi", 0.0)) if prv_valid else 0.0
+        bpm_valid = bool(prv_valid and mean_ppi > 0.0 and np.isfinite(mean_ppi))
 
-        if overall_valid:
+        any_valid = bool(rr_valid or prv_valid or bp_valid)
+        all_valid = bool(rr_valid and prv_valid and bp_valid)
+        overall_valid = bool(sqi_ok and any_valid)
+
+        if sqi_ok and all_valid:
             overall_status = "VALID"
         else:
             reasons = []
-            if not res_rr.get("is_valid", False):
+            if not rr_valid:
                 reasons.append(f"RR:{res_rr.get('status', 'INVALID')}")
-            if not res_prv.get("is_valid", False):
+            if not prv_valid:
                 reasons.append(f"PRV:{res_prv.get('status', 'INVALID')}")
-            if not res_bp.get("is_valid", False):
+            if not bp_valid:
                 reasons.append(f"BP:{res_bp.get('status', 'INVALID')}")
             overall_status = "; ".join(reasons) if reasons else "ESTIMATOR_INVALID"
 
         return {
             "is_valid": overall_valid,
+            "rr_valid": rr_valid,
+            "prv_valid": prv_valid,
+            "bp_valid": bp_valid,
+            "bpm_valid": bpm_valid,
+            "polarity_inverted": bool(polarity_inverted),
             "sqi": sqi_dict,
             "rr": res_rr,
             "prv": res_prv,

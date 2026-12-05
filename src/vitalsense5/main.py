@@ -29,6 +29,7 @@ from vitalsense5.contracts import (
     SystemControlPort,
     VitalDataPort,
 )
+from vitalsense5.logging_setup import configure_logging
 from vitalsense5.screens import MainWindow
 from vitalsense5.theme import app_base_qss, load_bundled_fonts
 
@@ -39,35 +40,79 @@ _APP_INSTANCE: QApplication | None = None
 def _resolve_vital_adapter(
     *,
     patient_store: PatientStorePort,
+    settings_store: SettingsPort | None = None,
     use_serial: bool | None = None,
     serial_port: str | None = None,
     baudrate: int | None = None,
 ) -> VitalDataPort:
-    """Select SerialVitalAdapter when requested/available, else fall back to MockVitalDataAdapter."""
-    resolved_port = serial_port or os.environ.get("VITALSENSE5_SERIAL_PORT", "/dev/ttyAMA0")
-    resolved_baud = (
-        baudrate
-        if baudrate is not None
-        else int(os.environ.get("VITALSENSE5_BAUDRATE", "460800"))
-    )
+    """Select SerialVitalAdapter or MockVitalDataAdapter without silent mock fallback on --serial."""
+    persisted_port: str | None = None
+    persisted_baud: int | None = None
+    persisted_mode: str | None = None
+    persisted_mock_profile: str = "normal"
 
+    if settings_store is not None:
+        try:
+            persisted_port = str(settings_store.get_value("source.serial_port")).strip() or None
+        except Exception:
+            persisted_port = None
+        try:
+            persisted_baud = int(str(settings_store.get_value("source.baudrate")).strip())
+        except Exception:
+            persisted_baud = None
+        try:
+            persisted_mode = str(settings_store.get_value("source.adapter_mode")).strip() or None
+        except Exception:
+            persisted_mode = None
+        try:
+            persisted_mock_profile = (
+                str(settings_store.get_value("source.mock_profile")).strip() or "normal"
+            )
+        except Exception:
+            persisted_mock_profile = "normal"
+
+    env_port = os.environ.get("VITALSENSE5_SERIAL_PORT", "").strip() or None
+    resolved_port = serial_port or env_port or persisted_port or "/dev/ttyAMA0"
+
+    env_baud_raw = os.environ.get("VITALSENSE5_BAUDRATE", "").strip()
+    if baudrate is not None:
+        resolved_baud = int(baudrate)
+    elif env_baud_raw:
+        resolved_baud = int(env_baud_raw)
+    elif persisted_baud is not None:
+        resolved_baud = persisted_baud
+    else:
+        resolved_baud = 460800
+
+    explicit_serial = use_serial is True
     if use_serial is None:
         env_flag = os.environ.get("VITALSENSE5_SERIAL", "").strip().lower()
         if env_flag in ("1", "true", "yes", "on"):
             use_serial = True
+            explicit_serial = True
         elif env_flag in ("0", "false", "no", "off"):
             use_serial = False
+        elif persisted_mode == "Serial (ESP32)":
+            use_serial = True
+            explicit_serial = True
+        elif persisted_mode == "Mock Simulator":
+            use_serial = False
 
-    should_try_serial = use_serial is True or (
-        use_serial is None and os.path.exists(resolved_port)
-    )
-    if should_try_serial:
+    if explicit_serial:
+        # Safety: never silently fall back to synthetic mock vitals in explicit serial mode.
+        # SerialVitalAdapter retries UART cleanly and surfaces DISCONNECTED if hardware is absent.
         if not os.path.exists(resolved_port):
-            logger.warning(
-                "Serial port %s not found; falling back to MockVitalDataAdapter.",
+            logger.error(
+                "Serial port %s not found in hardware mode; starting SerialVitalAdapter in disconnected/reconnecting state (no mock fallback).",
                 resolved_port,
             )
-            return MockVitalDataAdapter()
+        return SerialVitalAdapter(
+            port=resolved_port,
+            baudrate=resolved_baud,
+            patient_store=patient_store,
+        )
+
+    if use_serial is None and os.path.exists(resolved_port):
         try:
             return SerialVitalAdapter(
                 port=resolved_port,
@@ -76,12 +121,12 @@ def _resolve_vital_adapter(
             )
         except Exception as exc:
             logger.warning(
-                "Failed to initialize SerialVitalAdapter on %s (%s); falling back to MockVitalDataAdapter.",
+                "Auto-detected serial port %s failed to initialize (%s); falling back to MockVitalDataAdapter.",
                 resolved_port,
                 exc,
             )
 
-    return MockVitalDataAdapter()
+    return MockVitalDataAdapter(initial_profile=persisted_mock_profile)
 
 
 def _resolve_dev_mode(
@@ -92,11 +137,13 @@ def _resolve_dev_mode(
     if dev_mode is not None:
         return bool(dev_mode)
     env_dev = os.environ.get("VITALSENSE5_DEV", "").strip().lower()
+    if env_dev in ("0", "false", "no", "off"):
+        return False
     if env_dev in ("1", "true", "yes", "on"):
         return True
-    if use_serial is False:
-        return True
-    return False
+    # Developer Mode remains enabled by default for pilot/commissioning workflows
+    _ = use_serial
+    return True
 
 
 def create_app(
@@ -131,22 +178,33 @@ def create_app(
     resolved_patients = (
         patient_store if patient_store is not None else InMemoryPatientStore()
     )
-    resolved_vital = (
-        vital_port
-        if vital_port is not None
-        else _resolve_vital_adapter(
-            patient_store=resolved_patients,
-            use_serial=use_serial,
-            serial_port=serial_port,
-            baudrate=baudrate,
-        )
-    )
     if settings_store is not None:
         resolved_settings = settings_store
     elif os.environ.get("VITALSENSE5_SETTINGS_PATH", "").strip():
         resolved_settings = JsonSettingsStore()
     else:
         resolved_settings = InMemorySettingsStore()
+
+    # Only read persisted serial settings when backed by a persistent JsonSettingsStore
+    # (or explicit settings_store), avoiding InMemorySettingsStore default "Serial (ESP32)"
+    # forcing serial mode in unit tests that call create_app() without args.
+    persisted_settings_for_adapter = (
+        resolved_settings
+        if (settings_store is not None or isinstance(resolved_settings, JsonSettingsStore))
+        and isinstance(resolved_settings, JsonSettingsStore)
+        else None
+    )
+    resolved_vital = (
+        vital_port
+        if vital_port is not None
+        else _resolve_vital_adapter(
+            patient_store=resolved_patients,
+            settings_store=persisted_settings_for_adapter,
+            use_serial=use_serial,
+            serial_port=serial_port,
+            baudrate=baudrate,
+        )
+    )
     resolved_commands = (
         command_handler
         if command_handler is not None
@@ -216,7 +274,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     source_group.add_argument(
         "--serial",
         action="store_true",
-        help="Read 460800-baud NDJSON telemetry from ESP32-S3 over UART (falls back to mock if port is missing)",
+        help="Read 460800-baud NDJSON telemetry from ESP32-S3 over UART (never falls back to mock)",
     )
     parser.add_argument(
         "--serial-port",
@@ -248,6 +306,7 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for ``python -m vitalsense5`` and ``vitalsense5`` script."""
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
+    configure_logging()
 
     app = QApplication.instance()
     if app is None:

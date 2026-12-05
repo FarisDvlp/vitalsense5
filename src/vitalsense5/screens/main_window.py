@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime
+import logging
+import math
+import subprocess
+import sys
 import time
 from typing import Literal
 
@@ -10,6 +15,7 @@ from PyQt6 import sip
 from PyQt6.QtCore import QEvent, QObject, QTimer, Qt
 from PyQt6.QtGui import QCloseEvent, QKeyEvent, QMouseEvent, QResizeEvent
 from PyQt6.QtWidgets import (
+    QApplication,
     QFrame,
     QLabel,
     QLineEdit,
@@ -18,6 +24,8 @@ from PyQt6.QtWidgets import (
     QStackedWidget,
     QWidget,
 )
+
+from vitalsense5.contracts.models import verify_pin
 
 from vitalsense5.contracts import (
     AlarmAudioPort,
@@ -52,6 +60,29 @@ from .settings_screen import (
     SettingsCoordinator,
     SettingsScreen,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def check_system_clock_integrity(*, now: datetime | None = None) -> tuple[bool, str]:
+    """Check whether the host RTC / NTP clock appears valid (year >= 2025)."""
+    dt = now if now is not None else datetime.now()
+    if dt.year < 2025:
+        return False, f"System clock unsynced ({dt:%Y-%m-%d}) — verify RTC/NTP time"
+    if now is None and sys.platform.startswith("linux"):
+        try:
+            proc = subprocess.run(
+                ["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip().lower() == "no":
+                return False, "System clock not NTP-synced — verify RTC time"
+        except Exception:
+            pass
+    return True, "Clock OK"
 
 
 class MainWindow(QMainWindow):
@@ -92,8 +123,17 @@ class MainWindow(QMainWindow):
         self._active_modal: QWidget | None = None
         self._keyboard_target_meta: dict[QLineEdit, tuple[KeyboardMode, bool, bool]] = {}
         self._last_poll_ts: float | None = None
+        self._last_clock_refresh_ts: float = 0.0
         self._ui_fps: float = 0.0
         self._dimmer_percent: int = 100
+        self._cursor_hidden: bool = False
+
+        # Critical low-battery auto-shutdown state (4.1.1)
+        self._low_batt_warn_last_ts: float = 0.0
+        self._critical_batt_deadline: float | None = None
+        self._critical_batt_countdown_s: float = 15.0
+        self._critical_batt_last_announced_s: int | None = None
+        self._critical_batt_shutdown_triggered: bool = False
 
         # Central host + 1280x720 stage
         self._central_host = QWidget(self)
@@ -128,6 +168,10 @@ class MainWindow(QMainWindow):
         self.screen_stack.addWidget(self.patient_screen)
         self.screen_stack.addWidget(self.settings_screen)
         self.screen_stack.setCurrentWidget(self.main_screen)
+
+        # Pilot local-first mode: display neutral "LOCAL" badge on hardware/serial adapters
+        # while preserving "Cloud: Offline" for mock simulator fault-injection profiles
+        self._sync_local_only_mode()
 
         # Non-blocking modal scrim covering host (blocks underlying clicks)
         self.modal_scrim = QFrame(self._central_host)
@@ -214,14 +258,16 @@ class MainWindow(QMainWindow):
         self._refresh_patient_bindings()
         try:
             self._vital_port.start()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.error("Failed to start VitalDataPort: %s", exc, exc_info=True)
+            self._show_toast(f"Sensor adapter start error: {exc}", level="error", duration_ms=4000)
         self._on_poll_tick()
         self._poll_timer.start()
         self._diag_timer.start()
 
         self.set_kiosk_mode(kiosk, show_if_windowed=False)
         self._layout_stage_and_overlays()
+        self._check_clock_on_startup()
 
     @property
     def vital_port(self) -> VitalDataPort:
@@ -230,6 +276,12 @@ class MainWindow(QMainWindow):
     @property
     def patient_store(self) -> PatientStorePort:
         return self._patient_store
+
+    def _sync_local_only_mode(self) -> None:
+        local_only = not isinstance(self._vital_port, SimulationControlPort)
+        self.main_screen.header_bar.set_local_only_mode(local_only)
+        self.patient_screen.header_bar.set_local_only_mode(local_only)
+        self.settings_screen.header_bar.set_local_only_mode(local_only)
 
     def _sync_launch_settings(self, *, kiosk: bool) -> None:
         """Align runtime-only launch state (kiosk & active adapter type) in SettingsPort."""
@@ -430,6 +482,14 @@ class MainWindow(QMainWindow):
     # Kiosk Mode, Dimmer Overlay & Layout
     # ------------------------------------------------------------------
 
+    def _check_clock_on_startup(self, *, now: datetime | None = None) -> bool:
+        """Warn operator with a non-blocking banner if system clock is stale/unsynced."""
+        ok, msg = check_system_clock_integrity(now=now)
+        if not ok:
+            logger.warning("RTC/NTP clock check failed: %s", msg)
+            self._show_toast(msg, level="warning", duration_ms=6000)
+        return ok
+
     def set_kiosk_mode(self, kiosk: bool, *, show_if_windowed: bool = True) -> None:
         self._kiosk = bool(kiosk)
         try:
@@ -442,7 +502,13 @@ class MainWindow(QMainWindow):
             self.setMaximumSize(16777215, 16777215)
             self.setWindowFlag(Qt.WindowType.FramelessWindowHint, True)
             self.showFullScreen()
+            if not self._cursor_hidden and QApplication.instance() is not None:
+                QApplication.setOverrideCursor(Qt.CursorShape.BlankCursor)
+                self._cursor_hidden = True
         else:
+            if self._cursor_hidden and QApplication.instance() is not None:
+                QApplication.restoreOverrideCursor()
+                self._cursor_hidden = False
             if self.windowFlags() & Qt.WindowType.FramelessWindowHint:
                 self.setWindowFlag(Qt.WindowType.FramelessWindowHint, False)
             if show_if_windowed or self.isFullScreen() or self.isVisible():
@@ -565,6 +631,8 @@ class MainWindow(QMainWindow):
         self.close_active_modal()
         self.settings_screen.set_recording_locked(self._recording_active)
         self.settings_screen.reload_current_category()
+        self.settings_screen.refresh_clock()
+        self.settings_screen.update_device_status(self._last_status)
         self.screen_stack.setCurrentWidget(self.settings_screen)
         self._layout_toast_banner()
         self.refresh_diagnostics_now()
@@ -613,11 +681,15 @@ class MainWindow(QMainWindow):
         self._open_keyboard_for(self.developer_pin_dialog.input_pin)
 
     def _on_dev_pin_submitted(self, entered_pin: str) -> None:
-        try:
-            expected_pin = str(self._settings_store.get_value("dev.pin_code"))
-        except Exception:
-            expected_pin = "5555"
-        if entered_pin == expected_pin:
+        if hasattr(self._settings_store, "verify_developer_pin"):
+            matched = bool(self._settings_store.verify_developer_pin(entered_pin))  # type: ignore[attr-defined]
+        else:
+            try:
+                expected_pin = str(self._settings_store.get_value("dev.pin_code"))
+            except Exception:
+                expected_pin = "5555"
+            matched = verify_pin(entered_pin, expected_pin)
+        if matched:
             self.close_active_modal()
             self.unlock_developer_mode()
         else:
@@ -745,12 +817,16 @@ class MainWindow(QMainWindow):
     def _show_main_screen(self) -> None:
         self._hide_keyboard()
         self._refresh_patient_bindings()
+        self.main_screen.refresh_clock()
+        self.main_screen.update_device_status(self._last_status)
         self.screen_stack.setCurrentWidget(self.main_screen)
         self._layout_toast_banner()
 
     def _show_patient_screen(self) -> None:
         self._hide_keyboard()
         self._refresh_patient_bindings()
+        self.patient_screen.refresh_clock()
+        self.patient_screen.update_device_status(self._last_status)
         self.screen_stack.setCurrentWidget(self.patient_screen)
         self._layout_toast_banner()
 
@@ -763,14 +839,16 @@ class MainWindow(QMainWindow):
         old_port = self._vital_port
         try:
             old_port.stop()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Error stopping previous VitalDataPort: %s", exc)
         self._vital_port = new_port
+        self._sync_local_only_mode()
         self.main_screen.ppg_canvas.clear_waveform()
         try:
             self._vital_port.start()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.error("Failed to start replacement VitalDataPort: %s", exc, exc_info=True)
+            self._show_toast(f"Sensor adapter start error: {exc}", level="error", duration_ms=4000)
         self._on_poll_tick()
         self.refresh_diagnostics_now()
 
@@ -920,6 +998,80 @@ class MainWindow(QMainWindow):
             self.brightness_overlay.raise_()
         self._toast_timer.start(duration_ms)
 
+    def _handle_battery_safety(self, status: DeviceStatus, now: float) -> None:
+        """Monitor 2S2P Li-ion pack telemetry for <=10% warning & <=5%/<=6.2V auto-shutdown."""
+        if self._critical_batt_shutdown_triggered:
+            return
+
+        # Ignore uninitialized telemetry (0% / 0.0V before first INA219 packet)
+        try:
+            batt_v = float(status.battery_voltage)
+            batt_pct = float(status.battery_percent)
+        except (TypeError, ValueError):
+            return
+        if not (math.isfinite(batt_v) and math.isfinite(batt_pct)):
+            return
+        if batt_v <= 0.5 and batt_pct <= 0.0:
+            return
+
+        if status.is_charging:
+            if self._critical_batt_deadline is not None:
+                self._critical_batt_deadline = None
+                self._critical_batt_last_announced_s = None
+                self._show_toast("Charger connected — shutdown cancelled", level="success")
+            return
+
+        is_critical = (batt_pct <= 5.0) or (0.5 < batt_v <= 6.2)
+        if is_critical:
+            if self._critical_batt_deadline is None:
+                self._critical_batt_deadline = now + self._critical_batt_countdown_s
+                self._critical_batt_last_announced_s = None
+            remaining = max(0, int(math.ceil(self._critical_batt_deadline - now)))
+            if remaining != self._critical_batt_last_announced_s:
+                self._critical_batt_last_announced_s = remaining
+                self._show_toast(
+                    f"CRITICAL BATTERY ({int(round(batt_pct))}% / {batt_v:.2f}V) — Shutdown in {remaining}s",
+                    level="error",
+                    duration_ms=2500,
+                )
+            if now >= self._critical_batt_deadline:
+                self._execute_critical_battery_shutdown()
+            return
+
+        # Recovered above critical threshold
+        if self._critical_batt_deadline is not None:
+            self._critical_batt_deadline = None
+            self._critical_batt_last_announced_s = None
+
+        if batt_pct <= 10.0 and (now - self._low_batt_warn_last_ts) >= 30.0:
+            self._low_batt_warn_last_ts = now
+            self._show_toast(
+                f"Low Battery ({int(round(batt_pct))}%) — Connect charger soon",
+                level="warning",
+                duration_ms=4000,
+            )
+
+    def _execute_critical_battery_shutdown(self) -> None:
+        self._critical_batt_shutdown_triggered = True
+        logger.critical("Critical battery threshold reached; flushing recording and powering off.")
+        if self._recording_active:
+            active = self._safe_get_active_patient()
+            try:
+                self._command_handler.toggle_recording(False, active)
+            except Exception as exc:
+                logger.error("Failed to flush recording on critical battery: %s", exc)
+            self._recording_active = False
+            self._recording_started_at = None
+            self.main_screen.set_recording_active(False, 0)
+            self.settings_screen.set_recording_locked(False)
+        try:
+            self._vital_port.stop()
+        except Exception as exc:
+            logger.warning("Error stopping VitalDataPort during critical battery shutdown: %s", exc)
+        if self._system_control is not None:
+            ok, msg = self._system_control.shutdown_device()
+            self._show_toast(msg, level="error" if not ok else "warning", duration_ms=5000)
+
     def _on_poll_tick(self) -> None:
         now = time.monotonic()
         if self._last_poll_ts is not None:
@@ -931,23 +1083,29 @@ class MainWindow(QMainWindow):
                 )
         self._last_poll_ts = now
 
-        self.main_screen.refresh_clock()
-        self.patient_screen.refresh_clock()
-        self.settings_screen.refresh_clock()
+        cur_screen = self.screen_stack.currentWidget()
+
+        # Throttle clock refresh to 1 Hz on the currently visible screen
+        if (now - self._last_clock_refresh_ts) >= 1.0:
+            self._last_clock_refresh_ts = now
+            if hasattr(cur_screen, "refresh_clock"):
+                cur_screen.refresh_clock()  # type: ignore[union-attr]
 
         try:
             status = self._vital_port.device_status()
             self._last_status = status
-            self.main_screen.update_device_status(status)
-            self.patient_screen.update_device_status(status)
-            self.settings_screen.update_device_status(status)
+            if hasattr(cur_screen, "update_device_status"):
+                cur_screen.update_device_status(status)  # type: ignore[union-attr]
         except Exception:
             status = self._last_status
+
+        self._handle_battery_safety(status, now)
 
         try:
             snapshot = self._vital_port.latest_vitals()
             self._latest_vitals = snapshot
-            self.main_screen.update_vitals(snapshot, status)
+            if cur_screen is self.main_screen:
+                self.main_screen.update_vitals(snapshot, status)
             worst = AlarmLevel.NORMAL
             for lvl in snapshot.alarms.values():
                 if lvl == AlarmLevel.CRITICAL:
@@ -1022,6 +1180,14 @@ class MainWindow(QMainWindow):
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_F11:
+            try:
+                pin_enabled = bool(self._settings_store.get_value("dev.pin_enabled"))
+            except Exception:
+                pin_enabled = False
+            if pin_enabled and not self.settings_screen.developer_unlocked:
+                self._show_toast("Unlock Developer Mode to toggle kiosk", level="warning")
+                event.accept()
+                return
             self.set_kiosk_mode(not self._kiosk)
             event.accept()
             return
@@ -1053,6 +1219,9 @@ class MainWindow(QMainWindow):
         self._diag_timer.stop()
         self._toast_timer.stop()
         self._hide_keyboard()
+        if self._cursor_hidden and QApplication.instance() is not None:
+            QApplication.restoreOverrideCursor()
+            self._cursor_hidden = False
         try:
             self._vital_port.stop()
         except Exception:
