@@ -148,14 +148,9 @@ class Layout:
     PATIENT_SCROLLBAR_WIDTH: int = 28
     PATIENT_SCROLLBAR_HEIGHT: int = 476
 
-    # Modals (Settings & New/Edit Patient Pop Up)
-    SETTINGS_MODAL_WIDTH: int = 669
-    SETTINGS_MODAL_HEIGHT: int = 437
-    SETTINGS_ROW_HEIGHT: int = 48
-    SETTINGS_DIVIDER_WIDTH: int = 633
+    # Settings Controls & New/Edit Patient Modal
     SETTINGS_PILL_HEIGHT: int = 31
     SETTINGS_TOGGLE_WIDTH: int = 84
-    SETTINGS_VALUE_WIDTH: int = 128
     SETTINGS_SCROLLBAR_WIDTH: int = 13
     NEW_PATIENT_MODAL_WIDTH: int = 875
     NEW_PATIENT_MODAL_HEIGHT: int = 231

@@ -5,7 +5,7 @@ Minimal Working Example (MWE) demonstrating how to initialize and run the
 PPG Multi-Parameter Estimation Pipeline (RR, PRV, BP) in a Python application.
 
 Usage:
-    python -m vitalsense5.algorithms.app_integration_example
+    PYTHONPATH=src python examples/app_integration_example.py
 """
 import time
 import numpy as np

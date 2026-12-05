@@ -42,8 +42,9 @@ def _assert_vital_value_rendered(
 def test_f1_deliverable_docs_and_readme_exist() -> None:
     readme = h.REPO_ROOT / "README.md"
     plan = h.REPO_ROOT / "docs" / "FRONTEND_PLAN.md"
-    gap = h.REPO_ROOT / "docs" / "DESIGN_GAP_REPORT.md"
-    for path in (readme, plan, gap):
+    checklist = h.REPO_ROOT / "docs" / "predeployment_checklist.md"
+    gap = h.REPO_ROOT / "docs" / "deprecated" / "DESIGN_GAP_REPORT.md"
+    for path in (readme, plan, checklist, gap):
         assert path.is_file(), f"Missing required deliverable: {path}"
         assert path.stat().st_size > 500, f"Deliverable {path} is unexpectedly small"
 
@@ -53,13 +54,15 @@ def test_f1_frontend_plan_covers_screens_and_ports() -> None:
     for alternatives in (
         ("Main Screen", "MainScreen"),
         ("Patient Screen", "PatientScreen"),
-        ("Settings", "SettingsModal"),
+        ("Settings", "SettingsScreen"),
         ("New Patient", "NewPatientDialog"),
         ("1280x720",),
         ("VitalDataPort",),
         ("PatientStorePort",),
         ("SettingsPort",),
         ("SessionCommandPort",),
+        ("HardwareCommandPort",),
+        ("SystemControlPort",),
     ):
         assert any(tok in plan_text for tok in alternatives), (
             f"FRONTEND_PLAN.md missing expected section/contract {alternatives!r}"
@@ -67,7 +70,7 @@ def test_f1_frontend_plan_covers_screens_and_ports() -> None:
 
 
 def test_f1_gap_report_covers_undefined_settings_and_buttons() -> None:
-    gap_text = (h.REPO_ROOT / "docs" / "DESIGN_GAP_REPORT.md").read_text(encoding="utf-8")
+    gap_text = (h.REPO_ROOT / "docs" / "deprecated" / "DESIGN_GAP_REPORT.md").read_text(encoding="utf-8")
     for token in ("SETTINGS 1", "SETTINGS 8", "SAVE", "RECORD", "EDIT PATIENT"):
         assert token in gap_text, f"DESIGN_GAP_REPORT.md missing button/settings gap {token!r}"
     assert "delete" in gap_text.lower() or "deletion" in gap_text.lower()
@@ -75,7 +78,7 @@ def test_f1_gap_report_covers_undefined_settings_and_buttons() -> None:
 
 
 def test_f1_gap_report_covers_hardware_sensor_alarm_and_bpm() -> None:
-    gap_text = (h.REPO_ROOT / "docs" / "DESIGN_GAP_REPORT.md").read_text(encoding="utf-8")
+    gap_text = (h.REPO_ROOT / "docs" / "deprecated" / "DESIGN_GAP_REPORT.md").read_text(encoding="utf-8")
     lower = gap_text.lower()
     for term in ("uart", "finger", "battery", "cloud", "alarm", "bpm"):
         assert term in lower, f"DESIGN_GAP_REPORT.md missing hardware/alarm gap {term!r}"

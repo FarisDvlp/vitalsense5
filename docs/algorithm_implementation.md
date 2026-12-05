@@ -231,44 +231,47 @@ The ESP32-S3 firmware streams **Newline-Delimited JSON (NDJSON)** over hardware 
    ```
 
 ### VitalSense5 Production Adapter
-`vitalsense5.backend.SerialVitalAdapter` implements `VitalDataPort` for this protocol and is wired via `vitalsense5.main` (`--serial` / `VITALSENSE5_SERIAL=1` or automatic `/dev/ttyAMA0` detection with fallback to `MockVitalDataAdapter`).
+`vitalsense5.backend.SerialVitalAdapter` implements `VitalDataPort`, `HardwareCommandPort`, and `DiagnosticsPort` for this protocol and is wired via `vitalsense5.main` (`--serial` / `VITALSENSE5_SERIAL=1` or automatic `/dev/ttyAMA0` detection with fallback to `MockVitalDataAdapter`). See [`docs/firmware.md`](firmware.md) for the full ESP32-S3 protocol specification.
 
 ---
 
 ## 6. Package Deliverables & Deployment
 
-The deployment bundle is organized as follows:
+The algorithm package and example demo are organized as follows:
 
 ```text
-src/vitalsense5/algorithms/
-├── __init__.py                   # Exports PPGEdgePipeline, BPEstimator, PRVEstimator, RREstimator
-├── core/
-│   ├── __init__.py
-│   ├── edge_pipeline.py          # Unified entry facade (PPGEdgePipeline)
-│   ├── preprocessing.py          # Bandpass 0.5-8 Hz & Z-score normalization
-│   ├── sqi.py                    # Multi-parametric SQI early rejection
-│   └── morphology.py             # Peak & trough detection
-├── respiratory_rate/
-│   ├── __init__.py
-│   └── rr_estimator.py           # RIV extraction & smart spectral fusion
-├── HRV/
-│   ├── __init__.py
-│   ├── prv_estimator.py          # Time & frequency domain HRV/PRV metrics
-│   └── pan_tompkins.py           # QRS/pulse peak detector
-├── blood_pressure/
-│   ├── __init__.py
-│   ├── bp_estimator.py           # Pure-Python tree evaluator & predictor
-│   ├── bp_feature_extraction.py  # Morphological, spectral, wavelet & demographic features
-│   └── models/
-│       ├── model_sbp.json        # Serialized XGBoost SBP model
-│       ├── model_dbp.json        # Serialized XGBoost DBP model
-│       └── model_metadata.json   # Feature list & target scalers
-├── algorithm_implementation.md   # This documentation
-├── app_integration_example.py    # Self-contained runnable test script
-└── requirements.txt              # Algorithm dependency list
+VitalSense5/
+├── docs/
+│   └── algorithm_implementation.md   # This documentation
+├── examples/
+│   └── app_integration_example.py    # Self-contained runnable demo script
+├── requirements.txt                  # Repository dependency list (includes numpy, scipy, pyserial, PyQt6)
+└── src/vitalsense5/algorithms/
+    ├── __init__.py                   # Exports PPGEdgePipeline, BPEstimator, PRVEstimator, RREstimator
+    ├── core/
+    │   ├── __init__.py
+    │   ├── edge_pipeline.py          # Unified entry facade (PPGEdgePipeline)
+    │   ├── preprocessing.py          # Bandpass 0.5-8 Hz & Z-score normalization
+    │   ├── sqi.py                    # Multi-parametric SQI early rejection
+    │   └── morphology.py             # Peak & trough detection
+    ├── respiratory_rate/
+    │   ├── __init__.py
+    │   └── rr_estimator.py           # RIV extraction & smart spectral fusion
+    ├── HRV/
+    │   ├── __init__.py
+    │   ├── prv_estimator.py          # Time & frequency domain HRV/PRV metrics
+    │   └── pan_tompkins.py           # QRS/pulse peak detector
+    └── blood_pressure/
+        ├── __init__.py
+        ├── bp_estimator.py           # Pure-Python tree evaluator & predictor
+        ├── bp_feature_extraction.py  # Morphological, spectral, wavelet & demographic features
+        └── models/
+            ├── model_sbp.json        # Serialized XGBoost SBP model
+            ├── model_dbp.json        # Serialized XGBoost DBP model
+            └── model_metadata.json   # Feature list & target scalers
 ```
 
-### Installation on Raspberry Pi 5
+### Installation & Running the Standalone Example
 ```bash
 # 1. Update OS and install Python venv
 sudo apt update && sudo apt install -y python3-pip python3-venv
@@ -277,14 +280,14 @@ sudo apt update && sudo apt install -y python3-pip python3-venv
 python3 -m venv ppg_env
 source ppg_env/bin/activate
 
-# 3. Install core dependencies
+# 3. Install core dependencies from repo root
 pip install -r requirements.txt
 
-# 4. Run the integration test
-PYTHONPATH=src python -m vitalsense5.algorithms.app_integration_example
+# 4. Run the standalone integration demo
+PYTHONPATH=src python examples/app_integration_example.py
 ```
 
-### `requirements.txt`
+### Core Algorithm Dependencies (included in root `requirements.txt` & `pyproject.toml`)
 ```text
 numpy>=1.22.0
 scipy>=1.9.0

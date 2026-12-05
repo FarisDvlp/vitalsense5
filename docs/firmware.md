@@ -1,15 +1,15 @@
 # VitalSense5 — ESP32-S3 Firmware Architecture & Implementation Specification
 
 **Target MCU:** Waveshare ESP32-S3-Zero Mini Development Board (`ESP32-S3FH4R2`, Dual-Core Xtensa LX7 @ 240 MHz, 4 MB Flash, 2 MB Quad PSRAM)  
-**Build System & Framework:** PlatformIO (`espressif32`, `framework = arduino`) in [`firmware/`](firmware/)  
+**Build System & Framework:** PlatformIO (`espressif32`, `framework = arduino`) in [`firmware/`](../firmware/)  
 **Host Target:** Raspberry Pi 5 (2 GB) running the VitalSense5 Python Backend (`PySerial` + `SciPy`/`NumPy` + `PyQt6` Kiosk UI)  
-**Related Documents:** [`project.md`](project.md) · [`docs/FRONTEND_PLAN.md`](docs/FRONTEND_PLAN.md) · [`docs/DESIGN_GAP_REPORT.md`](docs/DESIGN_GAP_REPORT.md) · [`src/vitalsense5/contracts/models.py`](src/vitalsense5/contracts/models.py)
+**Related Documents:** [`project.md`](project.md) · [`FRONTEND_PLAN.md`](FRONTEND_PLAN.md) · [`algorithm_implementation.md`](algorithm_implementation.md) · [`predeployment_checklist.md`](predeployment_checklist.md) · [`src/vitalsense5/contracts/models.py`](../src/vitalsense5/contracts/models.py)
 
 ---
 
 ## 1. Firmware Audit & Resolved Plan Gaps
 
-An audit of the initial `firmware.md` draft against hardware datasheets (`ESP32-S3`, `MAX30102`, `INA219`, `TP5100`) and the VitalSense5 frontend/backend contracts ([`models.py`](src/vitalsense5/contracts/models.py)) identified **12 technical gaps**, all resolved in this specification:
+An audit of the initial `firmware.md` draft against hardware datasheets (`ESP32-S3`, `MAX30102`, `INA219`, `TP5100`) and the VitalSense5 frontend/backend contracts ([`models.py`](../src/vitalsense5/contracts/models.py)) identified **12 technical gaps**, all resolved in this specification:
 
 | Gap ID | Original Gap in `firmware.md` | Resolution in Updated Specification |
 |---|---|---|
@@ -20,9 +20,9 @@ An audit of the initial `firmware.md` draft against hardware datasheets (`ESP32-
 | **FW-GAP-05** | **I2C address collision & hot-plug switching undefined:** Both MAX30102 sensors share fixed I2C address `0x57`. Switching behavior when plugging/unplugging the finger clip was unspecified. | Dual hardware I2C controllers (`Wire` on Bus 0, `Wire1` on Bus 1). **Periodic 500 ms Bus 1 probe (`0x57`) + continuous ACK monitoring:** when the Finger Clip responds on Bus 1, the On-Board sensor on Bus 0 is placed in hardware shutdown (`SHDN = 1`, LEDs off); if Bus 1 disconnects/NACKs, the On-Board sensor wakes and resumes seamlessly within `<50 ms`. |
 | **FW-GAP-06** | **Unspecified MAX30102 optical & ADC registers:** ADC full-scale range, LED pulse width/resolution, and LED currents were missing. | `16384 nA` ADC range, `411 µs` pulse width (**full 18-bit ADC resolution**), `SpO2 Mode (0x03)` (Red + IR), `FIFO_A_FULL = 0x0F`, and default LED currents (`Red = 0x24` / `7.2 mA`, `IR = 0x24` / `7.2 mA`, adjustable at runtime via UART command). |
 | **FW-GAP-07** | **Missing INA219 power-path topology & 2S2P SoC math:** No voltage-to-percentage curve or charging detection for the `8.4 V 7000 mAh` battery + `TP5100` charger + `12 V PD Trigger`. | **High-side bidirectional shunt (`0.1 Ω`) on the 2S2P battery pack output** (`I2C 0x40` on Bus 0). Positive vs negative shunt current determines `is_charging` vs discharging, paired with a **piecewise 2S Li-Ion open-circuit/load-compensated SoC curve (`6.0 V = 0%` to `8.4 V = 100%`)**. |
-| **FW-GAP-08** | **Undefined JSON schema & frontend contract mapping:** [`models.py`](src/vitalsense5/contracts/models.py) requires `SensorState`, `ConnectionState`, `battery_percent`, `battery_voltage`, `is_charging`, and `WaveformBatch`. | Defined two compact NDJSON packet types: **`"s"` (200 Hz PPG sample line)** formatted via zero-heap `snprintf` and **`"t"` (1 Hz status/battery/heartbeat line)** plus **`"ack"` / `"err"`** command responses. |
+| **FW-GAP-08** | **Undefined JSON schema & frontend contract mapping:** [`models.py`](../src/vitalsense5/contracts/models.py) requires `SensorState`, `ConnectionState`, `battery_percent`, `battery_voltage`, `is_charging`, and `WaveformBatch`. | Defined two compact NDJSON packet types: **`"s"` (200 Hz PPG sample line)** formatted via zero-heap `snprintf` and **`"t"` (1 Hz status/battery/heartbeat line)** plus **`"ack"` / `"err"`** command responses. |
 | **FW-GAP-09** | **Unclear MCU vs RPi 5 responsibility for `SensorState`:** Whether finger-off and signal quality are computed on ESP32-S3 or in Python. | **Hybrid split:** ESP32-S3 emits raw 18-bit Red & IR counts, active sensor source (`"clip"` vs `"onboard"`), and an immediate hardware `finger` boolean (`IR > 50,000` counts); Raspberry Pi 5 Python backend computes full SQI (`ok`, `poor_signal`, `calibrating`) and ML vital signs. |
-| **FW-GAP-10** | **No downstream control channel from RPi 5 (`SettingsModal`):** [`DESIGN_GAP_REPORT.md`](docs/DESIGN_GAP_REPORT.md) (`GAP-01`) notes 8 Settings slots on the UI without firmware hooks. | **Lightweight bidirectional UART RX command parser** on Core 0 accepting newline-terminated JSON commands (`set_sensor_mode`, `set_led_current`, `set_ir_threshold`, `reset_sensor`, `get_status`). |
+| **FW-GAP-10** | **No downstream control channel from RPi 5 (`SettingsScreen`):** [`deprecated/DESIGN_GAP_REPORT.md`](deprecated/DESIGN_GAP_REPORT.md) (`GAP-01`) originally flagged unmapped Settings slots without firmware hooks. | **Lightweight bidirectional UART RX command parser** on Core 0 accepting newline-terminated JSON commands (`set_sensor_mode`, `set_led_current`, `set_ir_threshold`, `reset_sensor`, `get_status`), now wired to `HardwareCommandPort` & `SettingsScreen` (`ESP32 Hardware`). |
 | **FW-GAP-11** | **Missing fault recovery & watchdog strategy:** Long-Finger-Clip cables on I2C Bus 1 can pick up EMI or lock SDA low mid-transaction. | Hardware I2C timeout (`50 ms`), 9-clock SCL bus-recovery sequence on stuck SDA, automatic sensor re-initialization on power-ready (`PWR_RDY`) brownout flag, and 3-second ESP32 Task Watchdog Timer (`TWDT`). |
 | **FW-GAP-12** | **Missing PlatformIO project blueprint:** No directory layout, board definition, build flags, or library dependencies. | Standardized [`firmware/platformio.ini`](#10-platformio-project-structure--configuration) configuration targeting `esp32-s3-devkitc-1` (`ESP32-S3FH4R2`) with pinned libraries (`SparkFun MAX3010x`, `Adafruit INA219`, `ArduinoJson`). |
 
@@ -249,7 +249,7 @@ The INA219 is wired on the **high side of the 2S2P battery pack output** (betwee
 
 A 2S Li-Ion pack (`2 × 3.0 V..4.2 V` cells in series) has a non-linear discharge plateau around `7.2 V–7.6 V`. A simple linear formula (`(V - 6.0) / 2.4`) distorts mid-range percentages by up to `18%`. The firmware uses internal-resistance compensation (`V_ocv = V_bus + I_discharge_A * R_pack_internal`, where `R_pack_internal ≈ 0.08 Ω` for 2S2P) followed by piecewise linear interpolation across 11 anchor points:
 
-| `V_ocv` (2S Pack) | Per-Cell Equivalent | `battery_percent` (`SoC`) | UI Battery Indicator State ([`GAP-13`](docs/DESIGN_GAP_REPORT.md)) |
+| `V_ocv` (2S Pack) | Per-Cell Equivalent | `battery_percent` (`SoC`) | UI Battery Indicator State ([`GAP-13`](deprecated/DESIGN_GAP_REPORT.md)) |
 |---|---|---|---|
 | `>= 8.40 V` | `4.20 V` | **`100%`** | Green (`#59C461` / `#B9FF7F`) |
 | `8.20 V` | `4.10 V` | **`90%`** | Green |
@@ -296,13 +296,13 @@ Formatted on Core 0 using stack-allocated `snprintf()` (zero heap allocation, `<
 | `f` | `int` | Fast hardware finger-presence flag: `1` = finger detected (`ir >= threshold`), `0` = finger off. |
 
 #### 2. Device & Battery Telemetry Heartbeat Frame (`"type": "t"`, 1 Hz)
-Emitted once every `1000 ms` on Core 0 (even if both PPG sensors are faulted, serving as the ESP32-S3 liveness heartbeat for [`GAP-11`](docs/DESIGN_GAP_REPORT.md)):
+Emitted once every `1000 ms` on Core 0 (even if both PPG sensors are faulted, serving as the ESP32-S3 liveness heartbeat for [`GAP-11`](deprecated/DESIGN_GAP_REPORT.md)):
 
 ```json
 {"type":"t","up":342,"src":"clip","clip":1,"ob":1,"f":1,"v":8.18,"i":412.5,"soc":89,"chg":0,"drp":0}
 ```
 
-| Field | Type | Maps to `DeviceStatus` ([`models.py`](src/vitalsense5/contracts/models.py)) | Description |
+| Field | Type | Maps to `DeviceStatus` ([`models.py`](../src/vitalsense5/contracts/models.py)) | Description |
 |---|---|---|---|
 | `type` | `string` | — | Always `"t"` (1 Hz telemetry & heartbeat packet). |
 | `up` | `uint32` | `esp32_state = CONNECTED` | ESP32-S3 uptime in seconds. If no `"s"` or `"t"` frame arrives on RPi 5 within `2.0 s`, backend marks `uart_state` / `esp32_state = DISCONNECTED`. |
@@ -355,26 +355,29 @@ Core 0 reads incoming bytes from `Serial1` non-blockingly into a 256-byte line b
 
 ## 10. PlatformIO Project Structure & Configuration
 
-The firmware resides in [`firmware/`](firmware/) inside this repository so firmware, Python backend contracts, and UI specifications stay version-controlled together.
+The firmware resides in [`firmware/`](../firmware/) inside this repository so firmware, Python backend contracts, and UI specifications stay version-controlled together.
 
 ### 10.1 Directory Layout
 
 ```text
 VitalSense5/
-├── firmware.md                       # This specification document
-├── firmware/
-│   ├── platformio.ini                # PlatformIO build, board & library configuration
-│   ├── include/
-│   │   ├── config.h                  # Pin definitions, I2C rates, 200 Hz register constants
-│   │   ├── protocol_types.h          # PpgSampleFrame, PowerHealthTelemetry, FirmwareCommand
-│   │   ├── sensor_manager.h          # Dual-MAX30102 hot-plug & FIFO drain controller
-│   │   ├── power_monitor.h           # INA219 filter & 2S2P piecewise SoC lookup
-│   │   └── uart_comms.h              # Core 0 UART1 NDJSON streamer & command parser API
-│   └── src/
-│       ├── main.cpp                  # FreeRTOS queue init & xTaskCreatePinnedToCore(Core 0/1)
-│       ├── sensor_manager.cpp        # Core 1 I2C0/I2C1 management & 9-clock bus recovery
-│       ├── power_monitor.cpp         # Core 1 INA219 polling & SoC interpolation
-│       └── uart_comms.cpp            # Core 0 200 Hz snprintf NDJSON TX & ArduinoJson RX
+├── docs/
+│   └── firmware.md                   # This specification document
+└── firmware/
+    ├── platformio.ini                # PlatformIO build, board & library configuration
+    ├── include/
+    │   ├── config.h                  # Pin definitions, I2C rates, 200 Hz register constants
+    │   ├── protocol_types.h          # PpgSampleFrame, PowerHealthTelemetry, FirmwareCommand
+    │   ├── sensor_manager.h          # Dual-MAX30102 hot-plug & FIFO drain controller
+    │   ├── power_monitor.h           # INA219 filter & 2S2P piecewise SoC lookup
+    │   └── uart_comms.h              # Core 0 UART1 NDJSON streamer & command parser API
+    ├── src/
+    │   ├── main.cpp                  # FreeRTOS queue init & xTaskCreatePinnedToCore(Core 0/1)
+    │   ├── sensor_manager.cpp        # Core 1 I2C0/I2C1 management & 9-clock bus recovery
+    │   ├── power_monitor.cpp         # Core 1 INA219 polling & SoC interpolation
+    │   └── uart_comms.cpp            # Core 0 200 Hz snprintf NDJSON TX & ArduinoJson RX
+    └── test/
+        └── test_firmware_logic.cpp   # PlatformIO host/unit firmware logic tests
 ```
 
 ### 10.2 Reference `firmware/platformio.ini`
@@ -389,6 +392,7 @@ framework = arduino
 board_build.mcu = esp32s3
 board_build.f_cpu = 240000000L
 board_upload.flash_size = 4MB
+board_build.partitions = default.csv
 board_build.arduino.memory_type = qio_qspi
 
 ; USB-C native CDC for flashing & debug logs; UART1 (GPIO 43/44) for RPi 5 data link
@@ -416,7 +420,7 @@ To ensure seamless end-to-end integration across the ESP32-S3 firmware, Raspberr
 
 1. **Sample Rate Update (`125.0 Hz` -> `200.0 Hz`):**
    - The firmware streams at **native `200.0 Hz`** (`800 SPS` / `4x` FIFO average).
-   - When implementing the production `SerialVitalAdapter` ([`docs/FRONTEND_PLAN.md`](docs/FRONTEND_PLAN.md#L216)), initialize `WaveformBatch(samples=..., sample_rate_hz=200.0)` and open `/dev/ttyAMA0` at `baudrate=460800`.
+   - `SerialVitalAdapter` ([`src/vitalsense5/backend/serial_vital_adapter.py`](../src/vitalsense5/backend/serial_vital_adapter.py)) implements `VitalDataPort` (`WaveformBatch(samples=..., sample_rate_hz=200.0)`), `HardwareCommandPort`, and `DiagnosticsPort`, opening `/dev/ttyAMA0` at `baudrate=460800`.
 2. **Heartbeat & Disconnect Timeout (`GAP-11`):**
    - The Python UART reader must monitor incoming `"s"` (`200 Hz`) and `"t"` (`1 Hz`) frames. If `> 2.0 seconds` elapse without a valid NDJSON line, `DeviceStatus.uart_state` and `DeviceStatus.esp32_state` transition to `ConnectionState.DISCONNECTED`.
 3. **Finger-Off & Calibration Gating (`GAP-12`):**

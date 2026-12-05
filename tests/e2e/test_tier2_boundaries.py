@@ -72,7 +72,7 @@ def test_f1_scope_exclusion_no_scipy_or_ml_in_ui_layers() -> None:
 
 
 def test_f1_gap_report_documents_sub_44px_touch_targets() -> None:
-    gap_text = (h.REPO_ROOT / "docs" / "DESIGN_GAP_REPORT.md").read_text(encoding="utf-8")
+    gap_text = (h.REPO_ROOT / "docs" / "deprecated" / "DESIGN_GAP_REPORT.md").read_text(encoding="utf-8")
     lower = gap_text.lower()
     assert "13px" in lower or "13 px" in lower or "scrollbar" in lower
     assert "31px" in lower or "31 px" in lower or "44" in lower
@@ -81,8 +81,13 @@ def test_f1_gap_report_documents_sub_44px_touch_targets() -> None:
 
 def test_f1_docs_contain_no_unresolved_placeholders() -> None:
     for doc_path in (
+        h.REPO_ROOT / "README.md",
+        h.REPO_ROOT / "docs" / "project.md",
+        h.REPO_ROOT / "docs" / "firmware.md",
+        h.REPO_ROOT / "docs" / "TEAM_GUIDE.md",
+        h.REPO_ROOT / "docs" / "algorithm_implementation.md",
         h.REPO_ROOT / "docs" / "FRONTEND_PLAN.md",
-        h.REPO_ROOT / "docs" / "DESIGN_GAP_REPORT.md",
+        h.REPO_ROOT / "docs" / "predeployment_checklist.md",
     ):
         text = doc_path.read_text(encoding="utf-8")
         for marker in ("TODO", "FIXME", "TBD", "Lorem ipsum"):

@@ -231,7 +231,7 @@ def test_w05_full_1280x720_screenshot_rubric_and_kiosk_audit(
     for path in (
         h.REPO_ROOT / "README.md",
         h.REPO_ROOT / "docs" / "FRONTEND_PLAN.md",
-        h.REPO_ROOT / "docs" / "DESIGN_GAP_REPORT.md",
+        h.REPO_ROOT / "docs" / "predeployment_checklist.md",
     ):
         assert path.is_file() and path.stat().st_size > 500
 
