@@ -23,7 +23,9 @@ SensorManager::SensorManager()
       clip_configured_(false),
       bus0_fail_count_(0),
       bus1_fail_count_(0),
+      bus1_freq_hz_(config::I2C1_FREQ_HZ),
       last_probe_ms_(0),
+      last_diag_log_ms_(0),
       led_red_pa_(config::DEFAULT_LED_RED_PA),
       led_ir_pa_(config::DEFAULT_LED_IR_PA),
       ir_threshold_(config::DEFAULT_IR_FINGER_THRESHOLD),
@@ -59,22 +61,168 @@ void SensorManager::recoverI2cBus(int sda_pin, int scl_pin) {
     pinMode(sda_pin, INPUT_PULLUP);
 }
 
+void SensorManager::resetI2cBus_(TwoWire* bus, int sda_pin, int scl_pin, uint32_t freq_hz) {
+    if (bus == nullptr) {
+        return;
+    }
+    bus->end();
+    recoverI2cBus(sda_pin, scl_pin);
+    bus->begin(sda_pin, scl_pin, freq_hz);
+    bus->setTimeOut(config::I2C_TIMEOUT_MS);
+}
+
+namespace {
+
+bool probeMax30102AtSpeed(TwoWire* bus, uint8_t* out_err, uint8_t* out_part_id) {
+    if (out_err != nullptr) {
+        *out_err = 0xFFU;
+    }
+    if (out_part_id != nullptr) {
+        *out_part_id = 0x00U;
+    }
+    if (bus == nullptr) {
+        return false;
+    }
+    bus->beginTransmission(config::MAX30102_I2C_ADDR);
+    const uint8_t err = bus->endTransmission();
+    if (out_err != nullptr) {
+        *out_err = err;
+    }
+    if (err != 0U) {
+        return false;
+    }
+    bus->beginTransmission(config::MAX30102_I2C_ADDR);
+    bus->write(config::REG_PART_ID);
+    if (bus->endTransmission(false) != 0) {
+        return false;
+    }
+    const size_t received = bus->requestFrom(
+        static_cast<uint8_t>(config::MAX30102_I2C_ADDR),
+        static_cast<uint8_t>(1),
+        static_cast<uint8_t>(true)
+    );
+    if (received != 1 || !bus->available()) {
+        return false;
+    }
+    const uint8_t part_id = static_cast<uint8_t>(bus->read());
+    if (out_part_id != nullptr) {
+        *out_part_id = part_id;
+    }
+    return (part_id == config::MAX30102_EXPECTED_PART_ID);
+}
+
+bool probeBus1WithSpeedFallback(
+    TwoWire* bus1,
+    uint32_t* io_freq_hz,
+    uint8_t* out_err,
+    uint8_t* out_part_id
+) {
+    if (bus1 == nullptr || io_freq_hz == nullptr) {
+        return false;
+    }
+    if (probeMax30102AtSpeed(bus1, out_err, out_part_id)) {
+        return true;
+    }
+
+    static constexpr uint32_t kBus1FallbackSpeeds[] = {
+        config::I2C1_FREQ_HZ,
+        config::I2C1_FALLBACK_FREQ_HZ,
+        config::I2C1_LOW_SPEED_FREQ_HZ,
+        config::I2C1_ULTRA_LOW_SPEED_FREQ_HZ,
+    };
+
+    for (uint32_t freq : kBus1FallbackSpeeds) {
+        bus1->end();
+        SensorManager::recoverI2cBus(config::PIN_I2C1_SDA, config::PIN_I2C1_SCL);
+        bus1->begin(config::PIN_I2C1_SDA, config::PIN_I2C1_SCL, freq);
+        bus1->setTimeOut(config::I2C_TIMEOUT_MS);
+        if (probeMax30102AtSpeed(bus1, out_err, out_part_id)) {
+            *io_freq_hz = freq;
+            return true;
+        }
+    }
+
+    // Restore configured speed after unsuccessful fallback sweep
+    bus1->end();
+    SensorManager::recoverI2cBus(config::PIN_I2C1_SDA, config::PIN_I2C1_SCL);
+    bus1->begin(config::PIN_I2C1_SDA, config::PIN_I2C1_SCL, *io_freq_hz);
+    bus1->setTimeOut(config::I2C_TIMEOUT_MS);
+    return false;
+}
+
+void logBus1PinAndAddressScan(TwoWire* bus1, uint32_t restore_freq_hz) {
+    if (bus1 == nullptr) {
+        return;
+    }
+    bus1->end();
+
+    pinMode(config::PIN_I2C1_SDA, INPUT);
+    pinMode(config::PIN_I2C1_SCL, INPUT);
+    delayMicroseconds(20);
+    const int sda_ext = digitalRead(config::PIN_I2C1_SDA);
+    const int scl_ext = digitalRead(config::PIN_I2C1_SCL);
+
+    pinMode(config::PIN_I2C1_SDA, INPUT_PULLUP);
+    pinMode(config::PIN_I2C1_SCL, INPUT_PULLUP);
+    delayMicroseconds(20);
+    const int sda_pu = digitalRead(config::PIN_I2C1_SDA);
+    const int scl_pu = digitalRead(config::PIN_I2C1_SCL);
+
+    SensorManager::recoverI2cBus(config::PIN_I2C1_SDA, config::PIN_I2C1_SCL);
+    bus1->begin(config::PIN_I2C1_SDA, config::PIN_I2C1_SCL, config::I2C1_ULTRA_LOW_SPEED_FREQ_HZ);
+    bus1->setTimeOut(config::I2C_TIMEOUT_MS);
+
+    char scan_buf[96] = "none";
+    size_t pos = 0;
+    for (uint8_t addr = 0x08U; addr <= 0x77U; ++addr) {
+        bus1->beginTransmission(addr);
+        if (bus1->endTransmission() == 0U) {
+            const int n = snprintf(
+                scan_buf + pos,
+                sizeof(scan_buf) - pos,
+                "%s0x%02X",
+                (pos > 0U) ? "," : "",
+                static_cast<unsigned int>(addr)
+            );
+            if (n > 0 && (pos + static_cast<size_t>(n)) < sizeof(scan_buf)) {
+                pos += static_cast<size_t>(n);
+            }
+        }
+    }
+
+    Serial.printf(
+        "[VS5][BUS1_DIAG] ext(sda=%d,scl=%d) pu(sda=%d,scl=%d) scan25k=[%s]\n",
+        sda_ext,
+        scl_ext,
+        sda_pu,
+        scl_pu,
+        scan_buf
+    );
+
+    bus1->end();
+    SensorManager::recoverI2cBus(config::PIN_I2C1_SDA, config::PIN_I2C1_SCL);
+    bus1->begin(config::PIN_I2C1_SDA, config::PIN_I2C1_SCL, restore_freq_hz);
+    bus1->setTimeOut(config::I2C_TIMEOUT_MS);
+}
+
+} // namespace
+
 void SensorManager::begin(TwoWire* bus0, TwoWire* bus1) {
     bus0_ = (bus0 != nullptr) ? bus0 : &Wire;
     bus1_ = (bus1 != nullptr) ? bus1 : &Wire1;
+    bus1_freq_hz_ = config::I2C1_FREQ_HZ;
 
     // Unstick both I2C buses before initializing hardware peripherals
-    recoverI2cBus(config::PIN_I2C0_SDA, config::PIN_I2C0_SCL);
-    recoverI2cBus(config::PIN_I2C1_SDA, config::PIN_I2C1_SCL);
+    resetI2cBus_(bus0_, config::PIN_I2C0_SDA, config::PIN_I2C0_SCL, config::I2C0_FREQ_HZ);
+    resetI2cBus_(bus1_, config::PIN_I2C1_SDA, config::PIN_I2C1_SCL, bus1_freq_hz_);
 
-    bus0_->begin(config::PIN_I2C0_SDA, config::PIN_I2C0_SCL, config::I2C0_FREQ_HZ);
-    bus0_->setTimeOut(config::I2C_TIMEOUT_MS);
+    uint8_t ob_err = 0xFFU;
+    uint8_t ob_id = 0;
+    onboard_present_ = probeMax30102_(bus0_, &ob_err, &ob_id);
 
-    bus1_->begin(config::PIN_I2C1_SDA, config::PIN_I2C1_SCL, config::I2C1_FREQ_HZ);
-    bus1_->setTimeOut(config::I2C_TIMEOUT_MS);
-
-    onboard_present_ = probeMax30102_(bus0_);
-    clip_present_    = probeMax30102_(bus1_);
+    uint8_t clip_err = 0xFFU;
+    uint8_t clip_id = 0;
+    clip_present_ = probeBus1WithSpeedFallback(bus1_, &bus1_freq_hz_, &clip_err, &clip_id);
 
     if (onboard_present_) {
         onboard_configured_ = configureMax30102For200Hz_(bus0_);
@@ -90,6 +238,24 @@ void SensorManager::begin(TwoWire* bus0, TwoWire* bus1) {
     );
     transitionToSource_(initial_target);
     last_probe_ms_ = millis();
+    last_diag_log_ms_ = last_probe_ms_;
+
+    Serial.printf(
+        "[VS5][BOOT] ob_present=%u ob_cfg=%u (err=%u id=0x%02X) clip_present=%u clip_cfg=%u (err=%u id=0x%02X bus1_hz=%lu) active=%s\n",
+        static_cast<unsigned int>(onboard_present_),
+        static_cast<unsigned int>(onboard_configured_),
+        static_cast<unsigned int>(ob_err),
+        static_cast<unsigned int>(ob_id),
+        static_cast<unsigned int>(clip_present_),
+        static_cast<unsigned int>(clip_configured_),
+        static_cast<unsigned int>(clip_err),
+        static_cast<unsigned int>(clip_id),
+        static_cast<unsigned long>(bus1_freq_hz_),
+        sensorSourceToString(static_cast<uint8_t>(active_source_))
+    );
+    if (!clip_present_) {
+        logBus1PinAndAddressScan(bus1_, bus1_freq_hz_);
+    }
 }
 
 bool SensorManager::writeRegister_(TwoWire* bus, uint8_t reg, uint8_t value) const {
@@ -123,17 +289,30 @@ bool SensorManager::readRegister_(TwoWire* bus, uint8_t reg, uint8_t* out_value)
     return true;
 }
 
-bool SensorManager::probeMax30102_(TwoWire* bus) const {
+bool SensorManager::probeMax30102_(TwoWire* bus, uint8_t* out_err, uint8_t* out_part_id) const {
+    if (out_err != nullptr) {
+        *out_err = 0xFFU;
+    }
+    if (out_part_id != nullptr) {
+        *out_part_id = 0x00U;
+    }
     if (bus == nullptr) {
         return false;
     }
     bus->beginTransmission(config::MAX30102_I2C_ADDR);
-    if (bus->endTransmission() != 0) {
+    const uint8_t err = bus->endTransmission();
+    if (out_err != nullptr) {
+        *out_err = err;
+    }
+    if (err != 0U) {
         return false;
     }
     uint8_t part_id = 0;
     if (!readRegister_(bus, config::REG_PART_ID, &part_id)) {
         return false;
+    }
+    if (out_part_id != nullptr) {
+        *out_part_id = part_id;
     }
     return (part_id == config::MAX30102_EXPECTED_PART_ID);
 }
@@ -325,9 +504,7 @@ void SensorManager::handleActiveBusFailure_() {
             bus1_fail_count_ = 0;
 
             // Recover Bus 1 in case SDA was pulled low during cable disconnect
-            recoverI2cBus(config::PIN_I2C1_SDA, config::PIN_I2C1_SCL);
-            bus1_->begin(config::PIN_I2C1_SDA, config::PIN_I2C1_SCL, config::I2C1_FREQ_HZ);
-            bus1_->setTimeOut(config::I2C_TIMEOUT_MS);
+            resetI2cBus_(bus1_, config::PIN_I2C1_SDA, config::PIN_I2C1_SCL, bus1_freq_hz_);
 
             // Immediate seamless failover to On-Board sensor (<50 ms)
             if (!onboard_present_) {
@@ -347,9 +524,7 @@ void SensorManager::handleActiveBusFailure_() {
             onboard_configured_ = false;
             bus0_fail_count_ = 0;
 
-            recoverI2cBus(config::PIN_I2C0_SDA, config::PIN_I2C0_SCL);
-            bus0_->begin(config::PIN_I2C0_SDA, config::PIN_I2C0_SCL, config::I2C0_FREQ_HZ);
-            bus0_->setTimeOut(config::I2C_TIMEOUT_MS);
+            resetI2cBus_(bus0_, config::PIN_I2C0_SDA, config::PIN_I2C0_SCL, config::I2C0_FREQ_HZ);
 
             const SensorSource fallback = selectActiveSensorSource(
                 mode_policy_,
@@ -367,10 +542,20 @@ void SensorManager::checkHotPlugAndArbitrate(uint32_t now_ms) {
     }
     last_probe_ms_ = now_ms;
 
+    uint8_t bus1_err = 0xFFU;
+    uint8_t bus1_id  = 0;
+    uint8_t bus0_err = 0xFFU;
+    uint8_t bus0_id  = 0;
+
     // 1. Probe Bus 1 (Finger Clip) if not currently active
     if (active_source_ != SensorSource::CLIP) {
-        const bool bus1_ack = probeMax30102_(bus1_);
-        if (bus1_ack && !clip_present_) {
+        const bool bus1_ack = probeBus1WithSpeedFallback(
+            bus1_,
+            &bus1_freq_hz_,
+            &bus1_err,
+            &bus1_id
+        );
+        if (bus1_ack && (!clip_present_ || !clip_configured_)) {
             clip_present_ = true;
             clip_configured_ = configureMax30102For200Hz_(bus1_);
             bus1_fail_count_ = 0;
@@ -382,8 +567,8 @@ void SensorManager::checkHotPlugAndArbitrate(uint32_t now_ms) {
 
     // 2. Probe Bus 0 (On-Board) if not currently active
     if (active_source_ != SensorSource::ONBOARD) {
-        const bool bus0_ack = probeMax30102_(bus0_);
-        if (bus0_ack && !onboard_present_) {
+        const bool bus0_ack = probeMax30102_(bus0_, &bus0_err, &bus0_id);
+        if (bus0_ack && (!onboard_present_ || !onboard_configured_)) {
             onboard_present_ = true;
             onboard_configured_ = configureMax30102For200Hz_(bus0_);
             bus0_fail_count_ = 0;
@@ -403,8 +588,30 @@ void SensorManager::checkHotPlugAndArbitrate(uint32_t now_ms) {
         clip_present_ && clip_configured_,
         onboard_present_ && onboard_configured_
     );
-    if (desired != active_source_) {
+    const bool source_changed = (desired != active_source_);
+    if (source_changed) {
         transitionToSource_(desired);
+    }
+
+    if (source_changed || (now_ms - last_diag_log_ms_) >= 2000UL) {
+        last_diag_log_ms_ = now_ms;
+        Serial.printf(
+            "[VS5][PROBE] active=%s ob=%u/%u(err=%u id=0x%02X) clip=%u/%u(err=%u id=0x%02X hz=%lu) f=%u\n",
+            sensorSourceToString(static_cast<uint8_t>(active_source_)),
+            static_cast<unsigned int>(onboard_present_),
+            static_cast<unsigned int>(onboard_configured_),
+            static_cast<unsigned int>(bus0_err),
+            static_cast<unsigned int>(bus0_id),
+            static_cast<unsigned int>(clip_present_),
+            static_cast<unsigned int>(clip_configured_),
+            static_cast<unsigned int>(bus1_err),
+            static_cast<unsigned int>(bus1_id),
+            static_cast<unsigned long>(bus1_freq_hz_),
+            static_cast<unsigned int>(last_finger_detected_)
+        );
+        if (!clip_present_) {
+            logBus1PinAndAddressScan(bus1_, bus1_freq_hz_);
+        }
     }
 }
 

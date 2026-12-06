@@ -27,6 +27,8 @@ constexpr int PIN_I2C1_SDA = 3;
 constexpr int PIN_I2C1_SCL = 4;
 constexpr uint32_t I2C1_FREQ_HZ = 400000UL;
 constexpr uint32_t I2C1_FALLBACK_FREQ_HZ = 100000UL;
+constexpr uint32_t I2C1_LOW_SPEED_FREQ_HZ = 50000UL;
+constexpr uint32_t I2C1_ULTRA_LOW_SPEED_FREQ_HZ = 25000UL;
 
 // I2C Timeout & Bus Recovery
 constexpr uint16_t I2C_TIMEOUT_MS = 20;

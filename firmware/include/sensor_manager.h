@@ -151,13 +151,14 @@ public:
     uint8_t          ledIrPa()         const { return led_ir_pa_; }
 
 private:
-    bool probeMax30102_(TwoWire* bus) const;
+    bool probeMax30102_(TwoWire* bus, uint8_t* out_err = nullptr, uint8_t* out_part_id = nullptr) const;
     bool configureMax30102For200Hz_(TwoWire* bus);
     bool setSensorShutdown_(TwoWire* bus, bool shutdown);
     bool checkAndClearBrownout_(TwoWire* bus);
     bool writeRegister_(TwoWire* bus, uint8_t reg, uint8_t value) const;
     bool readRegister_(TwoWire* bus, uint8_t reg, uint8_t* out_value) const;
     bool readFifoBurst_(TwoWire* bus, uint8_t* out_buf, size_t num_bytes) const;
+    void resetI2cBus_(TwoWire* bus, int sda_pin, int scl_pin, uint32_t freq_hz);
     void transitionToSource_(SensorSource target_source);
     void handleActiveBusFailure_();
 
@@ -173,7 +174,9 @@ private:
 
     uint8_t          bus0_fail_count_;
     uint8_t          bus1_fail_count_;
+    uint32_t         bus1_freq_hz_;
     uint32_t         last_probe_ms_;
+    uint32_t         last_diag_log_ms_;
 
     uint8_t          led_red_pa_;
     uint8_t          led_ir_pa_;
