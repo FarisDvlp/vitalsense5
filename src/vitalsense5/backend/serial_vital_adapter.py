@@ -39,6 +39,7 @@ from vitalsense5.adapters.mock_vital_adapter import (
     VITAL_ALARM_KEYS,
     compute_vital_alarms,
 )
+from .oximetry_bridge import OximetryWindowEstimator
 
 logger = logging.getLogger(__name__)
 
@@ -205,6 +206,12 @@ class SerialVitalAdapter:
         self._serial_conn: Any = None
 
         self._ir_buffer: deque[float] = deque(maxlen=self._window_samples)
+        self._red_buffer: deque[float] = deque(maxlen=self._window_samples)
+        self._ts_buffer: deque[int] = deque(maxlen=self._window_samples)
+        self._oximetry = OximetryWindowEstimator(
+            sample_rate_hz=self._sample_rate_hz,
+            window_seconds=10.0,
+        )
         self._waveform_queue: deque[float] = deque(maxlen=max(200, int(round(self._sample_rate_hz * 10.0))))
         self._red_normalizer = _RedACNormalizer(sample_rate_hz=self._sample_rate_hz)
         self._ir_normalizer = _RedACNormalizer(sample_rate_hz=self._sample_rate_hz)
@@ -363,6 +370,10 @@ class SerialVitalAdapter:
                     self._uart_state = ConnectionState.RECONNECTING
                     self._esp32_state = ConnectionState.RECONNECTING
                     self._status_message = f"UART reconnecting ({self._port})"
+                    self._ir_buffer.clear()
+                    self._red_buffer.clear()
+                    self._ts_buffer.clear()
+                    self._latest_vitals = self._empty_vitals()
                 if conn is not None:
                     try:
                         conn.close()
@@ -388,27 +399,37 @@ class SerialVitalAdapter:
             time.sleep(0.25)
 
     def run_inference_once(self) -> bool:
-        """Execute one PPGEdgePipeline cycle (or fast warm-up HR if 5s..60s buffered)."""
+        """Execute one PPGEdgePipeline + Oximetry cycle (or fast warm-up HR/PI/SpO2)."""
         with self._lock:
             if self._sensor_state == SensorState.FINGER_OFF:
                 return False
             buf_len = len(self._ir_buffer)
             if buf_len < self._fast_bpm_samples:
                 return False
+            ir_arr = np.array(self._ir_buffer, dtype=np.float64)
+            red_arr = np.array(self._red_buffer, dtype=np.float64)
+            ts_arr = np.array(self._ts_buffer, dtype=np.int64)
             if buf_len < self._window_samples:
-                ir_short = np.array(self._ir_buffer, dtype=np.float64)
                 is_full_window = False
                 window_drops = 0
             else:
-                ir_window = np.array(self._ir_buffer, dtype=np.float64)
                 is_full_window = True
                 cutoff_sample = self._sample_rx_count - self._window_samples
                 while self._drop_events and self._drop_events[0][0] <= cutoff_sample:
                     self._drop_events.popleft()
                 window_drops = sum(missed for _, missed in self._drop_events)
 
+        pi_pct: float | None = None
+        spo2_pct: float | None = None
+        if buf_len >= self._oximetry.window_samples and red_arr.size == ir_arr.size:
+            pi_pct, spo2_pct = self._oximetry.estimate_window(ir_arr, red_arr, ts_arr)
+
         if not is_full_window:
-            self._run_fast_warmup_bpm(ir_short)
+            self._run_fast_warmup_vitals(
+                ir_arr,
+                pi_percent=pi_pct,
+                spo2_percent=spo2_pct,
+            )
             return False
 
         # Guard against excessive UART packet discontinuities in the 60s window (>5% missing)
@@ -427,58 +448,76 @@ class SerialVitalAdapter:
 
         demographics = self._read_active_demographics()
         result = self._pipeline.process_window(
-            ir_window,
+            ir_arr,
             fs=self._sample_rate_hz,
             demographics=demographics,
         )
-        self._apply_pipeline_result(result)
+        self._apply_pipeline_result(result, pi_percent=pi_pct, spo2_percent=spo2_pct)
         return True
 
-    def _run_fast_warmup_bpm(self, ir_short: np.ndarray) -> None:
-        """Compute fast HR (BPM) during the 5s..60s warm-up window before full inference."""
+    def _run_fast_warmup_vitals(
+        self,
+        ir_short: np.ndarray,
+        *,
+        pi_percent: float | None = None,
+        spo2_percent: float | None = None,
+    ) -> None:
+        """Compute fast HR (BPM) and 10s PI/SpO2 during the 5s..60s warm-up window."""
+        bpm: int | None = None
         try:
-            if float(np.std(ir_short)) < 1e-6:
-                return
-            filt = apply_bandpass_filter(
-                ir_short, lowcut=0.5, highcut=8.0, fs=self._sample_rate_hz, order=4
-            )
-            _, oriented_filt, _ = orient_ppg_polarity(
-                ir_short, filtered_signal=filt, fs=self._sample_rate_hz
-            )
-            std_f = float(np.std(oriented_filt))
-            if std_f < 1e-8:
-                return
-            norm_f = (oriented_filt - float(np.mean(oriented_filt))) / std_f
-            peaks = detect_systolic_peaks(norm_f, fs=self._sample_rate_hz, min_distance_sec=0.25)
-            if len(peaks) < 3:
-                return
-            ppi_ms = np.diff(peaks) * (1000.0 / self._sample_rate_hz)
-            valid_ppi = ppi_ms[(ppi_ms >= 250.0) & (ppi_ms <= 2000.0)]
-            if len(valid_ppi) < 2:
-                return
-            med_ppi = float(np.median(valid_ppi))
-            if med_ppi <= 0.0 or not math.isfinite(med_ppi):
-                return
-            bpm = int(round(60000.0 / med_ppi))
-            if not (30 <= bpm <= 220):
-                return
-            with self._lock:
-                if self._sensor_state == SensorState.FINGER_OFF:
-                    return
-                prev = self._latest_vitals
-                self._latest_vitals = VitalSnapshot(
-                    prv_rmssd_ms=prev.prv_rmssd_ms,
-                    rr_brpm=prev.rr_brpm,
-                    pi_percent=prev.pi_percent,
-                    spo2_percent=prev.spo2_percent,
-                    bp_sys_mmhg=prev.bp_sys_mmhg,
-                    bp_dia_mmhg=prev.bp_dia_mmhg,
-                    bpm=bpm,
-                    alarms=prev.alarms,
-                    timestamp=datetime.now(),
+            if float(np.std(ir_short)) >= 1e-6:
+                filt = apply_bandpass_filter(
+                    ir_short, lowcut=0.5, highcut=8.0, fs=self._sample_rate_hz, order=4
                 )
+                _, oriented_filt, _ = orient_ppg_polarity(
+                    ir_short, filtered_signal=filt, fs=self._sample_rate_hz
+                )
+                std_f = float(np.std(oriented_filt))
+                if std_f >= 1e-8:
+                    norm_f = (oriented_filt - float(np.mean(oriented_filt))) / std_f
+                    peaks = detect_systolic_peaks(
+                        norm_f, fs=self._sample_rate_hz, min_distance_sec=0.25
+                    )
+                    if len(peaks) >= 3:
+                        ppi_ms = np.diff(peaks) * (1000.0 / self._sample_rate_hz)
+                        valid_ppi = ppi_ms[(ppi_ms >= 250.0) & (ppi_ms <= 2000.0)]
+                        if len(valid_ppi) >= 2:
+                            med_ppi = float(np.median(valid_ppi))
+                            if med_ppi > 0.0 and math.isfinite(med_ppi):
+                                cand = int(round(60000.0 / med_ppi))
+                                if 30 <= cand <= 220:
+                                    bpm = cand
         except Exception:
+            bpm = None
+
+        if bpm is None and pi_percent is None and spo2_percent is None:
             return
+
+        with self._lock:
+            if self._sensor_state == SensorState.FINGER_OFF:
+                return
+            prev = self._latest_vitals
+            next_bpm = bpm if bpm is not None else prev.bpm
+            alarms = compute_vital_alarms(
+                prv_rmssd_ms=prev.prv_rmssd_ms,
+                rr_brpm=prev.rr_brpm,
+                pi_percent=pi_percent,
+                spo2_percent=spo2_percent,
+                bp_sys_mmhg=prev.bp_sys_mmhg,
+                bp_dia_mmhg=prev.bp_dia_mmhg,
+                thresholds=self._alarm_thresholds,
+            )
+            self._latest_vitals = VitalSnapshot(
+                prv_rmssd_ms=prev.prv_rmssd_ms,
+                rr_brpm=prev.rr_brpm,
+                pi_percent=pi_percent,
+                spo2_percent=spo2_percent,
+                bp_sys_mmhg=prev.bp_sys_mmhg,
+                bp_dia_mmhg=prev.bp_dia_mmhg,
+                bpm=next_bpm,
+                alarms=alarms,
+                timestamp=datetime.now(),
+            )
 
     def _read_active_demographics(self) -> dict[str, float] | None:
         if self._patient_store is None:
@@ -490,7 +529,13 @@ class SerialVitalAdapter:
             return None
         return patient_record_to_demographics(patient)
 
-    def _apply_pipeline_result(self, result: dict[str, Any]) -> None:
+    def _apply_pipeline_result(
+        self,
+        result: dict[str, Any],
+        *,
+        pi_percent: float | None = None,
+        spo2_percent: float | None = None,
+    ) -> None:
         with self._lock:
             sqi_dict = result.get("sqi", {})
             if isinstance(sqi_dict, dict):
@@ -536,7 +581,10 @@ class SerialVitalAdapter:
             mean_ppi = float(prv_dict.get("mean_ppi", 0.0)) if prv_dict.get("is_valid") else 0.0
             bpm = int(round(60000.0 / mean_ppi)) if mean_ppi > 0.0 and math.isfinite(mean_ppi) else None
 
-            any_valid = any(v is not None for v in (prv_rmssd, rr_brpm, bp_sys, bp_dia, bpm))
+            any_valid = any(
+                v is not None
+                for v in (prv_rmssd, rr_brpm, pi_percent, spo2_percent, bp_sys, bp_dia, bpm)
+            )
             if not any_valid and not result.get("is_valid", False):
                 return
 
@@ -545,8 +593,8 @@ class SerialVitalAdapter:
             alarms = compute_vital_alarms(
                 prv_rmssd_ms=prv_rmssd,
                 rr_brpm=rr_brpm,
-                pi_percent=None,
-                spo2_percent=None,
+                pi_percent=pi_percent,
+                spo2_percent=spo2_percent,
                 bp_sys_mmhg=bp_sys,
                 bp_dia_mmhg=bp_dia,
                 thresholds=self._alarm_thresholds,
@@ -554,8 +602,8 @@ class SerialVitalAdapter:
             self._latest_vitals = VitalSnapshot(
                 prv_rmssd_ms=prv_rmssd,
                 rr_brpm=rr_brpm,
-                pi_percent=None,
-                spo2_percent=None,
+                pi_percent=pi_percent,
+                spo2_percent=spo2_percent,
                 bp_sys_mmhg=bp_sys,
                 bp_dia_mmhg=bp_dia,
                 bpm=bpm,
@@ -652,9 +700,11 @@ class SerialVitalAdapter:
                 self._last_sample_seq = seq
             except (TypeError, ValueError):
                 pass
+        ts_val = int(round(self._sample_rx_count * 1000.0 / self._sample_rate_hz))
         if "ts" in msg:
             try:
-                self._last_sample_ts_ms = int(msg["ts"])
+                ts_val = int(msg["ts"])
+                self._last_sample_ts_ms = ts_val
             except (TypeError, ValueError):
                 pass
 
@@ -679,6 +729,8 @@ class SerialVitalAdapter:
             self._sensor_state = SensorState.CALIBRATING
 
         self._ir_buffer.append(raw_ir)
+        self._red_buffer.append(raw_r)
+        self._ts_buffer.append(ts_val)
         # Only normalize the actively plotted channel (O(1) hot path)
         if self._ppg_channel == "IR (AC)":
             self._waveform_queue.append(self._ir_normalizer.push(raw_ir))
@@ -758,6 +810,8 @@ class SerialVitalAdapter:
     def _set_finger_off_locked(self) -> None:
         self._sensor_state = SensorState.FINGER_OFF
         self._ir_buffer.clear()
+        self._red_buffer.clear()
+        self._ts_buffer.clear()
         self._waveform_queue.clear()
         self._red_normalizer.reset()
         self._ir_normalizer.reset()
@@ -945,6 +999,8 @@ class SerialVitalAdapter:
         ok, msg = self.send_command({"cmd": "reset_sensor"})
         with self._lock:
             self._ir_buffer.clear()
+            self._red_buffer.clear()
+            self._ts_buffer.clear()
             self._waveform_queue.clear()
             self._red_normalizer.reset()
             self._ir_normalizer.reset()

@@ -432,9 +432,12 @@ def test_waveform_brightness_hud_hotswap_and_recording_lock(qapp: QApplication) 
     assert store.get_value("alarms.audio_enabled") is False
     assert audio.enabled is False
 
-    # Factory reset (after stopping recording)
+    # Factory reset (after stopping recording via SaveMeasurementDialog)
     QTest.mouseClick(ss.btn_back, Qt.MouseButton.LeftButton)
     QTest.mouseClick(win.main_screen.btn_record, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    QTest.mouseClick(win.save_measurement_dialog.btn_save, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
     QTest.mouseClick(win.main_screen.btn_settings, Qt.MouseButton.LeftButton)
     ss.select_category("dev.commissioning")
     QApplication.processEvents()

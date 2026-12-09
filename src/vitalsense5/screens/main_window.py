@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 from datetime import datetime
 import logging
@@ -30,6 +31,8 @@ from vitalsense5.contracts.models import verify_pin
 from vitalsense5.contracts import (
     AlarmAudioPort,
     AlarmLevel,
+    AuthPort,
+    AuthSession,
     DeviceStatus,
     DiagnosticsPort,
     DiagnosticsSnapshot,
@@ -39,6 +42,7 @@ from vitalsense5.contracts import (
     SettingsPort,
     SimulationControlPort,
     SystemControlPort,
+    UserRecord,
     VitalDataPort,
     VitalSnapshot,
 )
@@ -51,10 +55,13 @@ from vitalsense5.theme import (
 )
 from vitalsense5.widgets import KeyboardMode, VirtualKeyboardOverlay
 
+from .login_screen import LoginScreen
 from .main_screen import MainScreen
 from .new_patient_dialog import NewPatientDialog
 from .patient_screen import ConfirmDeleteDialog, PatientScreen
+from .save_measurement_dialog import SaveMeasurementDialog
 from .settings_screen import (
+    AddUserDialog,
     ConfirmActionDialog,
     DeveloperPinDialog,
     SettingsCoordinator,
@@ -98,6 +105,7 @@ class MainWindow(QMainWindow):
         system_control: SystemControlPort | None = None,
         alarm_audio: AlarmAudioPort | None = None,
         adapter_factory: Callable[..., VitalDataPort] | None = None,
+        auth_store: AuthPort | None = None,
         dev_mode: bool = False,
         kiosk: bool = False,
         tick_ms: int = 33,
@@ -113,6 +121,8 @@ class MainWindow(QMainWindow):
         self._command_handler = command_handler
         self._system_control = system_control
         self._alarm_audio = alarm_audio
+        self._auth_store = auth_store
+        self._current_auth_session: AuthSession | None = None
         self._kiosk = False
         self._tick_ms = max(10, int(tick_ms))
 
@@ -120,6 +130,8 @@ class MainWindow(QMainWindow):
         self._last_status = DeviceStatus()
         self._recording_active = False
         self._recording_started_at: float | None = None
+        self._recording_frozen_elapsed_ms: int | None = None
+        self._recording_waveform_tail: deque[float] = deque(maxlen=2000)
         self._active_modal: QWidget | None = None
         self._keyboard_target_meta: dict[QLineEdit, tuple[KeyboardMode, bool, bool]] = {}
         self._last_poll_ts: float | None = None
@@ -150,7 +162,7 @@ class MainWindow(QMainWindow):
             f"#root_stage {{ background-color: {COLORS.SCREEN_BG}; border: none; }}"
         )
 
-        # Screen stack (MainScreen + PatientScreen + SettingsScreen)
+        # Screen stack (LoginScreen + MainScreen + PatientScreen + SettingsScreen)
         self.screen_stack = QStackedWidget(self._root_stage)
         self.screen_stack.setObjectName("screen_stack")
         self.screen_stack.setGeometry(0, 0, LAYOUT.WINDOW_WIDTH, LAYOUT.WINDOW_HEIGHT)
@@ -158,12 +170,14 @@ class MainWindow(QMainWindow):
             "#screen_stack { background-color: transparent; border: none; }"
         )
 
+        self.login_screen = LoginScreen(self.screen_stack)
         self.main_screen = MainScreen(self.screen_stack)
         self.patient_screen = PatientScreen(self.screen_stack)
         self.settings_screen = SettingsScreen(
             settings_store=self._settings_store,
             parent=self.screen_stack,
         )
+        self.screen_stack.addWidget(self.login_screen)
         self.screen_stack.addWidget(self.main_screen)
         self.screen_stack.addWidget(self.patient_screen)
         self.screen_stack.addWidget(self.settings_screen)
@@ -195,6 +209,12 @@ class MainWindow(QMainWindow):
 
         self.developer_pin_dialog = DeveloperPinDialog(parent=self.modal_scrim)
         self.developer_pin_dialog.hide()
+
+        self.save_measurement_dialog = SaveMeasurementDialog(parent=self.modal_scrim)
+        self.save_measurement_dialog.hide()
+
+        self.add_user_dialog = AddUserDialog(parent=self.modal_scrim)
+        self.add_user_dialog.hide()
 
         # Non-blocking toast banner
         self.toast_banner = QLabel("", self._central_host)
@@ -254,8 +274,9 @@ class MainWindow(QMainWindow):
         if dev_mode:
             self.settings_screen.set_developer_unlocked(True)
 
-        # Initial data sync
+        # Initial data sync & authentication gate
         self._refresh_patient_bindings()
+        self._init_auth_state()
         try:
             self._vital_port.start()
         except Exception as exc:
@@ -303,9 +324,12 @@ class MainWindow(QMainWindow):
 
     def _wire_signals(self) -> None:
         self.screen_stack.currentChanged.connect(lambda _idx: self._layout_toast_banner())
+        self.login_screen.login_submitted.connect(self._on_login_submitted)
+
         self.main_screen.patient_requested.connect(self._show_patient_screen)
         self.main_screen.settings_requested.connect(self.open_settings_screen)
         self.main_screen.record_requested.connect(self._on_record_clicked)
+        self.main_screen.cancel_recording_requested.connect(self._on_cancel_recording_clicked)
 
         self.patient_screen.back_requested.connect(self._show_main_screen)
         self.patient_screen.patient_selected.connect(self._on_patient_selected)
@@ -322,6 +346,11 @@ class MainWindow(QMainWindow):
         self.settings_screen.locked_setting_tapped.connect(self._on_locked_setting_tapped)
         self.settings_screen.inputs_rebuilt.connect(self._register_settings_keyboard_targets)
         self.settings_screen.category_changed.connect(self._on_settings_category_changed)
+        self.settings_screen.logout_requested.connect(self._on_logout_requested)
+        self.settings_screen.add_user_requested.connect(self.open_add_user_dialog)
+        self.settings_screen.toggle_user_active_requested.connect(
+            self._on_toggle_user_active_requested
+        )
 
         self.new_patient_dialog.cancelled.connect(self.close_active_modal)
         self.new_patient_dialog.saved.connect(self._on_patient_saved)
@@ -334,6 +363,12 @@ class MainWindow(QMainWindow):
 
         self.developer_pin_dialog.cancelled.connect(self.close_active_modal)
         self.developer_pin_dialog.pin_submitted.connect(self._on_dev_pin_submitted)
+
+        self.save_measurement_dialog.discarded.connect(self._on_measurement_discarded)
+        self.save_measurement_dialog.saved.connect(self._on_measurement_saved)
+
+        self.add_user_dialog.cancelled.connect(self.close_active_modal)
+        self.add_user_dialog.submitted.connect(self._on_add_user_submitted)
 
         self.virtual_keyboard.keyboard_shown.connect(self._on_keyboard_shown)
         self.virtual_keyboard.keyboard_hidden.connect(self._on_keyboard_hidden)
@@ -370,6 +405,27 @@ class MainWindow(QMainWindow):
             allow_decimal=False,
             allow_mode_switch=False,
         )
+        for field in self.login_screen.input_fields():
+            self._register_line_edit(
+                field,
+                mode="qwerty",
+                allow_decimal=True,
+                allow_mode_switch=True,
+            )
+        for field in self.save_measurement_dialog.input_fields():
+            self._register_line_edit(
+                field,
+                mode="qwerty",
+                allow_decimal=True,
+                allow_mode_switch=True,
+            )
+        for field in self.add_user_dialog.input_fields():
+            self._register_line_edit(
+                field,
+                mode="qwerty",
+                allow_decimal=True,
+                allow_mode_switch=True,
+            )
         self._register_settings_keyboard_targets()
 
     def _prune_deleted_keyboard_targets(self) -> None:
@@ -383,9 +439,13 @@ class MainWindow(QMainWindow):
         self._prune_deleted_keyboard_targets()
 
     def _register_settings_keyboard_targets(self) -> None:
-        static_edits = set(self.new_patient_dialog.input_fields()) | {
-            self.developer_pin_dialog.input_pin
-        }
+        static_edits = (
+            set(self.new_patient_dialog.input_fields())
+            | set(self.login_screen.input_fields())
+            | set(self.save_measurement_dialog.input_fields())
+            | set(self.add_user_dialog.input_fields())
+            | {self.developer_pin_dialog.input_pin}
+        )
         self._keyboard_target_meta = {
             k: v
             for k, v in self._keyboard_target_meta.items()
@@ -442,6 +502,7 @@ class MainWindow(QMainWindow):
         self._reset_keyboard_shift()
         self.virtual_keyboard.hide_keyboard()
         self.settings_screen.set_keyboard_avoidance(False)
+        self.login_screen.set_keyboard_avoidance(False)
 
     def _open_keyboard_for(self, edit: QLineEdit) -> None:
         meta = self._keyboard_target_meta.get(edit)
@@ -461,6 +522,8 @@ class MainWindow(QMainWindow):
             self.settings_screen.set_keyboard_avoidance(True, self.virtual_keyboard.height())
             self.settings_screen.ensure_edit_visible(edit)
             QTimer.singleShot(0, lambda e=edit: self.settings_screen.ensure_edit_visible(e))
+        elif edit in self.login_screen.input_fields():
+            self.login_screen.set_keyboard_avoidance(True, self.virtual_keyboard.height())
         self._move_cursor_to_end(edit)
         QTimer.singleShot(0, lambda e=edit: self._move_cursor_to_end(e))
         self._layout_overlays()
@@ -474,6 +537,7 @@ class MainWindow(QMainWindow):
     def _on_keyboard_hidden(self) -> None:
         self._reset_keyboard_shift()
         self.settings_screen.set_keyboard_avoidance(False)
+        self.login_screen.set_keyboard_avoidance(False)
         if self.screen_stack.currentWidget() is self.settings_screen:
             self.settings_screen.commit_or_revert_all_values()
         self._layout_overlays()
@@ -623,6 +687,144 @@ class MainWindow(QMainWindow):
             y = max(0, min(centered_y, kb_top_in_scrim - h - 6)) if kb_visible else centered_y
             self.developer_pin_dialog.move(x, y)
 
+        if self.save_measurement_dialog.isVisible():
+            w = self.save_measurement_dialog.width()
+            h = self.save_measurement_dialog.height()
+            x = max(0, (scrim_w - w) // 2)
+            centered_y = max(0, (scrim_h - h) // 2)
+            y = max(0, min(centered_y, kb_top_in_scrim - h - 6)) if kb_visible else centered_y
+            self.save_measurement_dialog.move(x, y)
+
+        if self.add_user_dialog.isVisible():
+            w = self.add_user_dialog.width()
+            h = self.add_user_dialog.height()
+            x = max(0, (scrim_w - w) // 2)
+            centered_y = max(0, (scrim_h - h) // 2)
+            y = max(0, min(centered_y, kb_top_in_scrim - h - 6)) if kb_visible else centered_y
+            self.add_user_dialog.move(x, y)
+
+    # ------------------------------------------------------------------
+    # Authentication & Account Management
+    # ------------------------------------------------------------------
+
+    def _init_auth_state(self) -> None:
+        if self._auth_store is None:
+            self._sync_settings_auth_context()
+            self.screen_stack.setCurrentWidget(self.main_screen)
+            return
+        restored = self._auth_store.restore_session()
+        if restored is not None:
+            self._current_auth_session = restored
+            self._sync_settings_auth_context()
+            self.screen_stack.setCurrentWidget(self.main_screen)
+        else:
+            self._current_auth_session = None
+            self._sync_settings_auth_context()
+            self.login_screen.reset()
+            self.screen_stack.setCurrentWidget(self.login_screen)
+
+    def _sync_settings_auth_context(self) -> None:
+        users: list[UserRecord] = []
+        if (
+            self._auth_store is not None
+            and self._current_auth_session is not None
+            and self._current_auth_session.role == "admin"
+        ):
+            try:
+                users = self._auth_store.list_users()
+            except Exception:
+                users = []
+        self.settings_screen.set_auth_context(self._current_auth_session, users)
+
+    def _on_login_submitted(self, username: str, password: str, remember: bool) -> None:
+        if self._auth_store is None:
+            self._show_main_screen()
+            return
+        session = self._auth_store.login(username, password, remember=remember)
+        if session is None:
+            self.login_screen.show_error("Invalid username or password, or account inactive")
+            return
+        self._current_auth_session = session
+        self._sync_settings_auth_context()
+        self.login_screen.reset()
+        self._show_main_screen()
+        self._show_toast(f"Signed in as {session.full_name}", level="success")
+
+    def _on_logout_requested(self) -> None:
+        if self._recording_active:
+            self._show_toast("Stop recording before logging out", level="warning")
+            return
+        if self._auth_store is not None:
+            self._auth_store.logout()
+        self._current_auth_session = None
+        self._sync_settings_auth_context()
+        self._hide_keyboard()
+        self.close_active_modal()
+        self.login_screen.reset()
+        self.screen_stack.setCurrentWidget(self.login_screen)
+        self._layout_toast_banner()
+        self._show_toast("Logged out", level="info")
+
+    def open_add_user_dialog(self) -> None:
+        if (
+            self._auth_store is None
+            or self._current_auth_session is None
+            or self._current_auth_session.role != "admin"
+        ):
+            self._show_toast("Admin privileges required", level="error")
+            return
+        self._hide_keyboard()
+        self._hide_all_modal_cards()
+        self.add_user_dialog.open_create()
+        self._active_modal = self.add_user_dialog
+        self.modal_scrim.show()
+        self.modal_scrim.raise_()
+        self.add_user_dialog.show()
+        self.add_user_dialog.raise_()
+        self.virtual_keyboard.raise_()
+        self._layout_stage_and_overlays()
+
+    def _on_add_user_submitted(
+        self,
+        username: str,
+        full_name: str,
+        password: str,
+        role: str,
+    ) -> None:
+        if self._auth_store is None or self._current_auth_session is None:
+            self.close_active_modal()
+            return
+        try:
+            created = self._auth_store.create_user(
+                self._current_auth_session.user_id,
+                username,
+                password,
+                full_name,
+                role=role,
+            )
+        except Exception as exc:
+            self.add_user_dialog.show_error(str(exc))
+            return
+        self.close_active_modal()
+        self._sync_settings_auth_context()
+        self._show_toast(f"User @{created.username} created", level="success")
+
+    def _on_toggle_user_active_requested(self, target_user_id: str, target_active: bool) -> None:
+        if self._auth_store is None or self._current_auth_session is None:
+            return
+        try:
+            updated = self._auth_store.set_user_active(
+                self._current_auth_session.user_id,
+                target_user_id,
+                target_active,
+            )
+        except Exception as exc:
+            self._show_toast(str(exc), level="error")
+            return
+        self._sync_settings_auth_context()
+        state_txt = "activated" if updated.is_active else "deactivated"
+        self._show_toast(f"User @{updated.username} {state_txt}", level="info")
+
     # ------------------------------------------------------------------
     # Screen Navigation & Modals
     # ------------------------------------------------------------------
@@ -666,9 +868,7 @@ class MainWindow(QMainWindow):
 
     def open_developer_pin_dialog(self) -> None:
         self._hide_keyboard()
-        self.new_patient_dialog.hide()
-        self.confirm_delete_dialog.hide()
-        self.confirm_action_dialog.hide()
+        self._hide_all_modal_cards()
         self.developer_pin_dialog.reset()
         self._active_modal = self.developer_pin_dialog
         self.modal_scrim.show()
@@ -729,9 +929,7 @@ class MainWindow(QMainWindow):
         danger: bool = True,
     ) -> None:
         self._hide_keyboard()
-        self.new_patient_dialog.hide()
-        self.confirm_delete_dialog.hide()
-        self.developer_pin_dialog.hide()
+        self._hide_all_modal_cards()
         self.confirm_action_dialog.open_for_action(
             action_key,
             title,
@@ -755,9 +953,7 @@ class MainWindow(QMainWindow):
             self._show_toast("Cannot add patient while recording", level="warning")
             return
         self._hide_keyboard()
-        self.confirm_delete_dialog.hide()
-        self.confirm_action_dialog.hide()
-        self.developer_pin_dialog.hide()
+        self._hide_all_modal_cards()
         self.new_patient_dialog.open_create()
         self._active_modal = self.new_patient_dialog
         self.modal_scrim.show()
@@ -773,9 +969,7 @@ class MainWindow(QMainWindow):
             self._show_toast("No active patient selected", level="warning")
             return
         self._hide_keyboard()
-        self.confirm_delete_dialog.hide()
-        self.confirm_action_dialog.hide()
-        self.developer_pin_dialog.hide()
+        self._hide_all_modal_cards()
         self.new_patient_dialog.open_edit(active)
         self._active_modal = self.new_patient_dialog
         self.modal_scrim.show()
@@ -794,9 +988,7 @@ class MainWindow(QMainWindow):
             self._show_toast("No active patient selected", level="warning")
             return
         self._hide_keyboard()
-        self.new_patient_dialog.hide()
-        self.confirm_action_dialog.hide()
-        self.developer_pin_dialog.hide()
+        self._hide_all_modal_cards()
         self.confirm_delete_dialog.open_for_patient(active)
         self._active_modal = self.confirm_delete_dialog
         self.modal_scrim.show()
@@ -805,12 +997,17 @@ class MainWindow(QMainWindow):
         self.confirm_delete_dialog.raise_()
         self._layout_stage_and_overlays()
 
-    def close_active_modal(self) -> None:
-        self._hide_keyboard()
+    def _hide_all_modal_cards(self) -> None:
         self.new_patient_dialog.hide()
         self.confirm_delete_dialog.hide()
         self.confirm_action_dialog.hide()
         self.developer_pin_dialog.hide()
+        self.save_measurement_dialog.hide()
+        self.add_user_dialog.hide()
+
+    def close_active_modal(self) -> None:
+        self._hide_keyboard()
+        self._hide_all_modal_cards()
         self.modal_scrim.hide()
         self._active_modal = None
 
@@ -935,30 +1132,132 @@ class MainWindow(QMainWindow):
         self._refresh_patient_bindings()
         self._show_toast(f"Saved {record.name}", level="success")
 
-    def _on_record_clicked(self) -> None:
-        next_active = not self._recording_active
+    def open_save_measurement_dialog(self) -> None:
         active = self._safe_get_active_patient()
+        patient_name = active.name if active is not None else "Active Patient"
+        frozen_ms = (
+            max(0, int((time.monotonic() - self._recording_started_at) * 1000))
+            if self._recording_started_at is not None
+            else 0
+        )
+        self._recording_frozen_elapsed_ms = frozen_ms
+        self.main_screen.set_recording_active(True, elapsed_ms=frozen_ms)
+        self._hide_keyboard()
+        self._hide_all_modal_cards()
+        self.save_measurement_dialog.open_for_recording(patient_name, frozen_ms // 1000)
+        self._active_modal = self.save_measurement_dialog
+        self.modal_scrim.show()
+        self.modal_scrim.raise_()
+        self.save_measurement_dialog.show()
+        self.save_measurement_dialog.raise_()
+        self.virtual_keyboard.raise_()
+        self._layout_stage_and_overlays()
+
+    def _finish_recording_ui_state(self) -> None:
+        self._recording_active = False
+        self._recording_started_at = None
+        self._recording_frozen_elapsed_ms = None
+        self._recording_waveform_tail.clear()
+        if hasattr(self._vital_port, "set_recording_state"):
+            try:
+                self._vital_port.set_recording_state(False)
+            except Exception:
+                pass
+        self.main_screen.set_recording_active(False, 0)
+        self.settings_screen.set_recording_locked(False)
+
+    def _cancel_active_command_session(self, active: PatientRecord | None) -> tuple[bool, str]:
+        if hasattr(self._command_handler, "cancel_session") and (
+            not hasattr(self._command_handler, "get_active_session")
+            or self._command_handler.get_active_session() is not None
+        ):
+            return self._command_handler.cancel_session()
+        return self._command_handler.toggle_recording(False, active)
+
+    def _on_record_clicked(self) -> None:
+        if self._recording_active:
+            self.open_save_measurement_dialog()
+            return
+
+        active = self._safe_get_active_patient()
+        if active is None:
+            self._show_toast("No active patient selected", level="warning")
+            return
+
         try:
-            ok, msg = self._command_handler.toggle_recording(next_active, active)
+            ok, msg = self._command_handler.toggle_recording(True, active)
         except Exception as exc:
             self._show_toast(f"Record error: {exc}", level="error")
             return
 
         if ok:
-            self._recording_active = next_active
-            self._recording_started_at = time.monotonic() if next_active else None
+            self._recording_active = True
+            self._recording_started_at = time.monotonic()
+            self._recording_frozen_elapsed_ms = None
+            self._recording_waveform_tail.clear()
             if hasattr(self._vital_port, "set_recording_state"):
                 try:
-                    self._vital_port.set_recording_state(next_active)
+                    self._vital_port.set_recording_state(True)
                 except Exception:
                     pass
-            self.main_screen.set_recording_active(next_active, 0)
-            self.settings_screen.set_recording_locked(next_active)
+            self.main_screen.set_recording_active(True, 0)
+            self.settings_screen.set_recording_locked(True)
 
         self._show_toast(
-            msg or ("Recording started" if next_active else "Recording stopped"),
+            msg or "Recording started",
             level="info" if ok else "error",
         )
+
+    def _on_cancel_recording_clicked(self) -> None:
+        if not self._recording_active:
+            return
+        active = self._safe_get_active_patient()
+        try:
+            self._cancel_active_command_session(active)
+        except Exception as exc:
+            self._show_toast(f"Cancel error: {exc}", level="error")
+            return
+        self._finish_recording_ui_state()
+        self._show_toast("Recording cancelled", level="info")
+
+    def _on_measurement_discarded(self) -> None:
+        self.close_active_modal()
+        active = self._safe_get_active_patient()
+        try:
+            self._cancel_active_command_session(active)
+        except Exception as exc:
+            self._show_toast(f"Discard error: {exc}", level="error")
+            return
+        self._finish_recording_ui_state()
+        self._show_toast("Recording discarded", level="info")
+
+    def _on_measurement_saved(self, notes: str) -> None:
+        self.close_active_modal()
+        active = self._safe_get_active_patient()
+        waveform_copy = list(self._recording_waveform_tail)
+        try:
+            if hasattr(self._command_handler, "finish_session"):
+                ok_save, msg_save = self._command_handler.save_snapshot(
+                    self._latest_vitals,
+                    waveform_samples=waveform_copy if waveform_copy else None,
+                    notes=notes,
+                )
+                if not ok_save:
+                    self._show_toast(msg_save or "Failed to save snapshot", level="error")
+                    return
+                ok_fin, msg_fin = self._command_handler.finish_session(notes=notes)
+                if not ok_fin:
+                    self._show_toast(msg_fin or "Failed to finish session", level="error")
+                    return
+            else:
+                self._command_handler.save_snapshot(active, self._latest_vitals)
+                self._command_handler.toggle_recording(False, active)
+        except Exception as exc:
+            self._show_toast(f"Save error: {exc}", level="error")
+            return
+
+        self._finish_recording_ui_state()
+        self._show_toast("Measurement saved", level="success")
 
     def _show_toast(
         self,
@@ -1120,12 +1419,20 @@ class MainWindow(QMainWindow):
 
         try:
             batch = self._vital_port.pop_waveform_samples()
+            if (
+                self._recording_active
+                and self._recording_frozen_elapsed_ms is None
+                and batch.samples
+            ):
+                self._recording_waveform_tail.extend(batch.samples)
             self.main_screen.append_waveform(batch)
         except Exception:
             pass
 
         if self._recording_active:
-            if self._recording_started_at is not None:
+            if self._recording_frozen_elapsed_ms is not None:
+                elapsed_ms = self._recording_frozen_elapsed_ms
+            elif self._recording_started_at is not None:
                 elapsed_ms = max(0, int((time.monotonic() - self._recording_started_at) * 1000))
             elif status.recording_active and status.recording_elapsed_s > 0:
                 elapsed_ms = int(status.recording_elapsed_s) * 1000

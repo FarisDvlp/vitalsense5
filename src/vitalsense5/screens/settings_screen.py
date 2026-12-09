@@ -26,6 +26,7 @@ from PyQt6.QtWidgets import (
 from vitalsense5.contracts import (
     SETTINGS_CATEGORIES,
     AlarmAudioPort,
+    AuthSession,
     DeviceStatus,
     DiagnosticsSnapshot,
     HardwareCommandPort,
@@ -35,6 +36,7 @@ from vitalsense5.contracts import (
     SettingsPort,
     SimulationControlPort,
     SystemControlPort,
+    UserRecord,
     VitalDataPort,
     thresholds_from_settings,
 )
@@ -213,6 +215,9 @@ class SettingsScreen(QWidget):
     locked_setting_tapped = pyqtSignal(str)
     inputs_rebuilt = pyqtSignal()
     category_changed = pyqtSignal(str)
+    logout_requested = pyqtSignal()
+    add_user_requested = pyqtSignal()
+    toggle_user_active_requested = pyqtSignal(str, bool)
 
     _CUSTOM_SENTINEL = "Custom..."
     _DETAIL_X = 344
@@ -243,6 +248,8 @@ class SettingsScreen(QWidget):
         self._dynamic_options: dict[str, tuple[str, ...]] = {}
         self._readonly_overrides: dict[str, str] = {}
         self._custom_value_mode_keys: set[str] = set()
+        self._current_session: AuthSession | None = None
+        self._users: list[UserRecord] = []
 
         # Active row control registries for current category
         self._row_widgets: list[QWidget] = []
@@ -259,6 +266,7 @@ class SettingsScreen(QWidget):
         # 1. Header bar (0, 0, 1280, 124) with prefixed child objectNames
         self.header_bar = StatusHeaderBar(
             show_connection_status=False,
+            show_settings_button=False,
             title="Settings",
             parent=self,
         )
@@ -533,6 +541,17 @@ class SettingsScreen(QWidget):
     def set_dynamic_options(self, key: str, options: list[str] | tuple[str, ...]) -> None:
         self._dynamic_options[key] = tuple(options)
 
+    def set_auth_context(
+        self,
+        session: AuthSession | None,
+        users: list[UserRecord] | None = None,
+    ) -> None:
+        """Update logged-in user session and user list for the Account / Admin tab."""
+        self._current_session = session
+        self._users = list(users) if users is not None else []
+        if self._selected_category == "user.account":
+            self.reload_current_category()
+
     def set_keyboard_avoidance(self, active: bool, keyboard_height: int = 280) -> None:
         self._keyboard_avoidance_active = bool(active)
         if active:
@@ -592,6 +611,14 @@ class SettingsScreen(QWidget):
             if item is not None and item.widget() is not None:
                 item.widget().setParent(None)
                 item.widget().deleteLater()
+
+        if self._selected_category == "user.account":
+            self._build_account_category()
+            self._detail_layout.addStretch(1)
+            self.detail_scroll.verticalScrollBar().setValue(0)
+            self.detail_scroll.refresh_touch_targets()
+            self.inputs_rebuilt.emit()
+            return
 
         all_defs = self._settings_store.list_settings()
         cat_defs = [d for d in all_defs if d.category == self._selected_category]
@@ -859,6 +886,179 @@ class SettingsScreen(QWidget):
             hl.addWidget(btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         return row
+
+    def _build_account_category(self) -> None:
+        """Render current Account/Logout card and Admin-only User Management list."""
+        sess = self._current_session
+        acc_card = QFrame(self._detail_content)
+        acc_card.setObjectName("settings_account_card")
+        acc_card.setStyleSheet(
+            f"#settings_account_card {{"
+            f" background-color: {COLORS.SETTINGS_PILL_BG};"
+            f" border-radius: 12px;"
+            f" border: 1px solid #C8C8C8;"
+            f"}}"
+        )
+        acc_layout = QHBoxLayout(acc_card)
+        acc_layout.setContentsMargins(16, 14, 16, 14)
+        acc_layout.setSpacing(12)
+
+        info_col = QVBoxLayout()
+        info_col.setSpacing(4)
+        if sess is not None:
+            name_lbl = QLabel(sess.full_name, acc_card)
+            name_lbl.setObjectName("lbl_account_fullname")
+            name_lbl.setFont(jetbrains_mono_font(size_px=20, weight=600))
+            name_lbl.setStyleSheet(f"color: {COLORS.TEXT_PRIMARY}; background: transparent;")
+            meta_lbl = QLabel(
+                f"@{sess.username}  ·  Role: {sess.role.upper()}",
+                acc_card,
+            )
+            meta_lbl.setObjectName("lbl_account_meta")
+            meta_lbl.setFont(jetbrains_mono_font(size_px=15, weight=400))
+            meta_lbl.setStyleSheet(f"color: {COLORS.TEXT_SECONDARY}; background: transparent;")
+            info_col.addWidget(name_lbl)
+            info_col.addWidget(meta_lbl)
+        else:
+            name_lbl = QLabel("No active user session", acc_card)
+            name_lbl.setObjectName("lbl_account_fullname")
+            name_lbl.setFont(jetbrains_mono_font(size_px=18, weight=500))
+            name_lbl.setStyleSheet(f"color: {COLORS.TEXT_SECONDARY}; background: transparent;")
+            info_col.addWidget(name_lbl)
+
+        acc_layout.addLayout(info_col, 1)
+
+        if sess is not None:
+            btn_logout = QPushButton("LOGOUT", acc_card)
+            btn_logout.setObjectName("btn_settings_logout")
+            btn_logout.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn_logout.setFixedSize(160, 48)
+            btn_logout.setFont(jetbrains_mono_font(size_px=17, weight=500))
+            btn_logout.setStyleSheet(
+                f"#btn_settings_logout {{"
+                f" background-color: {COLORS.BTN_DANGER_BG};"
+                f" color: {COLORS.TEXT_PRIMARY};"
+                f" border: none;"
+                f" border-radius: 10px;"
+                f"}}"
+                f"#btn_settings_logout:pressed {{"
+                f" background-color: {COLORS.BTN_DANGER_PRESSED_BG};"
+                f"}}"
+            )
+            btn_logout.clicked.connect(self.logout_requested.emit)
+            acc_layout.addWidget(btn_logout, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._detail_layout.addWidget(acc_card)
+        self._row_widgets.append(acc_card)
+
+        if sess is None or sess.role != "admin":
+            return
+
+        mgmt_section = QFrame(self._detail_content)
+        mgmt_section.setObjectName("settings_user_mgmt_section")
+        mgmt_section.setStyleSheet(
+            "#settings_user_mgmt_section { background: transparent; border: none; }"
+        )
+        mgmt_layout = QVBoxLayout(mgmt_section)
+        mgmt_layout.setContentsMargins(0, 10, 0, 0)
+        mgmt_layout.setSpacing(8)
+
+        hdr_row = QHBoxLayout()
+        hdr_row.setContentsMargins(2, 0, 2, 0)
+        lbl_mgmt = QLabel("User Management (Admin)", mgmt_section)
+        lbl_mgmt.setObjectName("lbl_user_mgmt_header")
+        lbl_mgmt.setFont(jetbrains_mono_font(size_px=18, weight=600))
+        lbl_mgmt.setStyleSheet(f"color: {COLORS.TEXT_PRIMARY}; background: transparent;")
+        hdr_row.addWidget(lbl_mgmt, 1)
+
+        btn_add = QPushButton("+ ADD USER", mgmt_section)
+        btn_add.setObjectName("btn_settings_add_user")
+        btn_add.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn_add.setFixedSize(172, 46)
+        btn_add.setFont(jetbrains_mono_font(size_px=15, weight=600))
+        btn_add.setStyleSheet(
+            f"#btn_settings_add_user {{"
+            f" background-color: {COLORS.BTN_SUCCESS_BG};"
+            f" color: {COLORS.TEXT_PRIMARY};"
+            f" border: none;"
+            f" border-radius: 10px;"
+            f"}}"
+            f"#btn_settings_add_user:pressed {{"
+            f" background-color: {COLORS.BTN_SUCCESS_PRESSED_BG};"
+            f"}}"
+        )
+        btn_add.clicked.connect(self.add_user_requested.emit)
+        hdr_row.addWidget(btn_add, 0, Qt.AlignmentFlag.AlignVCenter)
+        mgmt_layout.addLayout(hdr_row)
+
+        for user in self._users:
+            u_card = QFrame(mgmt_section)
+            safe_u = _safe_obj_key(user.username)
+            u_card.setObjectName(f"settings_user_row_{safe_u}")
+            u_card.setStyleSheet(
+                f"#settings_user_row_{safe_u} {{"
+                f" background-color: {COLORS.SETTINGS_PILL_BG};"
+                f" border-radius: 10px;"
+                f" border: 1px solid #C8C8C8;"
+                f"}}"
+            )
+            ul = QHBoxLayout(u_card)
+            ul.setContentsMargins(14, 10, 14, 10)
+            ul.setSpacing(10)
+
+            u_text_col = QVBoxLayout()
+            u_text_col.setSpacing(2)
+            u_name = QLabel(user.full_name, u_card)
+            u_name.setFont(jetbrains_mono_font(size_px=16, weight=600))
+            u_name.setStyleSheet(f"color: {COLORS.TEXT_PRIMARY}; background: transparent;")
+            status_word = "Active" if user.is_active else "Inactive"
+            u_meta = QLabel(
+                f"@{user.username}  ·  {user.role.upper()}  ·  {status_word}",
+                u_card,
+            )
+            u_meta.setFont(jetbrains_mono_font(size_px=13, weight=400))
+            u_meta.setStyleSheet(
+                f"color: {COLORS.TEXT_SECONDARY if user.is_active else COLORS.ALARM_CRITICAL};"
+                f" background: transparent;"
+            )
+            u_text_col.addWidget(u_name)
+            u_text_col.addWidget(u_meta)
+            ul.addLayout(u_text_col, 1)
+
+            is_self = user.id == sess.user_id
+            btn_toggle = QPushButton(
+                "Deactivate" if user.is_active else "Activate",
+                u_card,
+            )
+            btn_toggle.setObjectName(f"btn_toggle_user_{safe_u}")
+            btn_toggle.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn_toggle.setFixedSize(148, 44)
+            btn_toggle.setEnabled(not is_self)
+            btn_toggle.setFont(jetbrains_mono_font(size_px=14, weight=500))
+            if is_self:
+                bg, fg = "#E2E2E2", COLORS.TEXT_SECONDARY
+            elif user.is_active:
+                bg, fg = COLORS.BTN_DANGER_BG, COLORS.TEXT_PRIMARY
+            else:
+                bg, fg = COLORS.BTN_SUCCESS_BG, COLORS.TEXT_PRIMARY
+            btn_toggle.setStyleSheet(
+                f"#btn_toggle_user_{safe_u} {{"
+                f" background-color: {bg};"
+                f" color: {fg};"
+                f" border: none;"
+                f" border-radius: 10px;"
+                f"}}"
+            )
+            btn_toggle.clicked.connect(
+                lambda _=False, uid=user.id, target_state=not user.is_active: (
+                    self.toggle_user_active_requested.emit(uid, target_state)
+                )
+            )
+            ul.addWidget(btn_toggle, 0, Qt.AlignmentFlag.AlignVCenter)
+            mgmt_layout.addWidget(u_card)
+
+        self._detail_layout.addWidget(mgmt_section)
+        self._row_widgets.append(mgmt_section)
 
     @staticmethod
     def _style_stepper_btn(btn: QPushButton, *, dimmed: bool) -> None:
@@ -1412,6 +1612,146 @@ class DeveloperPinDialog(QFrame):
         self.pin_submitted.emit(self.input_pin.text().strip())
 
 
+class AddUserDialog(QFrame):
+    """Touchscreen modal dialog for admin creation of operator/admin accounts."""
+
+    cancelled = pyqtSignal()
+    submitted = pyqtSignal(str, str, str, str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("add_user_dialog")
+        self.setFixedSize(720, 360)
+        self.setStyleSheet(
+            modal_card_qss(
+                radius=RADII.MODAL_CARD,
+                background=COLORS.SURFACE_CARD,
+                selector="#add_user_dialog",
+            )
+        )
+        self._selected_role: str = "operator"
+
+        self.lbl_title = QLabel("Add User Account", self)
+        self.lbl_title.setObjectName("lbl_add_user_title")
+        self.lbl_title.setGeometry(28, 16, 664, 34)
+        self.lbl_title.setFont(jetbrains_mono_font(size_px=22, weight=600))
+        self.lbl_title.setStyleSheet(f"color: {COLORS.TEXT_PRIMARY}; background: transparent;")
+
+        self.input_username = QLineEdit(self)
+        self.input_username.setObjectName("input_new_user_username")
+        self.input_username.setGeometry(28, 60, 320, 52)
+        self.input_username.setPlaceholderText("Username")
+        self.input_username.setFont(font_from_token(TYPOGRAPHY.INPUT_TEXT))
+        self.input_username.setStyleSheet(input_pill_qss(height_px=52, invalid=False))
+        apply_input_placeholder_palette(self.input_username)
+
+        self.input_full_name = QLineEdit(self)
+        self.input_full_name.setObjectName("input_new_user_fullname")
+        self.input_full_name.setGeometry(372, 60, 320, 52)
+        self.input_full_name.setPlaceholderText("Full Name")
+        self.input_full_name.setFont(font_from_token(TYPOGRAPHY.INPUT_TEXT))
+        self.input_full_name.setStyleSheet(input_pill_qss(height_px=52, invalid=False))
+        apply_input_placeholder_palette(self.input_full_name)
+
+        self.input_password = QLineEdit(self)
+        self.input_password.setObjectName("input_new_user_password")
+        self.input_password.setGeometry(28, 128, 320, 52)
+        self.input_password.setPlaceholderText("Password")
+        self.input_password.setEchoMode(QLineEdit.EchoMode.Password)
+        self.input_password.setFont(font_from_token(TYPOGRAPHY.INPUT_TEXT))
+        self.input_password.setStyleSheet(input_pill_qss(height_px=52, invalid=False))
+        apply_input_placeholder_palette(self.input_password)
+
+        self.btn_role_operator = QPushButton("Role: Operator", self)
+        self.btn_role_operator.setObjectName("btn_new_user_role_operator")
+        self.btn_role_operator.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_role_operator.setGeometry(372, 128, 154, 52)
+        self.btn_role_operator.setFont(jetbrains_mono_font(size_px=14, weight=500))
+
+        self.btn_role_admin = QPushButton("Role: Admin", self)
+        self.btn_role_admin.setObjectName("btn_new_user_role_admin")
+        self.btn_role_admin.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_role_admin.setGeometry(538, 128, 154, 52)
+        self.btn_role_admin.setFont(jetbrains_mono_font(size_px=14, weight=500))
+
+        self.lbl_error = QLabel("", self)
+        self.lbl_error.setObjectName("lbl_add_user_error")
+        self.lbl_error.setGeometry(28, 194, 664, 34)
+        self.lbl_error.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_error.setFont(jetbrains_mono_font(size_px=14, weight=500))
+        self.lbl_error.setStyleSheet(f"color: {COLORS.ALARM_CRITICAL}; background: transparent;")
+        self.lbl_error.hide()
+
+        self.btn_cancel = ActionButton(
+            "CANCEL",
+            variant="danger",
+            object_name="btn_add_user_cancel",
+            parent=self,
+        )
+        self.btn_cancel.move(88, 282)
+
+        self.btn_create = ActionButton(
+            "CREATE",
+            variant="success",
+            object_name="btn_add_user_create",
+            parent=self,
+        )
+        self.btn_create.move(420, 282)
+
+        self.btn_role_operator.clicked.connect(lambda: self._set_role("operator"))
+        self.btn_role_admin.clicked.connect(lambda: self._set_role("admin"))
+        self.btn_cancel.clicked.connect(self.cancelled.emit)
+        self.btn_create.clicked.connect(self._on_submit)
+        self._set_role("operator")
+
+    def _set_role(self, role: str) -> None:
+        self._selected_role = role
+        for r_val, btn in (
+            ("operator", self.btn_role_operator),
+            ("admin", self.btn_role_admin),
+        ):
+            selected = r_val == role
+            border = (
+                f"2px solid {COLORS.BRAND_BLUE}"
+                if selected
+                else "1px solid #B5B5B5"
+            )
+            bg = "#DCEAF6" if selected else COLORS.INPUT_BG
+            btn.setStyleSheet(
+                f"#{btn.objectName()} {{"
+                f" background-color: {bg};"
+                f" color: {COLORS.TEXT_PRIMARY};"
+                f" border: {border};"
+                f" border-radius: 26px;"
+                f"}}"
+            )
+
+    def open_create(self) -> None:
+        self.input_username.clear()
+        self.input_full_name.clear()
+        self.input_password.clear()
+        self.lbl_error.setText("")
+        self.lbl_error.hide()
+        self._set_role("operator")
+
+    def show_error(self, message: str) -> None:
+        self.lbl_error.setText(message)
+        self.lbl_error.show()
+
+    def _on_submit(self) -> None:
+        username = self.input_username.text().strip()
+        full_name = self.input_full_name.text().strip()
+        password = self.input_password.text()
+        if not username or not full_name or not password:
+            self.show_error("Username, full name, and password are required")
+            return
+        self.lbl_error.hide()
+        self.submitted.emit(username, full_name, password, self._selected_role)
+
+    def input_fields(self) -> tuple[QLineEdit, ...]:
+        return (self.input_username, self.input_full_name, self.input_password)
+
+
 def _parse_sweep_window(raw: object) -> float:
     txt = str(raw).strip().lower().rstrip("s")
     try:
@@ -1864,6 +2204,7 @@ class SettingsCoordinator(QObject):
 
 
 __all__ = [
+    "AddUserDialog",
     "ConfirmActionDialog",
     "DeveloperPinDialog",
     "SettingsCoordinator",

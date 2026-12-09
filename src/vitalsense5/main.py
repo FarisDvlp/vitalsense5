@@ -12,6 +12,7 @@ from collections.abc import Callable
 from PyQt6.QtWidgets import QApplication
 
 from vitalsense5.adapters import (
+    InMemoryAuthStore,
     InMemoryPatientStore,
     InMemorySettingsStore,
     JsonSettingsStore,
@@ -23,6 +24,7 @@ from vitalsense5.adapters import (
 from vitalsense5.backend import SerialVitalAdapter
 from vitalsense5.contracts import (
     AlarmAudioPort,
+    AuthPort,
     PatientStorePort,
     SessionCommandPort,
     SettingsPort,
@@ -31,6 +33,12 @@ from vitalsense5.contracts import (
 )
 from vitalsense5.logging_setup import configure_logging
 from vitalsense5.screens import MainWindow
+from vitalsense5.storage import (
+    SQLiteAuthStore,
+    SQLiteDatabase,
+    SQLitePatientStore,
+    SQLiteSessionCommandHandler,
+)
 from vitalsense5.theme import app_base_qss, load_bundled_fonts
 
 logger = logging.getLogger(__name__)
@@ -155,6 +163,8 @@ def create_app(
     system_control: SystemControlPort | None = None,
     alarm_audio: AlarmAudioPort | None = None,
     adapter_factory: Callable[..., VitalDataPort] | None = None,
+    db: SQLiteDatabase | None = None,
+    auth_store: AuthPort | None = None,
     dev_mode: bool | None = None,
     kiosk: bool = False,
     tick_ms: int = 33,
@@ -175,9 +185,24 @@ def create_app(
     if isinstance(app, QApplication):
         app.setStyleSheet(app_base_qss())
 
-    resolved_patients = (
-        patient_store if patient_store is not None else InMemoryPatientStore()
-    )
+    resolved_db: SQLiteDatabase | None = db
+    if resolved_db is None and os.environ.get("VITALSENSE5_DB_PATH", "").strip():
+        resolved_db = SQLiteDatabase()
+
+    if auth_store is not None:
+        resolved_auth: AuthPort = auth_store
+    elif resolved_db is not None:
+        resolved_auth = SQLiteAuthStore(resolved_db)
+    else:
+        resolved_auth = InMemoryAuthStore()
+
+    if patient_store is not None:
+        resolved_patients: PatientStorePort = patient_store
+    elif resolved_db is not None:
+        resolved_patients = SQLitePatientStore(resolved_db)
+    else:
+        resolved_patients = InMemoryPatientStore()
+
     if settings_store is not None:
         resolved_settings = settings_store
     elif os.environ.get("VITALSENSE5_SETTINGS_PATH", "").strip():
@@ -205,11 +230,16 @@ def create_app(
             baudrate=baudrate,
         )
     )
-    resolved_commands = (
-        command_handler
-        if command_handler is not None
-        else MockSessionCommandHandler()
-    )
+    if command_handler is not None:
+        resolved_commands: SessionCommandPort = command_handler
+    elif resolved_db is not None:
+        resolved_commands = SQLiteSessionCommandHandler(
+            resolved_db,
+            patient_store=resolved_patients,
+            auth_store=resolved_auth,
+        )
+    else:
+        resolved_commands = MockSessionCommandHandler()
     resolved_sys = (
         system_control if system_control is not None else create_default_system_control()
     )
@@ -234,8 +264,11 @@ def create_app(
         adapter_factory if adapter_factory is not None else _default_adapter_factory
     )
     resolved_dev = _resolve_dev_mode(dev_mode=dev_mode, use_serial=use_serial)
+    resolved_auth_for_window: AuthPort | None = auth_store
+    if resolved_auth_for_window is None and resolved_db is not None:
+        resolved_auth_for_window = resolved_auth
 
-    return MainWindow(
+    window = MainWindow(
         vital_port=resolved_vital,
         patient_store=resolved_patients,
         settings_store=resolved_settings,
@@ -243,10 +276,14 @@ def create_app(
         system_control=resolved_sys,
         alarm_audio=resolved_audio,
         adapter_factory=resolved_factory,
+        auth_store=resolved_auth_for_window,
         dev_mode=resolved_dev,
         kiosk=kiosk,
         tick_ms=tick_ms,
     )
+    window.database = resolved_db  # type: ignore[attr-defined]
+    window.auth_store = resolved_auth  # type: ignore[attr-defined]
+    return window
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -320,19 +357,36 @@ def main(argv: list[str] | None = None) -> int:
 
     dev_mode: bool | None = True if (args.dev or args.mock) else None
 
-    window = create_app(
-        settings_store=JsonSettingsStore(),
-        dev_mode=dev_mode,
-        kiosk=bool(args.kiosk),
-        tick_ms=int(args.tick_ms),
-        use_serial=use_serial,
-        serial_port=args.serial_port,
-        baudrate=args.baudrate,
+    db = SQLiteDatabase()
+    auth_store = SQLiteAuthStore(db)
+    patient_store = SQLitePatientStore(db)
+    command_handler = SQLiteSessionCommandHandler(
+        db,
+        patient_store=patient_store,
+        auth_store=auth_store,
     )
-    if not args.kiosk:
-        window.show()
+    app.aboutToQuit.connect(db.flush_and_close)
 
-    return int(app.exec())
+    try:
+        window = create_app(
+            db=db,
+            auth_store=auth_store,
+            patient_store=patient_store,
+            settings_store=JsonSettingsStore(),
+            command_handler=command_handler,
+            dev_mode=dev_mode,
+            kiosk=bool(args.kiosk),
+            tick_ms=int(args.tick_ms),
+            use_serial=use_serial,
+            serial_port=args.serial_port,
+            baudrate=args.baudrate,
+        )
+        if not args.kiosk:
+            window.show()
+
+        return int(app.exec())
+    finally:
+        db.flush_and_close()
 
 
 __all__ = ["create_app", "main"]

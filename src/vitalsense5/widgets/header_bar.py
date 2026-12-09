@@ -5,10 +5,10 @@ from __future__ import annotations
 from datetime import datetime
 import math
 
-from PyQt6.QtCore import QRect, QRectF, Qt
-from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PyQt6.QtCore import QRect, QRectF, QSize, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PyQt6.QtSvg import QSvgRenderer
-from PyQt6.QtWidgets import QLabel, QWidget
+from PyQt6.QtWidgets import QLabel, QPushButton, QWidget
 
 from vitalsense5.contracts.models import CloudState, ConnectionState, DeviceStatus
 from vitalsense5.theme import COLORS, LAYOUT, TYPOGRAPHY, font_from_token, get_icon_path
@@ -185,10 +185,13 @@ def QPointFCompat(x: float, y: float):  # noqa: N802
 class StatusHeaderBar(QWidget):
     """Top 1280x124 status header bar shared across MainScreen and PatientScreen."""
 
+    settings_requested = pyqtSignal()
+
     def __init__(
         self,
         *,
         show_connection_status: bool = True,
+        show_settings_button: bool = False,
         title: str | None = None,
         parent: QWidget | None = None,
     ) -> None:
@@ -287,9 +290,49 @@ class StatusHeaderBar(QWidget):
         self.battery_icon = _BatteryIconWidget(self)
         self.battery_icon.setGeometry(1181, 52, LAYOUT.BATTERY_WIDTH, LAYOUT.BATTERY_HEIGHT)
 
+        # Settings gear icon button (44x44 touch target at top-right corner, hidden on Login/Settings)
+        self.btn_settings = QPushButton("", self)
+        self.btn_settings.setObjectName("btn_header_settings")
+        self.btn_settings.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_settings.setGeometry(1224, 8, 44, 44)
+        self.btn_settings.setToolTip("Settings")
+        self._load_settings_icon()
+        self.btn_settings.setStyleSheet(
+            f"#btn_header_settings {{"
+            f" background-color: transparent;"
+            f" border: none;"
+            f" border-radius: 10px;"
+            f"}}"
+            f"#btn_header_settings:hover {{"
+            f" background-color: {COLORS.SURFACE_CARD};"
+            f"}}"
+            f"#btn_header_settings:pressed {{"
+            f" background-color: {COLORS.BTN_PRESSED_BG};"
+            f"}}"
+        )
+        self.btn_settings.clicked.connect(self.settings_requested.emit)
+        self.btn_settings.setVisible(bool(show_settings_button))
+
         self.set_title(title)
         self.refresh_clock()
         self.update_device_status(self._last_status)
+
+    def _load_settings_icon(self) -> None:
+        renderer = QSvgRenderer(str(get_icon_path("settings.svg")))
+        if not renderer.isValid():
+            self.btn_settings.setText("⚙")
+            return
+        pm = QPixmap(28, 28)
+        pm.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pm)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        renderer.render(painter, QRectF(0, 0, 28, 28))
+        painter.end()
+        self.btn_settings.setIcon(QIcon(pm))
+        self.btn_settings.setIconSize(QSize(28, 28))
+
+    def set_settings_button_visible(self, visible: bool) -> None:
+        self.btn_settings.setVisible(bool(visible))
 
     def set_title(self, title: str | None) -> None:
         self._title = title

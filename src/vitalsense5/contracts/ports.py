@@ -7,12 +7,15 @@ from typing import Protocol, runtime_checkable
 from .models import (
     AlarmLevel,
     AlarmThresholds,
+    AuthSession,
     DeviceStatus,
     DiagnosticsSnapshot,
     Gender,
+    MeasurementSessionRecord,
     PatientRecord,
     SettingDefinition,
     SettingScope,
+    UserRecord,
     VitalSnapshot,
     WaveformBatch,
 )
@@ -149,14 +152,68 @@ class AlarmAudioPort(Protocol):
 
 
 @runtime_checkable
+class AuthPort(Protocol):
+    """Authentication, session persistence, and admin-only user management port."""
+
+    def login(
+        self,
+        username: str,
+        password: str,
+        remember: bool = True,
+    ) -> AuthSession | None: ...
+
+    def logout(self) -> None: ...
+
+    def current_session(self) -> AuthSession | None: ...
+
+    def restore_session(self) -> AuthSession | None: ...
+
+    def create_user(
+        self,
+        admin_user_id: str,
+        username: str,
+        password: str,
+        full_name: str,
+        role: str = "operator",
+    ) -> UserRecord: ...
+
+    def list_users(self) -> list[UserRecord]: ...
+
+    def set_user_active(
+        self,
+        admin_user_id: str,
+        target_user_id: str,
+        is_active: bool,
+    ) -> UserRecord: ...
+
+
+@runtime_checkable
 class SessionCommandPort(Protocol):
-    """Command port for explicit SAVE snapshot and RECORD session actions."""
+    """Command port for explicit SAVE snapshot, session lifecycle, and RECORD actions."""
+
+    def start_session(
+        self,
+        patient_id: str,
+        operator_user_id: str | None = None,
+    ) -> MeasurementSessionRecord: ...
 
     def save_snapshot(
         self,
-        patient: PatientRecord | None,
-        vitals: VitalSnapshot,
+        patient_or_snapshot: PatientRecord | VitalSnapshot | None,
+        vitals_or_waveform: VitalSnapshot | list[float] | None = None,
+        *,
+        waveform_samples: list[float] | None = None,
+        sqi: float | None = None,
+        notes: str = "",
     ) -> tuple[bool, str]: ...
+
+    def restart_session(self) -> MeasurementSessionRecord: ...
+
+    def cancel_session(self) -> tuple[bool, str]: ...
+
+    def finish_session(self, *, notes: str = "") -> tuple[bool, str]: ...
+
+    def get_active_session(self) -> MeasurementSessionRecord | None: ...
 
     def toggle_recording(
         self,
@@ -167,6 +224,7 @@ class SessionCommandPort(Protocol):
 
 __all__ = [
     "AlarmAudioPort",
+    "AuthPort",
     "DiagnosticsPort",
     "HardwareCommandPort",
     "PatientStorePort",
