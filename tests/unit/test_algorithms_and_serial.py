@@ -198,7 +198,7 @@ def test_serial_adapter_ndjson_channels_spo2_pi_and_demographics() -> None:
 
     vitals = adapter.latest_vitals()
     assert vitals.spo2_percent is None
-    assert vitals.pi_percent is None
+    assert vitals.pi_percent is not None and vitals.pi_percent > 0.0
     assert vitals.rr_brpm is not None
     assert vitals.prv_rmssd_ms is not None
     assert vitals.bp_sys_mmhg is not None
@@ -334,7 +334,7 @@ def test_serial_adapter_background_threads_and_malformed_finger_field() -> None:
         assert vitals.rr_brpm is not None
         assert vitals.bp_sys_mmhg is not None
         assert vitals.spo2_percent is None
-        assert vitals.pi_percent is None
+        assert vitals.pi_percent is not None and vitals.pi_percent > 0.0
         batch = adapter.pop_waveform_samples()
         assert len(batch.samples) > 0
     finally:

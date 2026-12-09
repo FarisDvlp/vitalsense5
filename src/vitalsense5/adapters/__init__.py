@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .memory_stores import (
     PATIENT_BOUNDS,
+    InMemoryAuthStore,
     InMemoryPatientStore,
     InMemorySettingsStore,
     MockSessionCommandHandler,
@@ -36,6 +37,7 @@ from .system_control import (
 __all__ = [
     "CLINICAL_ALARM_PRESETS",
     "DesktopMockSystemControl",
+    "InMemoryAuthStore",
     "InMemoryPatientStore",
     "InMemorySettingsStore",
     "JsonSettingsStore",

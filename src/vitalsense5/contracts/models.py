@@ -207,6 +207,7 @@ SETTINGS_CATEGORIES: tuple[tuple[str, str, SettingScope], ...] = (
     ("user.alarms", "Clinical Alarms", SettingScope.USER),
     ("user.waveform", "Waveform", SettingScope.USER),
     ("user.display_power", "Display & Power", SettingScope.USER),
+    ("user.account", "Account", SettingScope.USER),
     ("dev.esp32", "ESP32 Hardware", SettingScope.DEVELOPER),
     ("dev.source", "Data Source", SettingScope.DEVELOPER),
     ("dev.pipeline", "Pipeline", SettingScope.DEVELOPER),
@@ -312,6 +313,73 @@ def thresholds_from_settings(store: Any) -> AlarmThresholds:
     )
 
 
+@dataclass(frozen=True)
+class UserRecord:
+    """Operator or administrator user record for device and web authentication."""
+
+    id: str
+    username: str
+    full_name: str
+    role: str = "operator"
+    is_active: bool = True
+    created_at: str = ""
+    updated_at: str = ""
+
+
+@dataclass(frozen=True)
+class AuthSession:
+    """Authenticated user session token/state."""
+
+    session_id: str
+    user_id: str
+    username: str
+    full_name: str
+    role: str
+    created_at: str
+    is_persistent: bool = True
+
+
+@dataclass(frozen=True)
+class MeasurementSessionRecord:
+    """Lifecycle record for a patient PPG measurement session."""
+
+    id: str
+    device_id: str
+    patient_id: str
+    operator_user_id: str | None = None
+    status: str = "active"
+    started_at: str = ""
+    finished_at: str | None = None
+    notes: str = ""
+    sync_status: str = "pending"
+    updated_at: str = ""
+
+
+@dataclass(frozen=True)
+class SavedMeasurementRecord:
+    """Persisted vital sign snapshot or session summary measurement."""
+
+    id: str
+    session_id: str
+    device_id: str
+    patient_id: str
+    operator_user_id: str | None = None
+    record_type: str = "manual_save"
+    prv_ms: float | None = None
+    rr_brpm: float | None = None
+    pi_percent: float | None = None
+    spo2_percent: float | None = None
+    sbp_mmhg: int | None = None
+    dbp_mmhg: int | None = None
+    bpm: int | None = None
+    sqi: float | None = None
+    waveform_json: str | None = None
+    notes: str = ""
+    recorded_at: str = ""
+    sync_status: str = "pending"
+    updated_at: str = ""
+
+
 def hash_pin(pin: str, *, salt_hex: str | None = None) -> str:
     """Return a salted SHA-256 hash string for a 4-digit developer PIN."""
     salt = salt_hex if salt_hex is not None else secrets.token_hex(16)
@@ -336,18 +404,22 @@ def verify_pin(entered_pin: str, stored_secret: str) -> bool:
 __all__ = [
     "AlarmLevel",
     "AlarmThresholds",
+    "AuthSession",
     "CLINICAL_ALARM_PRESETS",
     "CloudState",
     "ConnectionState",
     "DeviceStatus",
     "DiagnosticsSnapshot",
     "Gender",
+    "MeasurementSessionRecord",
     "PatientRecord",
     "SETTINGS_CATEGORIES",
+    "SavedMeasurementRecord",
     "SensorState",
     "SettingControlType",
     "SettingDefinition",
     "SettingScope",
+    "UserRecord",
     "VitalSnapshot",
     "WaveformBatch",
     "hash_pin",

@@ -188,7 +188,7 @@ def test_screens_exports_and_import_boundary() -> None:
         "tensorflow",
     }
     py_files = list(SCREENS_DIR.glob("*.py"))
-    assert len(py_files) == 6
+    assert len(py_files) == 8
     for py_file in py_files:
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         imported: set[str] = set()
@@ -265,7 +265,7 @@ def test_main_screen_geometry_zero_overlap_and_button_colors(qapp: QApplication)
         ms.lbl_finger_status,
         ms.ppg_canvas,
         ms.btn_patient,
-        ms.btn_settings,
+        ms.btn_cancel,
         ms.lbl_recording_timer,
         ms.btn_record,
     ]
@@ -277,7 +277,11 @@ def test_main_screen_geometry_zero_overlap_and_button_colors(qapp: QApplication)
                 f"Overlap between {a.objectName()} and {b.objectName()}: {inter}"
             )
 
-    # MainScreen btn_patient/btn_settings use default (#D9D9D9), btn_record uses danger (#FF7F7F)
+    # Header settings gear button sits clear of battery icon inside header_bar
+    assert ms.header_bar.btn_settings.isVisible()
+    assert not ms.header_bar.btn_settings.geometry().intersects(ms.header_bar.battery_icon.geometry())
+
+    # MainScreen btn_patient uses default (#D9D9D9), btn_record uses danger (#FF7F7F)
     assert ms.btn_patient.variant == "default"
     assert ms.btn_record.variant == "danger"
     assert _count_color(_grab(ms.btn_patient), COLORS.BTN_DEFAULT_BG, stride=2) >= 50
@@ -328,15 +332,18 @@ def test_polling_resilience_decoupled_recording_and_save_toast(qapp: QApplicatio
     assert win.main_screen.btn_record.text() == "RECORDING..."
     assert win.toast_banner.isVisible()
     for w in (
-        win.main_screen.btn_settings,
+        win.main_screen.btn_cancel,
         win.main_screen.lbl_recording_timer,
         win.main_screen.btn_record,
         win.main_screen.ppg_canvas,
     ):
         assert not win.toast_banner.geometry().intersects(w.geometry())
 
-    # Toggle recording off cleanly
+    # Pressing RECORDING... opens SaveMeasurementDialog; SAVE stops recording cleanly
     QTest.mouseClick(win.main_screen.btn_record, Qt.MouseButton.LeftButton)
+    QApplication.processEvents()
+    assert win.save_measurement_dialog.isVisible()
+    QTest.mouseClick(win.save_measurement_dialog.btn_save, Qt.MouseButton.LeftButton)
     QApplication.processEvents()
     assert win.main_screen.btn_record.text() == "RECORD"
     assert not win.main_screen.lbl_recording_timer.isVisible()
@@ -870,8 +877,8 @@ def test_keyboard_target_meta_no_deleted_qlineedit_leak_on_settings_reopen(
 
     deleted_keys = [k for k in win._keyboard_target_meta if sip.isdeleted(k)]  # noqa: SLF001
     assert deleted_keys == []
-    # 4 NewPatientDialog inputs + 1 DeveloperPinDialog input + 1 SettingsScreen VALUE input
-    assert len(win._keyboard_target_meta) == 6  # noqa: SLF001
+    # 4 NewPatientDialog + 1 DeveloperPinDialog + 2 LoginScreen + 1 SaveMeasurementDialog + 3 AddUserDialog + 1 SettingsScreen VALUE
+    assert len(win._keyboard_target_meta) == 12  # noqa: SLF001
     win.close()
 
 

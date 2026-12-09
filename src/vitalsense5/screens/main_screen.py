@@ -63,6 +63,7 @@ class MainScreen(QWidget):
     patient_requested = pyqtSignal()
     settings_requested = pyqtSignal()
     record_requested = pyqtSignal()
+    cancel_recording_requested = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -72,13 +73,15 @@ class MainScreen(QWidget):
             f"#main_screen {{ background-color: {COLORS.SCREEN_BG}; border: none; }}"
         )
 
-        # Header bar (0, 0, 1280, 124)
+        # Header bar (0, 0, 1280, 124) with top-right gear button
         self.header_bar = StatusHeaderBar(
             show_connection_status=True,
+            show_settings_button=True,
             title=None,
             parent=self,
         )
         self.header_bar.move(0, 0)
+        self.btn_settings = self.header_bar.btn_settings
 
         # Five vital columns (y=133, h=185 -> bottom=318, clear of y=323 source/finger bar)
         self.vital_prv = VitalColumnWidget(
@@ -208,13 +211,14 @@ class MainScreen(QWidget):
         )
         self.btn_patient.move(62, 628)
 
-        self.btn_settings = ActionButton(
-            "SETTINGS",
-            variant="default",
-            object_name="btn_settings",
+        self.btn_cancel = ActionButton(
+            "CANCEL",
+            variant="danger",
+            object_name="btn_cancel",
             parent=self,
         )
-        self.btn_settings.move(293, 628)
+        self.btn_cancel.move(293, 628)
+        self.btn_cancel.hide()
 
         # Live recording session timer HH:mm:ss.SSS right-aligned at x=997, y=638
         self.lbl_recording_timer = QLabel("", self)
@@ -238,7 +242,8 @@ class MainScreen(QWidget):
         self.btn_record.move(1016, 628)
 
         self.btn_patient.clicked.connect(self.patient_requested.emit)
-        self.btn_settings.clicked.connect(self.settings_requested.emit)
+        self.header_bar.settings_requested.connect(self.settings_requested.emit)
+        self.btn_cancel.clicked.connect(self.cancel_recording_requested.emit)
         self.btn_record.clicked.connect(self.record_requested.emit)
 
     def update_vitals(
@@ -270,8 +275,10 @@ class MainScreen(QWidget):
         *,
         elapsed_ms: int | None = None,
     ) -> None:
-        self.btn_record.set_recording_active(active, int(elapsed_s))
-        if active:
+        flag = bool(active)
+        self.btn_record.set_recording_active(flag, int(elapsed_s))
+        self.btn_cancel.setVisible(flag)
+        if flag:
             total_ms = (
                 max(0, int(elapsed_ms))
                 if elapsed_ms is not None
