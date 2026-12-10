@@ -14,3 +14,4 @@ build/
 Thumbs.db
 artifacts/
 data/
+data/*.db*

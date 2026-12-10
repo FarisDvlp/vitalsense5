@@ -21,10 +21,11 @@ from vitalsense5.adapters import (
     NoOpAlarmAudio,
     create_default_system_control,
 )
-from vitalsense5.backend import SerialVitalAdapter
+from vitalsense5.backend import CloudSyncWorker, SerialVitalAdapter
 from vitalsense5.contracts import (
     AlarmAudioPort,
     AuthPort,
+    ConnectionState,
     PatientStorePort,
     SessionCommandPort,
     SettingsPort,
@@ -165,6 +166,7 @@ def create_app(
     adapter_factory: Callable[..., VitalDataPort] | None = None,
     db: SQLiteDatabase | None = None,
     auth_store: AuthPort | None = None,
+    cloud_sync_worker: CloudSyncWorker | None = None,
     dev_mode: bool | None = None,
     kiosk: bool = False,
     tick_ms: int = 33,
@@ -283,6 +285,9 @@ def create_app(
     )
     window.database = resolved_db  # type: ignore[attr-defined]
     window.auth_store = resolved_auth  # type: ignore[attr-defined]
+    if cloud_sync_worker is not None:
+        window.set_cloud_sync_worker(cloud_sync_worker)
+    window.cloud_sync_worker = cloud_sync_worker  # type: ignore[attr-defined]
     return window
 
 
@@ -360,11 +365,33 @@ def main(argv: list[str] | None = None) -> int:
     db = SQLiteDatabase()
     auth_store = SQLiteAuthStore(db)
     patient_store = SQLitePatientStore(db)
+    settings_store = JsonSettingsStore()
     command_handler = SQLiteSessionCommandHandler(
         db,
         patient_store=patient_store,
         auth_store=auth_store,
+        device_id=str(settings_store.get_value("device_id")),
     )
+    window_holder: list[MainWindow] = []
+
+    def _device_status_for_sync() -> dict[str, object]:
+        if not window_holder:
+            return {"battery_pct": 95, "uart_connected": False, "esp32_connected": False}
+        st = window_holder[0].vital_port.device_status()
+        return {
+            "battery_pct": st.battery_percent,
+            "uart_connected": st.uart_state == ConnectionState.CONNECTED,
+            "esp32_connected": st.esp32_state == ConnectionState.CONNECTED,
+        }
+
+    cloud_worker = CloudSyncWorker(
+        db,
+        enabled=bool(settings_store.get_value("cloud_sync_enabled")),
+        server_url=str(settings_store.get_value("cloud_server_url")),
+        device_id=str(settings_store.get_value("device_id")),
+        status_provider=_device_status_for_sync,
+    )
+    app.aboutToQuit.connect(cloud_worker.stop)
     app.aboutToQuit.connect(db.flush_and_close)
 
     try:
@@ -372,8 +399,9 @@ def main(argv: list[str] | None = None) -> int:
             db=db,
             auth_store=auth_store,
             patient_store=patient_store,
-            settings_store=JsonSettingsStore(),
+            settings_store=settings_store,
             command_handler=command_handler,
+            cloud_sync_worker=cloud_worker,
             dev_mode=dev_mode,
             kiosk=bool(args.kiosk),
             tick_ms=int(args.tick_ms),
@@ -381,11 +409,14 @@ def main(argv: list[str] | None = None) -> int:
             serial_port=args.serial_port,
             baudrate=args.baudrate,
         )
+        window_holder.append(window)
+        cloud_worker.start()
         if not args.kiosk:
             window.show()
 
         return int(app.exec())
     finally:
+        cloud_worker.stop()
         db.flush_and_close()
 
 

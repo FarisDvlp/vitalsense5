@@ -1852,6 +1852,12 @@ class SettingsCoordinator(QObject):
         hud_on = bool(self._safe_get("diag.hud_overlay_enabled", False))
         self._window.main_screen.set_debug_hud_enabled(hud_on)
 
+        self._window.reconfigure_cloud_sync(
+            enabled=bool(self._safe_get("cloud_sync_enabled", False)),
+            server_url=str(self._safe_get("cloud_server_url", "http://127.0.0.1:8000")),
+            device_id=str(self._safe_get("device_id", "rpi5-main")),
+        )
+
         self.refresh_serial_port_options()
         self.apply_to_active_vital_port()
 
@@ -1956,6 +1962,18 @@ class SettingsCoordinator(QObject):
 
         if key == "waveform.gain_mode":
             self._window.main_screen.ppg_canvas.set_gain_mode(str(value))
+            return
+
+        if key == "cloud_sync_enabled":
+            self._window.reconfigure_cloud_sync(enabled=bool(value))
+            return
+
+        if key == "cloud_server_url":
+            self._window.reconfigure_cloud_sync(server_url=str(value))
+            return
+
+        if key == "device_id":
+            self._window.reconfigure_cloud_sync(device_id=str(value))
             return
 
         if key == "display.brightness_pct":
