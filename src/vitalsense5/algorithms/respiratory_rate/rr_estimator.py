@@ -1,522 +1,679 @@
 """
-Respiratory Rate (RR) Estimation Module.
+Respiratory Rate (RR) Estimation Module (`Models_v2`, DSP-only).
 
-Provides standalone zero-training RREstimator class for edge deployment on Raspberry Pi 5.
-Extracts 4 Respiratory Induced Variations (RIAV, RIIV, RIFV, RISSDV) from photoplethysmography
-(PPG) waveforms, resamples them onto a 4 Hz uniform grid via cubic spline interpolation, performs
-zero-padded Hanning windowed spectral analysis, computes Peak-to-Noise Ratio (PNR) prominence,
-and performs Quality-Weighted Consensus Smart Fusion with streaming continuity tracking.
+Dual-profile pure-DSP RR estimator supporting:
+- `max30102` (200 Hz raw optical DC+AC PPG, 5-RIV consensus, zero notch distortion)
+- `pm6100` (200 Hz AC-coupled/AGC-clamped PPG, timing-first RIFV+RPWV consensus with
+  `0.385-0.435 Hz` packet-timing artifact suppression unless corroborated by amplitude cues)
 """
 
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 import numpy as np
 import scipy.signal
-from scipy.interpolate import CubicSpline
+from scipy.interpolate import PchipInterpolator
 
-from ..core.preprocessing import preprocess_window
-from ..core.morphology import detect_systolic_peaks, detect_diastolic_troughs
-from ..core.sqi import evaluate_sqi
+from ..core.morphology import FiducialResult, extract_all_fiducials
+from ..core.preprocessing import _get_bandpass_sos, preprocess_window
+from ..core.profiles import SensorProfile, get_sensor_profile
+from ..core.sqi import BeatTemplateSQIResult, compute_beat_template_sqi, evaluate_sqi
+from .rr_feature_extraction import (
+    compute_burg_psd,
+    pulse_width_50 as _pulse_width_50,
+    resample_riv_4hz,
+    suppress_psd_bands,
+)
+
+RRMode = Literal["dsp"]
 
 
 class RREstimator:
-    """
-    Standalone zero-training Respiratory Rate (RR) Estimator for Raspberry Pi 5.
-
-    Implements the complete multi-RIV spectral extraction and consensus fusion pipeline
-    satisfying strict physiological bounds [6.0, 30.0] bpm ([0.1, 0.5] Hz).
-    """
+    """Dual-profile DSP Respiratory Rate Estimator for 200 Hz PPG."""
 
     def __init__(
         self,
         fs: float = 200.0,
+        sensor_profile: Union[str, SensorProfile, None] = "max30102",
         window_sec: float = 60.0,
         resample_fs: float = 4.0,
-        resp_band: Tuple[float, float] = (0.1, 0.5),  # 6.0 to 30.0 bpm
+        burg_order: int = 14,
         n_fft: int = 1024,
         consensus_tol_bpm: float = 3.0,
+        enable_temporal_smoothing: bool = False,
+        ema_alpha: float = 0.35,
+        ema_min_confidence: float = 0.60,
+        mode: RRMode = "dsp",
+        min_confidence: float = 0.0,
+        enable_smart_fusion_gating: bool = False,
+        smart_fusion_max_sd_bpm: float = 4.0,
+        smart_fusion_min_agree: int = 3,
+        smart_fusion_min_template_sqi: float = 0.70,
     ) -> None:
+        if mode != "dsp":
+            raise ValueError(
+                f"Only DSP mode ('dsp') is supported in edge deployment; got mode={mode!r}."
+            )
+        self.profile: SensorProfile = get_sensor_profile(sensor_profile)
         self.fs = float(fs)
         self.window_sec = float(window_sec)
         self.resample_fs = float(resample_fs)
-        self.resp_band = resp_band
+        self.burg_order = int(burg_order)
         self.n_fft = int(n_fft)
         self.consensus_tol_bpm = float(consensus_tol_bpm)
+        self.enable_temporal_smoothing = bool(enable_temporal_smoothing)
+        self.ema_alpha = float(ema_alpha)
+        self.ema_min_confidence = float(ema_min_confidence)
+        self.mode: RRMode = mode
+        self.min_confidence = float(np.clip(min_confidence, 0.0, 1.0))
+        self.enable_smart_fusion_gating = bool(enable_smart_fusion_gating)
+        self.smart_fusion_max_sd_bpm = float(smart_fusion_max_sd_bpm)
+        self.smart_fusion_min_agree = int(smart_fusion_min_agree)
+        self.smart_fusion_min_template_sqi = float(smart_fusion_min_template_sqi)
         self.previous_rr: Optional[float] = None
 
-    def extract_riav(
-        self, sig: np.ndarray, fs: Optional[float] = None
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        RIAV_i = systolic peak amplitude minus diastolic trough amplitude (x_i - v_i).
-
-        Returns strictly positive amplitude differences and physical timestamps.
-        """
-        fs = fs or self.fs
-        sig = np.asarray(sig, dtype=np.float64)
-        prep = preprocess_window(sig, fs=fs)
-        peaks = detect_systolic_peaks(prep.normalized, fs=fs)
-        troughs = detect_diastolic_troughs(prep.normalized, peaks, fs=fs)
-        if len(peaks) == 0 or len(troughs) == 0:
-            return np.array([], dtype=np.float64), np.array([], dtype=np.float64)
-
-        # Sample from detrended raw signal to preserve baseline & amplitude modulation
-        detrended = scipy.signal.detrend(sig)
-        riav = detrended[peaks] - detrended[troughs]
-        # Ensure strictly positive values
-        riav = np.maximum(riav, 1e-4)
-        t_riav = peaks / fs
-        return riav, t_riav
-
-    def extract_riiv(
-        self, sig: np.ndarray, fs: Optional[float] = None
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        RIIV_i = (x_i + v_i) / 2 baseline intensity tracking venous pooling and DC wander.
-        """
-        fs = fs or self.fs
-        sig = np.asarray(sig, dtype=np.float64)
-        prep = preprocess_window(sig, fs=fs)
-        peaks = detect_systolic_peaks(prep.normalized, fs=fs)
-        troughs = detect_diastolic_troughs(prep.normalized, peaks, fs=fs)
-        if len(peaks) == 0 or len(troughs) == 0:
-            return np.array([], dtype=np.float64), np.array([], dtype=np.float64)
-
-        detrended = scipy.signal.detrend(sig)
-        riiv = (detrended[peaks] + detrended[troughs]) / 2.0
-        t_riiv = peaks / fs
-        return riiv, t_riiv
-
-    def extract_rifv(
-        self, sig: np.ndarray, fs: Optional[float] = None
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        RIFV_i = 1 / (t_{p,i} - t_{p,i-1}) in Hz (instantaneous heart rate / RSA).
-
-        Constrained to physiological heart rate limits [0.5 Hz, 3.5 Hz] (30-210 bpm).
-        """
-        fs = fs or self.fs
-        sig = np.asarray(sig, dtype=np.float64)
-        prep = preprocess_window(sig, fs=fs)
-        peaks = detect_systolic_peaks(prep.normalized, fs=fs)
-        if len(peaks) < 2:
-            return np.array([], dtype=np.float64), np.array([], dtype=np.float64)
-
-        dt = np.diff(peaks) / fs
-        # Physiological clamp: 30 bpm to 210 bpm (1/3.5 s to 1/0.5 s)
-        dt_clipped = np.clip(dt, 1.0 / 3.5, 1.0 / 0.5)
-        rifv = 1.0 / dt_clipped
-        t_rifv = peaks[1:] / fs
-        return rifv, t_rifv
-
-    def extract_rissdv(
-        self, sig: np.ndarray, fs: Optional[float] = None
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        RISSDV_i = |x_i - x_{i-1}| successive systolic peak amplitude differences.
-        """
-        fs = fs or self.fs
-        sig = np.asarray(sig, dtype=np.float64)
-        prep = preprocess_window(sig, fs=fs)
-        peaks = detect_systolic_peaks(prep.normalized, fs=fs)
-        if len(peaks) < 2:
-            return np.array([], dtype=np.float64), np.array([], dtype=np.float64)
-
-        detrended = scipy.signal.detrend(sig)
-        rissdv = np.abs(np.diff(detrended[peaks]))
-        t_rissdv = peaks[1:] / fs
-        return rissdv, t_rissdv
+    def reset(self) -> None:
+        """Clears temporal streaming state between sessions."""
+        self.previous_rr = None
 
     def resample_4hz(
         self,
         values: np.ndarray,
         t_non_uniform: np.ndarray,
-        duration_sec: float = 60.0,
-    ) -> np.ndarray:
-        """
-        Uniform cubic spline resampling onto 4 Hz grid (240 samples for 60s).
-
-        Handles boundary extrapolation safely without producing NaNs or step discontinuities.
-        """
-        values = np.asarray(values, dtype=np.float64)
-        t_non_uniform = np.asarray(t_non_uniform, dtype=np.float64)
-        n_resampled = int(round(duration_sec * self.resample_fs))
-        t_grid = np.arange(n_resampled) / self.resample_fs
-
-        if len(values) < 2 or len(t_non_uniform) < 2:
-            return np.zeros(n_resampled, dtype=np.float64)
-
-        # Remove duplicate timestamps for monotonic cubic spline
-        t_u, idx = np.unique(t_non_uniform, return_index=True)
-        v_u = values[idx]
-
-        if len(t_u) < 2:
-            return np.full(n_resampled, float(v_u[0]), dtype=np.float64)
-
-        if len(t_u) < 4:
-            # Fallback to linear interpolation if fewer than 4 points
-            return np.interp(t_grid, t_u, v_u)
-
-        cs = CubicSpline(t_u, v_u, bc_type="natural", extrapolate=True)
-        resampled = cs(t_grid)
-        return np.asarray(resampled, dtype=np.float64)
-
-    def compute_spectrum(
-        self, resampled_sig: np.ndarray, n_fft: Optional[int] = None
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        Compute Hanning-windowed zero-padded FFT power spectral density.
+        """Resamples non-uniform beat series onto a clamped uniform 4 Hz grid."""
+        return resample_riv_4hz(values, t_non_uniform, resample_fs=self.resample_fs)
 
-        Parameters
-        ----------
-        resampled_sig : np.ndarray
-            Uniformly sampled signal array at 4 Hz.
-        n_fft : int, optional
-            FFT length (default: self.n_fft = 1024).
+    def _bandpass_riv(self, sig_4hz: np.ndarray, lowcut: float, highcut: float) -> np.ndarray:
+        """Applies 2nd-order zero-phase Butterworth bandpass to a 4 Hz RIV series."""
+        sig = scipy.signal.detrend(np.asarray(sig_4hz, dtype=np.float64), type="linear")
+        if len(sig) < 24 or float(np.std(sig)) < 1e-12:
+            return sig
+        hi = min(highcut, 0.45 * self.resample_fs)
+        lo = max(0.05, min(lowcut, hi - 0.05))
+        sos = _get_bandpass_sos(lo, hi, self.resample_fs, 2)
+        return np.asarray(scipy.signal.sosfiltfilt(sos, sig), dtype=np.float64)
 
-        Returns
-        -------
-        freqs : np.ndarray
-            Frequency vector in Hz.
-        psd : np.ndarray
-            Power spectrum magnitude squared.
-        """
-        n_fft = n_fft or self.n_fft
-        sig = np.asarray(resampled_sig, dtype=np.float64)
-        if len(sig) == 0:
-            return np.array([]), np.array([])
-        sig_detrend = sig - np.mean(sig)
-        win = sig_detrend * np.hanning(len(sig_detrend))
-        fft_vals = np.fft.rfft(win, n=n_fft)
-        freqs = np.fft.rfftfreq(n_fft, d=1.0 / self.resample_fs)
-        psd = np.abs(fft_vals) ** 2
-        return freqs, psd
-
-    def compute_pnr(
+    def _dual_psd(
         self,
-        psd: np.ndarray,
+        sig_4hz: np.ndarray,
+        f_low: float,
+        f_high: float,
+        suppress_bands: Sequence[Tuple[float, float]] = (),
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Computes fused Burg AR (p=14) + Welch PSD over `[f_low, f_high]` Hz."""
+        freqs_full = np.fft.rfftfreq(self.n_fft, d=1.0 / self.resample_fs)
+        band = (freqs_full >= f_low) & (freqs_full <= f_high)
+        freqs_band = freqs_full[band]
+        if len(freqs_band) < 3 or len(sig_4hz) < 24 or float(np.std(sig_4hz)) < 1e-12:
+            return freqs_band, np.zeros_like(freqs_band, dtype=np.float64)
+
+        nperseg = min(len(sig_4hz), 240)
+        noverlap = min(nperseg // 2, len(sig_4hz) // 2)
+        _, p_welch_full = scipy.signal.welch(
+            sig_4hz,
+            fs=self.resample_fs,
+            window="hann",
+            nperseg=nperseg,
+            noverlap=noverlap,
+            nfft=self.n_fft,
+            detrend="linear",
+        )
+        p_welch = p_welch_full[band]
+        p_burg = compute_burg_psd(
+            sig_4hz, freqs=freqs_band, fs=self.resample_fs, order=self.burg_order
+        )
+
+        w_sum = float(np.sum(p_welch))
+        b_sum = float(np.sum(p_burg))
+        p_w_norm = p_welch / max(w_sum, 1e-15)
+        p_b_norm = p_burg / max(b_sum, 1e-15)
+        fused_psd = 0.60 * p_b_norm + 0.40 * p_w_norm
+        if suppress_bands:
+            fused_psd = suppress_psd_bands(freqs_band, fused_psd, suppress_bands)
+        return freqs_band, fused_psd
+
+    def _pick_peak_with_harmonic_guard(
+        self,
         freqs: np.ndarray,
-        resp_band: Optional[Tuple[float, float]] = None,
+        psd: np.ndarray,
+        ref_freq: Optional[float] = None,
     ) -> Tuple[float, float]:
         """
-        Compute dominant peak frequency and Peak-to-Noise Ratio (PNR) within respiration band.
-
-        Parameters
-        ----------
-        psd : np.ndarray
-            Power spectral density array.
-        freqs : np.ndarray
-            Frequency array matching psd.
-        resp_band : tuple of (float, float), optional
-            Respiration search band (default: self.resp_band = (0.1, 0.5)).
-
-        Returns
-        -------
-        peak_freq : float
-            Dominant peak frequency in Hz.
-        pnr : float
-            Peak-to-Noise Ratio.
+        Selects dominant respiratory peak in `psd` with `0.5x / 2x` harmonic guard
+        and computes Peak-to-Noise Ratio (PNR).
         """
-        resp_band = resp_band or self.resp_band
-        # Buffer boundaries slightly by ~1 FFT bin to include exact endpoints
-        band = (freqs >= resp_band[0] - 0.005) & (freqs <= resp_band[1] + 0.008)
-        band_freqs = freqs[band]
-        band_psd = psd[band]
+        if len(psd) == 0 or float(np.sum(psd)) <= 1e-15:
+            return 0.25, 0.0
 
-        if len(band_psd) == 0 or np.all(band_psd == 0):
-            return 0.0, 1.0
+        pk_idx = int(np.argmax(psd))
+        f_pk = float(freqs[pk_idx])
+        p_pk = float(psd[pk_idx])
 
-        max_idx = int(np.argmax(band_psd))
-        peak_freq = float(band_freqs[max_idx])
-        peak_power = float(band_psd[max_idx])
+        # Harmonic guard: if dominant peak has strong half-frequency fundamental in band
+        if f_pk >= 2.0 * float(freqs[0]):
+            f_half = 0.5 * f_pk
+            half_mask = np.abs(freqs - f_half) <= 0.025
+            if np.any(half_mask):
+                p_half = float(np.max(psd[half_mask]))
+                f_half_best = float(freqs[half_mask][np.argmax(psd[half_mask])])
+                if p_half >= 0.55 * p_pk and (
+                    ref_freq is None or abs(f_half_best - ref_freq) < abs(f_pk - ref_freq)
+                ):
+                    f_pk = f_half_best
+                    p_pk = p_half
 
-        n_band = len(band_psd)
-        if n_band > 1:
-            noise_power = float((np.sum(band_psd) - peak_power) / (n_band - 1))
-            pnr = float(peak_power / max(1e-12, noise_power))
+        noise_power = float((np.sum(psd) - p_pk) / max(1, len(psd) - 1))
+        pnr = float(p_pk / max(noise_power, 1e-15))
+        return f_pk, pnr
+
+    @staticmethod
+    def _compute_psd_clarity(psd: np.ndarray) -> Tuple[float, float]:
+        """Returns `(normalized_spectral_entropy, top2_peak_ratio p1/p2)`."""
+        total = float(np.sum(psd))
+        if len(psd) < 3 or total <= 1e-15:
+            return 1.0, 1.0
+        p = np.asarray(psd, dtype=np.float64) / total
+        nz = p[p > 1e-12]
+        entropy = float(-np.sum(nz * np.log2(nz)) / max(np.log2(len(p)), 1.0))
+
+        pks, _ = scipy.signal.find_peaks(p)
+        if len(pks) >= 2:
+            vals = np.sort(p[pks])[::-1]
+            p1_p2 = float(min(vals[0] / max(vals[1], 1e-12), 20.0))
+        elif len(pks) == 1:
+            p1_p2 = 10.0
         else:
-            pnr = 1.0
-
-        return peak_freq, pnr
+            vals = np.sort(p)[::-1]
+            p1_p2 = float(min(vals[0] / max(vals[1], 1e-12), 20.0))
+        return float(np.clip(entropy, 0.0, 1.0)), float(max(1.0, p1_p2))
 
     def smart_consensus_fuse(
         self,
-        estimates: Union[List[float], np.ndarray],
-        pnrs: Union[List[float], np.ndarray],
-        tol_bpm: Optional[float] = None,
-        prev_rr: Optional[float] = None,
-    ) -> Tuple[float, float]:
-        """
-        Quality-Weighted Consensus Smart Fusion.
+        channel_names: List[str],
+        estimates_bpm: List[float],
+        pnrs: List[float],
+        spectral_entropies: Optional[List[float]] = None,
+        peak_ratios: Optional[List[float]] = None,
+        return_details: bool = False,
+    ) -> Union[Tuple[float, float], Tuple[float, float, Dict[str, Any]]]:
+        """Profile-weighted consensus clustering within `consensus_tol_bpm`."""
+        empty_det: Dict[str, Any] = {
+            "best_cluster_indices": [],
+            "cluster_size": 0,
+            "cluster_std_bpm": 0.0,
+            "riv_std_bpm": 0.0,
+            "core3_std_bpm": 0.0,
+            "weight_share": 0.0,
+        }
+        if len(estimates_bpm) == 0:
+            return (0.0, 0.0, empty_det) if return_details else (0.0, 0.0)
 
-        Identifies pairwise consensus clusters within tol_bpm (default: 3.0 bpm),
-        rejects deviating outliers, weights agreeing channels by spectral PNR,
-        and applies continuity tracking with prev_rr.
+        ests = np.asarray(estimates_bpm, dtype=np.float64)
+        p_arr = np.asarray(pnrs, dtype=np.float64)
+        prof_w = np.asarray(
+            [float(self.profile.rr_weights.get(name, 0.1)) for name in channel_names],
+            dtype=np.float64,
+        )
+        eff_weights = np.maximum(0.0, prof_w) * np.maximum(0.0, p_arr)
 
-        Returns
-        -------
-        fused_rr : float
-            Fused respiratory rate in bpm.
-        confidence : float
-            Confidence score in [0.0, 1.0].
-        """
-        tol_bpm = tol_bpm if tol_bpm is not None else self.consensus_tol_bpm
-        prev_rr = prev_rr if prev_rr is not None else self.previous_rr
-        estimates = np.asarray(estimates, dtype=np.float64)
-        pnrs = np.asarray(pnrs, dtype=np.float64)
-        n = len(estimates)
+        active = eff_weights > 0.0
+        if not np.any(active):
+            med = float(np.median(ests))
+            return (med, 0.0, empty_det) if return_details else (med, 0.0)
 
-        if n == 0:
-            return 0.0, 0.0
+        active_orig_idx = np.where(active)[0]
+        ests = ests[active]
+        p_arr = p_arr[active]
+        eff_weights = eff_weights[active]
+        ents = (
+            np.asarray(spectral_entropies, dtype=np.float64)[active]
+            if spectral_entropies is not None and len(spectral_entropies) == len(channel_names)
+            else None
+        )
+        prs = (
+            np.asarray(peak_ratios, dtype=np.float64)[active]
+            if peak_ratios is not None and len(peak_ratios) == len(channel_names)
+            else None
+        )
+
+        riv_std_bpm = float(np.std(ests, ddof=1)) if len(ests) >= 2 else 0.0
+        est_by_name = {channel_names[idx]: float(estimates_bpm[idx]) for idx in range(len(channel_names))}
+        core3 = [est_by_name[k] for k in ("RIAV", "RIIV", "RIFV") if k in est_by_name]
+        core3_std_bpm = float(np.std(core3, ddof=1)) if len(core3) >= 2 else riv_std_bpm
+
+        n = len(ests)
         if n == 1:
-            pnr_factor = float(1.0 - np.exp(-max(0.0, pnrs[0]) / 10.0))
-            return float(estimates[0]), float(np.clip(pnr_factor, 0.0, 1.0))
+            pnr_f = float(1.0 - np.exp(-max(0.0, p_arr[0]) / 10.0))
+            if ents is not None and prs is not None:
+                ent_f = float(np.clip(1.15 - ents[0], 0.25, 1.0))
+                pr_f = float(np.clip(1.0 - 0.5 * np.exp(-max(0.0, prs[0] - 1.0)), 0.5, 1.0))
+                conf = float(np.clip(pnr_f * (0.55 + 0.45 * ent_f * pr_f), 0.0, 1.0))
+            else:
+                conf = float(np.clip(pnr_f, 0.0, 1.0))
+            det1 = {
+                "best_cluster_indices": [int(active_orig_idx[0])],
+                "cluster_size": 1,
+                "cluster_std_bpm": 0.0,
+                "riv_std_bpm": 0.0,
+                "core3_std_bpm": 0.0,
+                "weight_share": 1.0,
+            }
+            return (float(ests[0]), conf, det1) if return_details else (float(ests[0]), conf)
 
-        # Build pairwise consensus clusters: cluster[i] = list of indices j where |est[i] - est[j]| <= tol
-        clusters = []
-        for i in range(n):
-            cluster = [j for j in range(n) if abs(estimates[i] - estimates[j]) <= tol_bpm]
-            clusters.append(cluster)
+        tol = self.consensus_tol_bpm if self.profile.is_agc_clamped else max(self.consensus_tol_bpm, 3.5)
+        clusters = [
+            [j for j in range(n) if abs(ests[i] - ests[j]) <= tol]
+            for i in range(n)
+        ]
 
-        def cluster_key(c: List[int]) -> Tuple[int, float]:
-            size = len(c)
-            pnr_sum = float(sum(pnrs[j] for j in c))
-            c_mean = float(np.mean(estimates[c]))
-            continuity_bonus = 0.0
-            if prev_rr is not None:
-                dist = abs(c_mean - prev_rr)
-                continuity_bonus = max(0.0, 10.0 - dist)
-            return (size, pnr_sum + continuity_bonus)
+        def _cluster_score(c: List[int]) -> Tuple[float, int]:
+            w_sum = float(np.sum(eff_weights[c]))
+            return (w_sum, len(c))
 
-        best_cluster = max(clusters, key=cluster_key)
-        agreeing_ests = estimates[best_cluster]
-        agreeing_pnrs = pnrs[best_cluster]
+        best_c = max(clusters, key=_cluster_score)
+        c_ests = ests[best_c]
+        c_weights = np.maximum(1e-8, eff_weights[best_c])
+        fused_rr = float(np.sum(c_weights * c_ests) / np.sum(c_weights))
 
-        pnr_weights = np.maximum(1e-6, agreeing_pnrs)
-        fused_rr = float(np.sum(pnr_weights * agreeing_ests) / np.sum(pnr_weights))
-
-        agreement_ratio = len(best_cluster) / float(n)
-        mean_pnr = float(np.mean(agreeing_pnrs))
+        weight_share = float(np.sum(eff_weights[best_c]) / max(float(np.sum(eff_weights)), 1e-8))
+        mean_pnr = float(np.mean(p_arr[best_c]))
         pnr_factor = float(1.0 - np.exp(-max(0.0, mean_pnr) / 10.0))
-        confidence = float(np.clip(agreement_ratio * pnr_factor, 0.0, 1.0))
 
-        return fused_rr, confidence
+        if ents is not None and prs is not None:
+            mean_ent = float(np.mean(ents[best_c]))
+            mean_pr = float(np.mean(prs[best_c]))
+            ent_factor = float(np.clip(1.15 - mean_ent, 0.25, 1.0))
+            pr_factor = float(np.clip(1.0 - 0.5 * np.exp(-max(0.0, mean_pr - 1.0)), 0.5, 1.0))
+            clarity = 0.55 + 0.45 * ent_factor * pr_factor
+        else:
+            clarity = 1.0
+
+        confidence = float(np.clip(weight_share * pnr_factor * clarity, 0.0, 1.0))
+        det = {
+            "best_cluster_indices": [int(active_orig_idx[j]) for j in best_c],
+            "cluster_size": int(len(best_c)),
+            "cluster_std_bpm": float(np.std(c_ests, ddof=1)) if len(c_ests) >= 2 else 0.0,
+            "riv_std_bpm": riv_std_bpm,
+            "core3_std_bpm": core3_std_bpm,
+            "weight_share": weight_share,
+        }
+        return (fused_rr, confidence, det) if return_details else (fused_rr, confidence)
+
+    def _compute_geometric_mean_psd(
+        self,
+        ch_names: List[str],
+        ch_specs: List[Tuple[np.ndarray, np.ndarray]],
+        indices: Sequence[int],
+    ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """Computes profile-weighted geometric-mean PSD over selected RIV channels."""
+        if not indices:
+            return None
+        freqs_ref = ch_specs[indices[0]][0]
+        if len(freqs_ref) < 3:
+            return None
+        log_p = np.zeros_like(freqs_ref, dtype=np.float64)
+        w_sum = 0.0
+        for idx in indices:
+            nm = ch_names[idx]
+            f_i, p_i = ch_specs[idx]
+            if len(f_i) != len(freqs_ref):
+                continue
+            p_tot = float(np.sum(p_i))
+            if p_tot <= 1e-15:
+                continue
+            w = max(0.01, float(self.profile.rr_weights.get(nm, 0.1)))
+            log_p += w * np.log((p_i / p_tot) + 1e-12)
+            w_sum += w
+        if w_sum <= 0.0:
+            return None
+        p_geo = np.exp(log_p / w_sum)
+        p_geo_sum = float(np.sum(p_geo))
+        if p_geo_sum <= 1e-15:
+            return None
+        return freqs_ref, p_geo / p_geo_sum
+
+    def _evaluate_band(
+        self,
+        resampled_channels: List[Tuple[str, np.ndarray]],
+        f_low: float,
+        f_high: float,
+        return_diagnostics: bool = False,
+    ) -> Optional[Any]:
+        """Filters, suppresses profile-scoped artifacts if uncorroborated, and consensus-fuses."""
+        notch_bands = self.profile.artifact_notch_bands_hz
+
+        amp_specs: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+        corroborated = False
+        for name, resamp in resampled_channels:
+            if name not in ("RIFV", "RPWV"):
+                filt_riv = self._bandpass_riv(resamp, lowcut=f_low, highcut=f_high)
+                freqs_b, psd_b = self._dual_psd(filt_riv, f_low=f_low, f_high=f_high)
+                if len(freqs_b) >= 3 and float(np.sum(psd_b)) > 0.0:
+                    amp_specs[name] = (freqs_b, psd_b)
+                    if notch_bands:
+                        pk_f, pnr = self._pick_peak_with_harmonic_guard(freqs_b, psd_b)
+                        if pnr >= 2.0 and any(lo <= pk_f <= hi for lo, hi in notch_bands):
+                            corroborated = True
+
+        ch_names: List[str] = []
+        ch_specs: List[Tuple[np.ndarray, np.ndarray]] = []
+        for name, resamp in resampled_channels:
+            if name in amp_specs:
+                ch_names.append(name)
+                ch_specs.append(amp_specs[name])
+                continue
+            filt_riv = self._bandpass_riv(resamp, lowcut=f_low, highcut=f_high)
+            apply_notch = notch_bands if (notch_bands and name in ("RIFV", "RPWV") and not corroborated) else ()
+            freqs_b, psd_b = self._dual_psd(
+                filt_riv, f_low=f_low, f_high=f_high, suppress_bands=apply_notch
+            )
+            if len(freqs_b) >= 3 and float(np.sum(psd_b)) > 0.0:
+                ch_names.append(name)
+                ch_specs.append((freqs_b, psd_b))
+
+        if not ch_specs:
+            return None
+
+        rifv_ref_f: Optional[float] = None
+        if "RIFV" in ch_names:
+            r_idx = ch_names.index("RIFV")
+            f_r, p_r = ch_specs[r_idx]
+            rifv_ref_f, _ = self._pick_peak_with_harmonic_guard(f_r, p_r, ref_freq=None)
+
+        estimates_bpm: List[float] = []
+        pnrs: List[float] = []
+        entropies: List[float] = []
+        peak_ratios: List[float] = []
+        for name, (freqs_b, psd_b) in zip(ch_names, ch_specs):
+            ref = None if name == "RIFV" else rifv_ref_f
+            pk_f, pnr = self._pick_peak_with_harmonic_guard(freqs_b, psd_b, ref_freq=ref)
+            ent, p1_p2 = self._compute_psd_clarity(psd_b)
+            estimates_bpm.append(float(pk_f * 60.0))
+            pnrs.append(float(pnr))
+            entropies.append(ent)
+            peak_ratios.append(p1_p2)
+
+        fused_cmean, confidence, fuse_det = self.smart_consensus_fuse(
+            ch_names,
+            estimates_bpm,
+            pnrs,
+            spectral_entropies=entropies,
+            peak_ratios=peak_ratios,
+            return_details=True,
+        )
+
+        fused_rr = float(fused_cmean)
+        f_geo_bpm = float(fused_cmean)
+        if not self.profile.is_agc_clamped:
+            geo_indices = (
+                fuse_det["best_cluster_indices"]
+                if fuse_det["cluster_size"] >= 3
+                else list(range(len(ch_names)))
+            )
+            geo_res = self._compute_geometric_mean_psd(ch_names, ch_specs, geo_indices)
+            if geo_res is not None:
+                f_geo_arr, p_geo_arr = geo_res
+                f_geo_hz, _ = self._pick_peak_with_harmonic_guard(
+                    f_geo_arr, p_geo_arr, ref_freq=fused_cmean / 60.0
+                )
+                f_geo_bpm = float(f_geo_hz * 60.0)
+                fused_rr = float(0.5 * fused_cmean + 0.5 * f_geo_bpm)
+
+        fused_rr = float(np.clip(fused_rr, f_low * 60.0, f_high * 60.0))
+        if not return_diagnostics:
+            return fused_rr, confidence, pnrs
+
+        diag = {
+            "riv_estimates_bpm": {nm: round(val, 2) for nm, val in zip(ch_names, estimates_bpm)},
+            "riv_pnrs": {nm: round(val, 2) for nm, val in zip(ch_names, pnrs)},
+            "riv_std_bpm": round(float(fuse_det["riv_std_bpm"]), 3),
+            "core3_std_bpm": round(float(fuse_det["core3_std_bpm"]), 3),
+            "cluster_size": int(fuse_det["cluster_size"]),
+            "cluster_std_bpm": round(float(fuse_det["cluster_std_bpm"]), 3),
+            "f_geo_bpm": round(float(np.clip(f_geo_bpm, f_low * 60.0, f_high * 60.0)), 2),
+        }
+        return fused_rr, confidence, pnrs, diag
 
     def estimate(
         self,
         ppg_buffer: np.ndarray,
         is_filtered: bool = False,
         fs: Optional[float] = None,
-        precomputed_peaks: Optional[np.ndarray] = None,
+        resp_signal: Optional[np.ndarray] = None,
+        *,
+        precomputed_fiducials: Optional[FiducialResult] = None,
+        precomputed_template_sqi: Optional[BeatTemplateSQIResult] = None,
     ) -> Dict[str, Any]:
         """
-        Estimate respiratory rate from a 60-second PPG window buffer.
-
-        Parameters
-        ----------
-        ppg_buffer : np.ndarray
-            1D float array representing 60 seconds of PPG data (typically 12,000 samples @ 200 Hz).
-        is_filtered : bool, default=False
-            If False, executes core.evaluate_sqi quality gating and applies bandpass filtering.
-            If True, treats buffer as pre-filtered/normalized and bypasses raw SQI checks.
-        fs : float, optional
-            Sampling frequency in Hz (default: self.fs).
-
-        Returns
-        -------
-        dict
-            {
-                "rr_bpm": float,       # Estimated respiratory rate in breaths per minute [6.0, 30.0]
-                "confidence": float,   # Quality-weighted consensus confidence score in [0.0, 1.0]
-                "is_valid": bool,      # True if estimation succeeded; False if corrupted/flatline
-                "latency_ms": float,   # Total execution time in milliseconds
-                "status": str          # "VALID", or diagnostic failure message
-            }
+        Estimate respiratory rate (bpm) from a PPG buffer using DSP-v2.1 consensus.
         """
         t0 = time.perf_counter()
         fs_val = float(fs) if fs is not None else self.fs
         buffer = np.asarray(ppg_buffer, dtype=np.float64)
 
-        # 1. Structural and validity checks
+        def _invalid(status_msg: str) -> Dict[str, Any]:
+            return {
+                "rr_bpm": 0.0,
+                "confidence": 0.0,
+                "is_valid": False,
+                "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "status": status_msg,
+            }
+
         if buffer.ndim != 1 or len(buffer) == 0:
-            elapsed = (time.perf_counter() - t0) * 1000.0
-            return {
-                "rr_bpm": 0.0,
-                "confidence": 0.0,
-                "is_valid": False,
-                "latency_ms": elapsed,
-                "status": "INVALID_EMPTY",
-            }
-
+            return _invalid("INVALID_EMPTY")
         if not np.all(np.isfinite(buffer)):
-            elapsed = (time.perf_counter() - t0) * 1000.0
-            return {
-                "rr_bpm": 0.0,
-                "confidence": 0.0,
-                "is_valid": False,
-                "latency_ms": elapsed,
-                "status": "INVALID_NON_FINITE",
-            }
+            return _invalid("INVALID_NON_FINITE")
+        if len(buffer) < int(round(15.0 * fs_val)):
+            return _invalid("INVALID_SHORT_BUFFER")
+        if float(np.std(buffer)) < 1e-5 or float(np.ptp(buffer)) < 1e-6:
+            return _invalid("INVALID_FLATLINE")
 
-        min_samples = int(round(0.9 * self.window_sec * fs_val))  # 10,800 samples (54s @ 200 Hz)
-        if len(buffer) < min_samples:
-            elapsed = (time.perf_counter() - t0) * 1000.0
-            return {
-                "rr_bpm": 0.0,
-                "confidence": 0.0,
-                "is_valid": False,
-                "latency_ms": elapsed,
-                "status": "INVALID_SHORT_BUFFER",
-            }
-
-        if np.std(buffer) < 1e-5 or np.ptp(buffer) < 1e-6:
-            elapsed = (time.perf_counter() - t0) * 1000.0
-            return {
-                "rr_bpm": 0.0,
-                "confidence": 0.0,
-                "is_valid": False,
-                "latency_ms": elapsed,
-                "status": "INVALID_FLATLINE",
-            }
-
-        # 2. SQI evaluation if not pre-filtered
         if not is_filtered:
-            sqi_res = evaluate_sqi(buffer, fs=fs_val)
+            sqi_res = evaluate_sqi(buffer, fs=fs_val, profile=self.profile)
             if not sqi_res.is_valid:
-                elapsed = (time.perf_counter() - t0) * 1000.0
-                return {
-                    "rr_bpm": 0.0,
-                    "confidence": 0.0,
-                    "is_valid": False,
-                    "latency_ms": elapsed,
-                    "status": sqi_res.status,
-                }
-
-        # 3. Fiducial detection
-        try:
-            if is_filtered:
-                proc_sig = buffer
-            else:
-                prep_res = preprocess_window(buffer, fs=fs_val)
-                proc_sig = prep_res.normalized
-
-            peaks = (
-                np.asarray(precomputed_peaks, dtype=np.int64)
-                if precomputed_peaks is not None
-                else detect_systolic_peaks(proc_sig, fs=fs_val)
+                return _invalid(sqi_res.status)
+            prep = preprocess_window(buffer, fs=fs_val)
+            bp_sig = prep.bandpass
+            resp_sig = prep.resp_preserved
+        else:
+            bp_sig = buffer
+            resp_sig = (
+                np.asarray(resp_signal, dtype=np.float64)
+                if resp_signal is not None
+                else buffer
             )
-            troughs = detect_diastolic_troughs(proc_sig, peaks, fs=fs_val)
-        except Exception as e:
-            elapsed = (time.perf_counter() - t0) * 1000.0
-            return {
-                "rr_bpm": 0.0,
-                "confidence": 0.0,
-                "is_valid": False,
-                "latency_ms": elapsed,
-                "status": f"ERROR_FIDUCIALS: {e}",
-            }
 
-        if len(peaks) < 4 or len(troughs) < 4:
-            elapsed = (time.perf_counter() - t0) * 1000.0
-            return {
-                "rr_bpm": 0.0,
-                "confidence": 0.0,
-                "is_valid": False,
-                "latency_ms": elapsed,
-                "status": "POOR_FIDUCIALS",
-            }
+        # Fiducial detection + Beat-template SQI (reused when precomputed)
+        try:
+            fids = (
+                precomputed_fiducials
+                if precomputed_fiducials is not None
+                else extract_all_fiducials(bp_sig, fs=fs_val, min_distance_sec=0.25)
+            )
+        except Exception as err:
+            return _invalid(f"ERROR_FIDUCIALS: {err}")
 
-        # 4. Extract 4 RIV series
-        # To preserve low-frequency respiration (0.1 - 0.5 Hz) baseline wander (RIIV) and
-        # amplitude modulation (RIAV), sample amplitudes from detrended raw buffer when is_filtered=False.
-        base_sig = proc_sig if is_filtered else scipy.signal.detrend(buffer)
-        t_peaks = peaks / fs_val
+        n_beats = len(fids.beats)
+        if n_beats < 6:
+            return _invalid("POOR_FIDUCIALS")
 
-        riav = np.maximum(base_sig[peaks] - base_sig[troughs], 1e-4)
-        riiv = (base_sig[peaks] + base_sig[troughs]) / 2.0
-        dt = np.diff(peaks) / fs_val
-        rifv = 1.0 / np.clip(dt, 1.0 / 3.5, 1.0 / 0.5)
-        t_rifv = t_peaks[1:]
-        rissdv = np.abs(np.diff(base_sig[peaks]))
-        t_rissdv = t_peaks[1:]
+        tpl_res = (
+            precomputed_template_sqi
+            if precomputed_template_sqi is not None
+            else compute_beat_template_sqi(
+                bp_sig,
+                fids.diastolic_troughs,
+                fids.systolic_peaks,
+                min_corr=self.profile.beat_template_min_corr,
+            )
+        )
+        valid_beats = tpl_res.valid_mask
+        min_clean_beats = max(6, int(0.25 * n_beats))
+        if int(np.sum(valid_beats)) < min_clean_beats:
+            relaxed = tpl_res.correlations >= 0.65
+            if int(np.sum(relaxed)) >= min_clean_beats:
+                valid_beats = relaxed
+            else:
+                return _invalid("POOR_BEAT_TEMPLATE_SQI")
 
-        series = [
-            ("RIAV", riav, t_peaks),
-            ("RIIV", riiv, t_peaks),
-            ("RIFV", rifv, t_rifv),
+        # Sub-sample a1_max_slope beat timestamps (seconds)
+        t_a1 = np.asarray(fids.a1_sub_indices, dtype=np.float64) / fs_val
+        peaks = fids.systolic_peaks[:n_beats]
+        troughs = fids.diastolic_troughs[:n_beats]
+
+        # 1. RIFV with ectopic cleaning + PCHIP interpolation
+        dt_raw = np.diff(t_a1)
+        valid_pairs = valid_beats[:-1] & valid_beats[1:]
+        env_ok = (dt_raw >= 0.30) & (dt_raw <= 1.50)
+        med_ok = np.zeros_like(env_ok)
+        dt_clamped = np.clip(dt_raw, 0.30, 1.50)
+        for i in range(len(dt_raw)):
+            lo = max(0, i - 2)
+            hi = min(len(dt_raw), i + 3)
+            loc_med = float(np.median(dt_clamped[lo:hi]))
+            if loc_med > 0 and abs(dt_raw[i] - loc_med) / loc_med <= 0.20:
+                med_ok[i] = True
+
+        valid_ibi = valid_pairs & env_ok & med_ok
+        if int(np.sum(valid_ibi)) < 5:
+            valid_ibi = env_ok & med_ok
+        if int(np.sum(valid_ibi)) < 4:
+            return _invalid("INSUFFICIENT_VALID_IBI")
+
+        t_ibi = t_a1[1:]
+        v_idx = np.where(valid_ibi)[0]
+        if len(v_idx) < len(dt_raw):
+            pchip = PchipInterpolator(t_ibi[v_idx], dt_raw[v_idx], extrapolate=False)
+            dt_clean = pchip(t_ibi)
+            nan_mask = ~np.isfinite(dt_clean)
+            if np.any(nan_mask):
+                dt_clean[nan_mask] = np.interp(t_ibi[nan_mask], t_ibi[v_idx], dt_raw[v_idx])
+        else:
+            dt_clean = dt_raw.copy()
+        dt_clean = np.clip(dt_clean, 0.30, 1.50)
+        rifv = 1.0 / dt_clean
+        hr_hz = 1.0 / float(np.median(dt_raw[valid_ibi]))
+
+        # 2. RPWV (50% systolic pulse width) on template-validated beats
+        rpwv_vals = []
+        rpwv_t = []
+        for i, b in enumerate(fids.beats):
+            if valid_beats[i]:
+                w50 = _pulse_width_50(bp_sig, b.onset_idx, b.systolic_peak_idx, b.offset_idx, fs_val)
+                rpwv_vals.append(w50)
+                rpwv_t.append(t_a1[i])
+
+        # 3. Amplitude RIVs from resp_sig (`0.08–8.0 Hz` when raw input)
+        v_peaks = peaks[valid_beats]
+        v_troughs = troughs[valid_beats]
+        t_valid = t_a1[valid_beats]
+        riav = np.maximum(resp_sig[v_peaks] - resp_sig[v_troughs], 1e-6)
+        riiv = 0.5 * (resp_sig[v_peaks] + resp_sig[v_troughs])
+        rissdv = np.abs(np.diff(resp_sig[v_peaks]))
+        t_rissdv = t_valid[1:]
+
+        channels: List[Tuple[str, np.ndarray, np.ndarray]] = [
+            ("RIFV", rifv, t_ibi),
+            ("RPWV", np.asarray(rpwv_vals, dtype=np.float64), np.asarray(rpwv_t, dtype=np.float64)),
+            ("RIAV", riav, t_valid),
+            ("RIIV", riiv, t_valid),
             ("RISSDV", rissdv, t_rissdv),
         ]
 
-        # 5. Cubic Spline Resampling & Spectral Analysis
-        spectra = []
-        freqs_band = None
-        actual_duration = len(buffer) / fs_val
+        # Resample RIV channels once onto 4 Hz grid
+        resampled_channels: List[Tuple[str, np.ndarray]] = []
+        for name, vals, t_s in channels:
+            if float(self.profile.rr_weights.get(name, 0.0)) <= 0.0:
+                continue
+            resamp, _ = self.resample_4hz(vals, t_s)
+            if len(resamp) >= 24:
+                resampled_channels.append((name, resamp))
 
-        for name, vals, t_s in series:
-            resamp = self.resample_4hz(vals, t_s, duration_sec=actual_duration)
-            resamp = resamp - np.mean(resamp)
-            win = resamp * np.hanning(len(resamp))
-            fft_mag = np.abs(np.fft.rfft(win, n=self.n_fft))
-            freqs = np.fft.rfftfreq(self.n_fft, d=1.0 / self.resample_fs)
+        if not resampled_channels:
+            return _invalid("NO_VALID_RIV_CHANNELS")
 
-            band = (freqs >= self.resp_band[0] - 0.005) & (freqs <= self.resp_band[1] + 0.008)
-            if freqs_band is None:
-                freqs_band = freqs[band]
-            spectra.append(fft_mag[band])
+        # RSA Nyquist guard: f_resp < HR / 2
+        f_low_default, f_high_default = self.profile.resp_band_hz
+        f_high = min(f_high_default, max(f_low_default + 0.05, 0.5 * hr_hz - 0.01))
 
-        # Cross-spectral prior to suppress isolated vasomotor Mayer waves
-        norm_specs = [s / (np.sum(s) + 1e-12) for s in spectra]
-        cross_spec = np.sum(norm_specs, axis=0)
+        primary = self._evaluate_band(
+            resampled_channels, f_low=f_low_default, f_high=f_high, return_diagnostics=True
+        )
+        if primary is None:
+            return _invalid("NO_VALID_RIV_CHANNELS")
+        dsp_rr, dsp_conf, _, dsp_diag = primary
 
-        # Apply continuity tracking prior if previous_rr exists
-        if self.previous_rr is not None:
-            f_prev = self.previous_rr / 60.0
-            weight = 1.0 + 1.5 * np.exp(-0.5 * ((freqs_band - f_prev) / (6.0 / 60.0)) ** 2)
-            cross_spec = cross_spec * weight
+        ext_low = float(self.profile.resp_high_pnr_lowcut_hz)
+        if ext_low < f_low_default - 1e-6:
+            ext = self._evaluate_band(
+                resampled_channels, f_low=ext_low, f_high=f_high, return_diagnostics=True
+            )
+            if ext is not None:
+                ext_rr, ext_conf, ext_pnrs, ext_diag = ext
+                if ext_rr < f_low_default * 60.0 and dsp_rr <= (f_low_default + 0.025) * 60.0:
+                    ext_med_pnr = float(np.median(ext_pnrs)) if ext_pnrs else 0.0
+                    if ext_conf >= 0.60 and ext_med_pnr >= 6.0:
+                        dsp_rr, dsp_conf, dsp_diag = ext_rr, ext_conf, ext_diag
 
-        top_consensus_f = freqs_band[np.argmax(cross_spec)]
+        fused_rr = float(dsp_rr)
+        confidence = float(dsp_conf)
 
-        estimates = []
-        pnrs = []
-        for s in spectra:
-            pk_indices, _ = scipy.signal.find_peaks(s)
-            cand_indices = list(pk_indices)
-            arg_max_idx = int(np.argmax(s))
-            if arg_max_idx not in cand_indices:
-                cand_indices.append(arg_max_idx)
+        if (
+            self.enable_temporal_smoothing
+            and self.previous_rr is not None
+            and confidence >= self.ema_min_confidence
+        ):
+            fused_rr = float(
+                self.ema_alpha * fused_rr + (1.0 - self.ema_alpha) * self.previous_rr
+            )
 
-            cand_freqs = freqs_band[cand_indices]
-            # Select candidate closest to cross-spectral consensus
-            best_cand_idx = cand_indices[int(np.argmin(np.abs(cand_freqs - top_consensus_f)))]
-            pk_f = freqs_band[best_cand_idx]
-            pk_p = s[best_cand_idx] ** 2
-            noise_p = (np.sum(s**2) - pk_p) / max(1, len(s) - 1)
-            pnr = pk_p / max(1e-12, noise_p)
-            estimates.append(float(pk_f * 60.0))
-            pnrs.append(float(pnr))
+        has_core3 = all(k in dsp_diag["riv_estimates_bpm"] for k in ("RIAV", "RIIV", "RIFV"))
+        agree_sd = float(dsp_diag["core3_std_bpm"] if has_core3 else dsp_diag["riv_std_bpm"])
+        smart_fusion_accepted = bool(
+            dsp_diag["cluster_size"] >= self.smart_fusion_min_agree
+            and agree_sd <= self.smart_fusion_max_sd_bpm
+            and float(tpl_res.valid_ratio) >= self.smart_fusion_min_template_sqi
+        )
+        if not self.profile.is_agc_clamped:
+            sd_factor = float(np.exp(-0.5 * (agree_sd / max(self.smart_fusion_max_sd_bpm, 1e-6)) ** 2))
+            confidence = float(np.clip(0.50 * dsp_conf + 0.30 * sd_factor + 0.20 * float(tpl_res.valid_ratio), 0.0, 1.0))
 
-        # 6. Smart Consensus Fusion
-        fused_rr, confidence = self.smart_consensus_fuse(estimates, pnrs)
-        # Strictly clamp fused_rr to physiological band [6.0, 30.0] bpm
-        fused_rr = float(np.clip(fused_rr, self.resp_band[0] * 60.0, self.resp_band[1] * 60.0))
-
-        is_valid = True
         status = "VALID"
-        if confidence < 0.15:
+        is_valid = True
+        if self.enable_smart_fusion_gating and not smart_fusion_accepted:
+            is_valid = False
+            status = "LOW_SMART_FUSION_CONSENSUS"
+        elif self.min_confidence > 0.0 and confidence < self.min_confidence:
+            is_valid = False
+            status = "LOW_CONFIDENCE_GATED"
+        elif confidence < 0.05:
+            is_valid = False
             status = "LOW_CONFIDENCE"
-            if confidence < 0.05:
-                is_valid = False
+        elif confidence < 0.15:
+            status = "LOW_CONFIDENCE"
 
-        if is_valid:
+        if is_valid and self.enable_temporal_smoothing:
             self.previous_rr = fused_rr
 
-        elapsed = (time.perf_counter() - t0) * 1000.0
         return {
             "rr_bpm": round(fused_rr, 2),
             "confidence": round(confidence, 4),
             "is_valid": is_valid,
-            "latency_ms": round(elapsed, 2),
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "status": status,
+            "smart_fusion_accepted": smart_fusion_accepted,
+            "riv_estimates_bpm": dsp_diag["riv_estimates_bpm"],
+            "riv_pnrs": dsp_diag["riv_pnrs"],
+            "riv_std_bpm": dsp_diag["riv_std_bpm"],
+            "core3_std_bpm": dsp_diag["core3_std_bpm"],
+            "cluster_size": dsp_diag["cluster_size"],
+            "cluster_std_bpm": dsp_diag["cluster_std_bpm"],
+            "f_geo_bpm": dsp_diag["f_geo_bpm"],
+            "template_pass_ratio": round(float(tpl_res.valid_ratio), 4),
         }
+
+
+__all__ = ["RRMode", "RREstimator", "compute_burg_psd"]

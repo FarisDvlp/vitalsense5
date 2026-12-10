@@ -12,11 +12,7 @@ from fastapi import WebSocket
 import numpy as np
 
 from vitalsense5.algorithms.core.edge_pipeline import PPGEdgePipeline
-from vitalsense5.algorithms.core.morphology import detect_systolic_peaks
-from vitalsense5.algorithms.core.preprocessing import (
-    apply_bandpass_filter,
-    orient_ppg_polarity,
-)
+from vitalsense5.algorithms.core.preprocessing import estimate_fast_warmup_bpm
 from vitalsense5.backend.oximetry_bridge import OximetryWindowEstimator
 
 from .db import utc_now_iso
@@ -83,6 +79,12 @@ class ESP32DeviceProcessor:
         self._battery_pct = 95
         self._latest_vitals: dict[str, Any] = {
             "prv_ms": None,
+            "prv_mean_ms": None,
+            "prv_sdnn_ms": None,
+            "prv_pnn50_pct": None,
+            "prv_lf_ms2": None,
+            "prv_hf_ms2": None,
+            "prv_lf_hf_ratio": None,
             "rr_brpm": None,
             "pi_percent": None,
             "spo2_percent": None,
@@ -93,30 +95,7 @@ class ESP32DeviceProcessor:
 
     def _fast_warmup_bpm(self, ir_arr: np.ndarray) -> int | None:
         try:
-            if float(np.std(ir_arr)) < 1e-6:
-                return None
-            filt = apply_bandpass_filter(
-                ir_arr, lowcut=0.5, highcut=8.0, fs=self._fs, order=4
-            )
-            _, oriented_filt, _ = orient_ppg_polarity(
-                ir_arr, filtered_signal=filt, fs=self._fs
-            )
-            std_f = float(np.std(oriented_filt))
-            if std_f < 1e-8:
-                return None
-            norm_f = (oriented_filt - float(np.mean(oriented_filt))) / std_f
-            peaks = detect_systolic_peaks(norm_f, fs=self._fs, min_distance_sec=0.25)
-            if len(peaks) < 3:
-                return None
-            ppi_ms = np.diff(peaks) * (1000.0 / self._fs)
-            valid_ppi = ppi_ms[(ppi_ms >= 250.0) & (ppi_ms <= 2000.0)]
-            if len(valid_ppi) < 2:
-                return None
-            med_ppi = float(np.median(valid_ppi))
-            if med_ppi <= 0.0 or not math.isfinite(med_ppi):
-                return None
-            bpm = int(round(60000.0 / med_ppi))
-            return bpm if 30 <= bpm <= 220 else None
+            return estimate_fast_warmup_bpm(ir_arr, fs=self._fs)
         except Exception:
             return None
 
@@ -155,11 +134,22 @@ class ESP32DeviceProcessor:
         prv_d = res.get("prv", {})
         bp_d = res.get("bp", {})
 
-        prv_ms = (
-            round(float(prv_d["rmssd"]), 1)
-            if prv_d.get("is_valid") and math.isfinite(float(prv_d.get("rmssd", 0.0)))
-            else None
-        )
+        def _prv_float(key: str, digits: int = 1) -> float | None:
+            if not prv_d.get("is_valid"):
+                return None
+            raw_v = prv_d.get(key)
+            if raw_v is None:
+                return None
+            val = float(raw_v)
+            return round(val, digits) if math.isfinite(val) else None
+
+        prv_ms = _prv_float("rmssd", 1)
+        prv_mean_ms = _prv_float("mean_ppi", 1)
+        prv_sdnn_ms = _prv_float("sdppi", 1)
+        prv_pnn50_pct = _prv_float("pppi50", 1)
+        prv_lf_ms2 = _prv_float("lf", 1)
+        prv_hf_ms2 = _prv_float("hf", 1)
+        prv_lf_hf_ratio = _prv_float("lf_hf_ratio", 2)
         rr_brpm = (
             round(float(rr_d["rr_bpm"]), 1)
             if rr_d.get("is_valid") and math.isfinite(float(rr_d.get("rr_bpm", 0.0)))
@@ -185,6 +175,12 @@ class ESP32DeviceProcessor:
         with self._lock:
             self._latest_vitals = {
                 "prv_ms": prv_ms,
+                "prv_mean_ms": prv_mean_ms,
+                "prv_sdnn_ms": prv_sdnn_ms,
+                "prv_pnn50_pct": prv_pnn50_pct,
+                "prv_lf_ms2": prv_lf_ms2,
+                "prv_hf_ms2": prv_hf_ms2,
+                "prv_lf_hf_ratio": prv_lf_hf_ratio,
                 "rr_brpm": rr_brpm,
                 "pi_percent": pi_pct,
                 "spo2_percent": spo2_pct,
@@ -210,6 +206,7 @@ class ESP32DeviceProcessor:
             self._red_buffer.clear()
             self._ts_buffer.clear()
             self._normalizer.reset()
+            self._pipeline.reset()
             self._latest_vitals = {k: None for k in self._latest_vitals}
             return None
 

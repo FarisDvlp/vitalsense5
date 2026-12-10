@@ -1,7 +1,18 @@
-"""
-Blood Pressure estimation package using morphological feature extraction and decision tree regression.
-"""
-from .bp_estimator import BPEstimator
-from .bp_feature_extraction import extract_features_from_window, FEATURE_NAMES
+"""Blood Pressure (BP) Deployment Package."""
 
-__all__ = ["BPEstimator", "extract_features_from_window", "FEATURE_NAMES"]
+from .bp_deploy_estimator import BPDeployEstimator, BPEstimator
+from .bp_feature_extraction import (
+    FEATURE_NAMES,
+    FEATURE_NAMES_107,
+    extract_107_features_from_window,
+    extract_features_from_window,
+)
+
+__all__ = [
+    "BPDeployEstimator",
+    "BPEstimator",
+    "FEATURE_NAMES",
+    "FEATURE_NAMES_107",
+    "extract_107_features_from_window",
+    "extract_features_from_window",
+]

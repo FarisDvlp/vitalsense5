@@ -1842,6 +1842,9 @@ class SettingsCoordinator(QObject):
         self._window.main_screen.ppg_canvas.set_sweep_window(sweep_s)
         self._window.main_screen.ppg_canvas.set_show_grid(show_grid)
         self._window.main_screen.ppg_canvas.set_gain_mode(gain_mode)
+        self._window.main_screen.set_prv_output(
+            str(self._safe_get("display.prv_output", "RMSSD (ms)"))
+        )
 
         brightness = int(round(float(self._safe_get("display.brightness_pct", 100))))
         self._apply_brightness(brightness, show_toast=False)
@@ -1896,6 +1899,7 @@ class SettingsCoordinator(QObject):
                     ppg_channel=str(self._safe_get("pipeline.ppg_channel", "Filtered IR")),
                     sqi_gate_enabled=bool(self._safe_get("pipeline.sqi_gate_enabled", True)),
                     heartbeat_timeout_s=float(self._safe_get("pipeline.heartbeat_timeout_s", 2.0)),
+                    bp_algorithm=str(self._safe_get("pipeline.bp_algorithm", "blend")),
                 )
             except Exception:
                 pass
@@ -1964,6 +1968,10 @@ class SettingsCoordinator(QObject):
             self._window.main_screen.ppg_canvas.set_gain_mode(str(value))
             return
 
+        if key == "display.prv_output":
+            self._window.main_screen.set_prv_output(str(value))
+            return
+
         if key == "cloud_sync_enabled":
             self._window.reconfigure_cloud_sync(enabled=bool(value))
             return
@@ -2020,6 +2028,7 @@ class SettingsCoordinator(QObject):
             "pipeline.ppg_channel",
             "pipeline.sqi_gate_enabled",
             "pipeline.heartbeat_timeout_s",
+            "pipeline.bp_algorithm",
         ):
             self.apply_to_active_vital_port()
             return

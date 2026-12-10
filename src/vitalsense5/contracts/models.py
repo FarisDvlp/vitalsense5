@@ -70,11 +70,28 @@ class Gender(Enum):
     FEMALE = "Female"
 
 
+PRV_OUTPUT_OPTIONS: tuple[str, ...] = (
+    "Mean (ms)",
+    "SDNN (ms)",
+    "RMSSD (ms)",
+    "pNN50 (%)",
+    "LF Power (ms^2)",
+    "HF Power (ms^2)",
+    "LF/HF Ratio",
+)
+
+
 @dataclass(frozen=True)
 class VitalSnapshot:
     """Latest vital sign measurements and per-parameter alarm states."""
 
     prv_rmssd_ms: float | None = None
+    prv_mean_ms: float | None = None
+    prv_sdnn_ms: float | None = None
+    prv_pnn50_pct: float | None = None
+    prv_lf_ms2: float | None = None
+    prv_hf_ms2: float | None = None
+    prv_lf_hf_ratio: float | None = None
     rr_brpm: float | None = None
     pi_percent: float | None = None
     spo2_percent: float | None = None
@@ -367,6 +384,12 @@ class SavedMeasurementRecord:
     operator_user_id: str | None = None
     record_type: str = "manual_save"
     prv_ms: float | None = None
+    prv_mean_ms: float | None = None
+    prv_sdnn_ms: float | None = None
+    prv_pnn50_pct: float | None = None
+    prv_lf_ms2: float | None = None
+    prv_hf_ms2: float | None = None
+    prv_lf_hf_ratio: float | None = None
     rr_brpm: float | None = None
     pi_percent: float | None = None
     spo2_percent: float | None = None
@@ -413,6 +436,7 @@ __all__ = [
     "DiagnosticsSnapshot",
     "Gender",
     "MeasurementSessionRecord",
+    "PRV_OUTPUT_OPTIONS",
     "PatientRecord",
     "SETTINGS_CATEGORIES",
     "SavedMeasurementRecord",

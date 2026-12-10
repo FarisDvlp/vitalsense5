@@ -1,6 +1,5 @@
-"""
-Respiratory Rate estimation package using PPG morphological variations and spectral fusion.
-"""
-from .rr_estimator import RREstimator
+"""Respiratory Rate (RR) Estimation Package."""
 
-__all__ = ["RREstimator"]
+from .rr_estimator import RRMode, RREstimator, compute_burg_psd
+
+__all__ = ["RRMode", "RREstimator", "compute_burg_psd"]

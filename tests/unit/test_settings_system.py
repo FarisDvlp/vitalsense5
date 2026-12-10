@@ -203,6 +203,11 @@ def test_serial_adapter_uart_tx_commands_ack_err_and_timeout() -> None:
 
 
 def test_serial_adapter_pipeline_knobs_and_sqi_gate_bypass() -> None:
+    store = InMemorySettingsStore()
+    bp_defn = store.get_definition("pipeline.bp_algorithm")
+    assert bp_defn.default == "blend"
+    assert tuple(bp_defn.options) == ("blend", "ridge", "xgboost")
+
     pipe_engine = PPGEdgePipeline(fs=200.0, use_pure_python=True)
     adapter = SerialVitalAdapter(pipeline=pipe_engine)
 
@@ -211,15 +216,17 @@ def test_serial_adapter_pipeline_knobs_and_sqi_gate_bypass() -> None:
         ppg_channel="IR (AC)",
         sqi_gate_enabled=False,
         heartbeat_timeout_s=4.5,
+        bp_algorithm="ridge",
     )
     assert adapter._inference_interval_s == 2.0  # noqa: SLF001
     assert adapter._ppg_channel == "IR (AC)"  # noqa: SLF001
     assert adapter._heartbeat_timeout_s == 4.5  # noqa: SLF001
     assert pipe_engine.sqi_gate_enabled is False
+    assert pipe_engine.bp_estimator.algorithm == "ridge"
 
     # Verify noisy signal is NOT rejected by SQI when sqi_gate_enabled=False
     rng = np.random.default_rng(42)
-    noisy = rng.normal(loc=50000.0, scale=2000.0, size=2000)
+    noisy = rng.normal(loc=50000.0, scale=2000.0, size=3000)
     res_bypassed = pipe_engine.process_window(noisy, fs=200.0)
     assert "SQI_REJECTED" not in res_bypassed["status"]
 
@@ -777,5 +784,53 @@ def test_settings_screen_mnemonic_escaping_and_untruncated_action_buttons(
                 )
                 checked_keys.add(defn.key)
         assert checked_keys == {d.key for d in action_defs}
+    finally:
+        win.close()
+
+
+def test_prv_output_setting_updates_main_screen_column(qapp: QApplication) -> None:
+    from vitalsense5.contracts import PRV_OUTPUT_OPTIONS, SettingScope, VitalSnapshot
+
+    store = InMemorySettingsStore()
+    defn = store.get_definition("display.prv_output")
+    assert defn.category == "user.waveform"
+    assert defn.scope == SettingScope.USER
+    assert defn.default == "RMSSD (ms)"
+    assert tuple(defn.options) == PRV_OUTPUT_OPTIONS
+    assert len(PRV_OUTPUT_OPTIONS) == 7
+
+    win = create_app(settings_store=store, dev_mode=False, kiosk=False, tick_ms=100)
+    try:
+        win.show()
+        QApplication.processEvents()
+        snap = VitalSnapshot(
+            prv_mean_ms=820.4,
+            prv_sdnn_ms=48.7,
+            prv_rmssd_ms=42.2,
+            prv_pnn50_pct=18.6,
+            prv_lf_ms2=310.2,
+            prv_hf_ms2=245.8,
+            prv_lf_hf_ratio=1.26,
+            rr_brpm=15.0,
+            pi_percent=2.5,
+            spo2_percent=98.0,
+            bp_sys_mmhg=120,
+            bp_dia_mmhg=80,
+            bpm=73,
+        )
+        win.main_screen.update_vitals(snap)
+        assert win.main_screen.vital_prv.lbl_sublabel.text() == "RMSSD"  # type: ignore[union-attr]
+        assert win.main_screen.vital_prv.lbl_value.text() == "42"
+
+        win.settings_coordinator.handle_setting_changed("display.prv_output", "pNN50 (%)")
+        assert win.main_screen.vital_prv.lbl_sublabel.text() == "pNN50"  # type: ignore[union-attr]
+        assert win.main_screen.vital_prv.lbl_unit.text() == "%"
+        assert win.main_screen.vital_prv.lbl_value.text() == "18.6"
+
+        win.settings_coordinator.handle_setting_changed("display.prv_output", "LF/HF Ratio")
+        assert win.main_screen.vital_prv.lbl_sublabel.text() == "LF/HF"  # type: ignore[union-attr]
+        assert win.main_screen.vital_prv.lbl_unit.text() == ""
+        assert not win.main_screen.vital_prv.lbl_unit.isVisible()
+        assert win.main_screen.vital_prv.lbl_value.text() == "1.26"
     finally:
         win.close()

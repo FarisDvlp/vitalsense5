@@ -117,6 +117,12 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         operator_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
         record_type TEXT NOT NULL CHECK (record_type IN ('manual_save', 'session_summary')),
         prv_ms REAL,
+        prv_mean_ms REAL,
+        prv_sdnn_ms REAL,
+        prv_pnn50_pct REAL,
+        prv_lf_ms2 REAL,
+        prv_hf_ms2 REAL,
+        prv_lf_hf_ratio REAL,
         rr_brpm REAL,
         pi_percent REAL,
         spo2_percent REAL,
@@ -201,8 +207,22 @@ class WebDatabase:
             self._conn.execute("PRAGMA synchronous=NORMAL;")
             for stmt in _SCHEMA_STATEMENTS:
                 self._conn.execute(stmt)
+            self._ensure_column("vital_measurements", "prv_mean_ms", "REAL")
+            self._ensure_column("vital_measurements", "prv_sdnn_ms", "REAL")
+            self._ensure_column("vital_measurements", "prv_pnn50_pct", "REAL")
+            self._ensure_column("vital_measurements", "prv_lf_ms2", "REAL")
+            self._ensure_column("vital_measurements", "prv_hf_ms2", "REAL")
+            self._ensure_column("vital_measurements", "prv_lf_hf_ratio", "REAL")
             self._seed_defaults()
             self._conn.commit()
+
+    def _ensure_column(self, table: str, column: str, col_def: str) -> None:
+        cols = {
+            str(row["name"])
+            for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        if column not in cols:
+            self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
 
     def _seed_defaults(self) -> None:
         now = utc_now_iso()
@@ -437,12 +457,19 @@ class WebDatabase:
                 """
                 INSERT INTO vital_measurements (
                     id, session_id, device_id, patient_id, operator_user_id,
-                    record_type, prv_ms, rr_brpm, pi_percent, spo2_percent,
+                    record_type, prv_ms, prv_mean_ms, prv_sdnn_ms, prv_pnn50_pct,
+                    prv_lf_ms2, prv_hf_ms2, prv_lf_hf_ratio, rr_brpm, pi_percent, spo2_percent,
                     sbp_mmhg, dbp_mmhg, bpm, sqi, waveform_json, notes,
                     recorded_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     prv_ms = excluded.prv_ms,
+                    prv_mean_ms = excluded.prv_mean_ms,
+                    prv_sdnn_ms = excluded.prv_sdnn_ms,
+                    prv_pnn50_pct = excluded.prv_pnn50_pct,
+                    prv_lf_ms2 = excluded.prv_lf_ms2,
+                    prv_hf_ms2 = excluded.prv_hf_ms2,
+                    prv_lf_hf_ratio = excluded.prv_lf_hf_ratio,
                     rr_brpm = excluded.rr_brpm,
                     pi_percent = excluded.pi_percent,
                     spo2_percent = excluded.spo2_percent,
@@ -465,6 +492,12 @@ class WebDatabase:
                     op_id,
                     record_type,
                     payload.get("prv_ms"),
+                    payload.get("prv_mean_ms"),
+                    payload.get("prv_sdnn_ms"),
+                    payload.get("prv_pnn50_pct"),
+                    payload.get("prv_lf_ms2"),
+                    payload.get("prv_hf_ms2"),
+                    payload.get("prv_lf_hf_ratio"),
                     payload.get("rr_brpm"),
                     payload.get("pi_percent"),
                     payload.get("spo2_percent"),

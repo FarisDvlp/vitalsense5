@@ -1689,8 +1689,55 @@ def test_touch_scroll_area_mouse_recovers_on_strict_ancestor_after_outside_relea
 
     vp = scroll.viewport()
     QTest.mousePress(vp, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(20, 200))
-    QTest.mouseMove(vp, QPoint(20, 130))
+    QTest.mouseMove(vp, Qt.MouseButton.LeftButton if False else QPoint(20, 130))
     QTest.mouseRelease(vp, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(20, 130))
     QApplication.processEvents()
     assert scroll.verticalScrollBar().value() > sb_before
     host.close()
+
+
+def test_prv_column_all_7_output_modes_and_alarm_gating(qapp: QApplication) -> None:
+    from vitalsense5.contracts import VitalSnapshot
+
+    prv = VitalColumnWidget(
+        vital_key="PRV",
+        title="PRV",
+        unit="ms",
+        accent_color=COLORS.ACCENT_PRV,
+        object_name="vital_prv_modes",
+        sublabel="RMSSD",
+        show_bpm=False,
+        width_px=178,
+        height_px=185,
+    )
+    prv.show()
+    snap = VitalSnapshot(
+        prv_mean_ms=812.6,
+        prv_sdnn_ms=54.3,
+        prv_rmssd_ms=20.4,  # critical low RMSSD (< 25 ms)
+        prv_pnn50_pct=12.4,
+        prv_lf_ms2=421.7,
+        prv_hf_ms2=198.2,
+        prv_lf_hf_ratio=2.13,
+        alarms={"PRV": AlarmLevel.CRITICAL},
+    )
+    prv.update_from_snapshot(snap)
+
+    expected = [
+        ("Mean (ms)", "MEAN", "ms", "813", AlarmLevel.NORMAL),
+        ("SDNN (ms)", "SDNN", "ms", "54", AlarmLevel.NORMAL),
+        ("RMSSD (ms)", "RMSSD", "ms", "20", AlarmLevel.CRITICAL),
+        ("pNN50 (%)", "pNN50", "%", "12.4", AlarmLevel.NORMAL),
+        ("LF Power (ms^2)", "LF", "ms\u00b2", "422", AlarmLevel.NORMAL),
+        ("HF Power (ms^2)", "HF", "ms\u00b2", "198", AlarmLevel.NORMAL),
+        ("LF/HF Ratio", "LF/HF", "", "2.13", AlarmLevel.NORMAL),
+    ]
+    for mode, sublabel, unit, val_txt, expected_alarm in expected:
+        prv.set_prv_output_mode(mode)
+        assert prv.lbl_sublabel is not None and prv.lbl_sublabel.text() == sublabel
+        assert prv.lbl_unit.text() == unit
+        assert prv.lbl_unit.isVisible() is bool(unit)
+        assert prv.lbl_value.text() == val_txt
+        assert prv._alarm == expected_alarm  # noqa: SLF001
+
+    prv.close()

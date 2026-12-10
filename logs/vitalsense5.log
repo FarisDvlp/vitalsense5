@@ -88,3 +88,21 @@ RuntimeError: start boom
 2026-12-10 12:00:54.190 [ERROR] MainThread vitalsense5.main: Serial port /dev/ttyUSB9 not found in hardware mode; starting SerialVitalAdapter in disconnected/reconnecting state (no mock fallback).
 2026-12-10 12:00:54.444 [WARNING] MainThread vitalsense5.screens.main_window: RTC/NTP clock check failed: System clock unsynced (1970-01-01) — verify RTC/NTP time
 2026-12-10 12:00:54.764 [WARNING] vitalsense5-uart-reader vitalsense5.backend.serial_vital_adapter: SerialVitalAdapter read error on /nonexistent/ttyAMA0: absent
+2026-12-10 13:50:48.873 [ERROR] MainThread vitalsense5.main: Serial port /dev/ttyAMA0 not found in hardware mode; starting SerialVitalAdapter in disconnected/reconnecting state (no mock fallback).
+2026-12-10 13:50:48.975 [WARNING] vitalsense5-uart-reader vitalsense5.backend.serial_vital_adapter: SerialVitalAdapter read error on /dev/ttyAMA0: could not open port '/dev/ttyAMA0': FileNotFoundError(2, 'The system cannot find the path specified.', None, 3)
+2026-12-10 13:51:16.352 [ERROR] MainThread vitalsense5.screens.main_window: Failed to start VitalDataPort: start boom
+Traceback (most recent call last):
+  File "D:\Kuliah\TA\Raspberry Pi 5\VitalSense5\src\vitalsense5\screens\main_window.py", line 281, in __init__
+    self._vital_port.start()
+    ~~~~~~~~~~~~~~~~~~~~~~^^
+  File "D:\Kuliah\TA\Raspberry Pi 5\VitalSense5\tests\e2e\test_tier5_adversarial.py", line 331, in start
+    raise RuntimeError("start boom")
+RuntimeError: start boom
+2026-12-10 13:51:19.994 [WARNING] MainThread vitalsense5.adapters.settings_store: Corrupt settings file at C:\Users\Axioo Pongo\AppData\Local\Temp\pytest-of-Axioo Pongo\pytest-232\test_json_settings_store_atomi0\settings.json (Expecting property name enclosed in double quotes: line 1 column 2 (char 1)); backing up to .corrupt and resetting to defaults.
+2026-12-10 13:51:20.931 [ERROR] MainThread vitalsense5.main: Serial port /nonexistent/ttyAMA0_missing not found in hardware mode; starting SerialVitalAdapter in disconnected/reconnecting state (no mock fallback).
+2026-12-10 13:51:23.870 [WARNING] vitalsense5-uart-reader vitalsense5.backend.serial_vital_adapter: SerialVitalAdapter read error on /nonexistent/ttyAMA0: Port absent
+2026-12-10 13:51:24.371 [WARNING] vitalsense5-uart-reader vitalsense5.backend.serial_vital_adapter: SerialVitalAdapter read error on /nonexistent/ttyAMA0: Port absent
+2026-12-10 13:51:25.089 [CRITICAL] MainThread vitalsense5.screens.main_window: Critical battery threshold reached; flushing recording and powering off.
+2026-12-10 13:51:25.416 [ERROR] MainThread vitalsense5.main: Serial port /dev/ttyUSB9 not found in hardware mode; starting SerialVitalAdapter in disconnected/reconnecting state (no mock fallback).
+2026-12-10 13:51:25.584 [WARNING] MainThread vitalsense5.screens.main_window: RTC/NTP clock check failed: System clock unsynced (1970-01-01) — verify RTC/NTP time
+2026-12-10 13:51:25.705 [WARNING] vitalsense5-uart-reader vitalsense5.backend.serial_vital_adapter: SerialVitalAdapter read error on /nonexistent/ttyAMA0: absent

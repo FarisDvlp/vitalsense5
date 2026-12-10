@@ -462,33 +462,50 @@ def test_5_2_o1_sliding_window_max_matches_naive() -> None:
 def test_5_4_edge_pipeline_deduplicates_filtfilt_and_peak_detection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from vitalsense5.algorithms.core import sqi
+
     filt_calls = 0
-    peak_calls = 0
+    fiducial_calls = 0
+    template_sqi_calls = 0
     orig_filt = preprocessing.apply_bandpass_filter
-    orig_peaks = morphology.detect_systolic_peaks
+    orig_fids = morphology.extract_all_fiducials
+    orig_tpl = sqi.compute_beat_template_sqi
 
     def _spy_filt(*args: Any, **kwargs: Any) -> np.ndarray:
         nonlocal filt_calls
         filt_calls += 1
         return orig_filt(*args, **kwargs)
 
-    def _spy_peaks(*args: Any, **kwargs: Any) -> np.ndarray:
-        nonlocal peak_calls
-        peak_calls += 1
-        return orig_peaks(*args, **kwargs)
+    def _spy_fids(*args: Any, **kwargs: Any) -> Any:
+        nonlocal fiducial_calls
+        fiducial_calls += 1
+        return orig_fids(*args, **kwargs)
+
+    def _spy_tpl(*args: Any, **kwargs: Any) -> Any:
+        nonlocal template_sqi_calls
+        template_sqi_calls += 1
+        return orig_tpl(*args, **kwargs)
 
     monkeypatch.setattr("vitalsense5.algorithms.core.edge_pipeline.apply_bandpass_filter", _spy_filt)
     monkeypatch.setattr("vitalsense5.algorithms.core.preprocessing.apply_bandpass_filter", _spy_filt)
-    monkeypatch.setattr("vitalsense5.algorithms.core.edge_pipeline.detect_systolic_peaks", _spy_peaks)
-    monkeypatch.setattr("vitalsense5.algorithms.core.morphology.detect_systolic_peaks", _spy_peaks)
-    monkeypatch.setattr("vitalsense5.algorithms.respiratory_rate.rr_estimator.detect_systolic_peaks", _spy_peaks)
-    monkeypatch.setattr("vitalsense5.algorithms.HRV.prv_estimator.detect_systolic_peaks", _spy_peaks)
+    monkeypatch.setattr("vitalsense5.algorithms.core.edge_pipeline.extract_all_fiducials", _spy_fids)
+    monkeypatch.setattr("vitalsense5.algorithms.core.morphology.extract_all_fiducials", _spy_fids)
+    monkeypatch.setattr("vitalsense5.algorithms.respiratory_rate.rr_estimator.extract_all_fiducials", _spy_fids)
+    monkeypatch.setattr("vitalsense5.algorithms.prv.prv_estimator.extract_all_fiducials", _spy_fids)
+    monkeypatch.setattr("vitalsense5.algorithms.blood_pressure.bp_feature_extraction.extract_all_fiducials", _spy_fids)
+    monkeypatch.setattr("vitalsense5.algorithms.core.edge_pipeline.compute_beat_template_sqi", _spy_tpl)
+    monkeypatch.setattr("vitalsense5.algorithms.core.sqi.compute_beat_template_sqi", _spy_tpl)
+    monkeypatch.setattr("vitalsense5.algorithms.respiratory_rate.rr_estimator.compute_beat_template_sqi", _spy_tpl)
+    monkeypatch.setattr("vitalsense5.algorithms.prv.prv_estimator.compute_beat_template_sqi", _spy_tpl)
+    monkeypatch.setattr("vitalsense5.algorithms.blood_pressure.bp_feature_extraction.compute_beat_template_sqi", _spy_tpl)
 
     pipeline = PPGEdgePipeline(fs=200.0, use_pure_python=True)
     res = pipeline.process_window(_synthetic_ppg(60.0, 200.0), fs=200.0)
     assert res["is_valid"] is True
-    assert filt_calls == 1
-    assert peak_calls == 1
+    # 2 bandpass calls max: once for 0.5-8.0 Hz and once for 0.08-8.0 Hz (zero duplicates)
+    assert filt_calls <= 2
+    assert fiducial_calls == 1
+    assert template_sqi_calls == 1
 
 
 def test_4_2_1_rolling_window_packet_drops_persist_until_rotated_out() -> None:

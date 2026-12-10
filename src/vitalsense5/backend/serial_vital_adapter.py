@@ -16,11 +16,7 @@ import numpy as np
 from scipy.signal import butter
 
 from vitalsense5.algorithms.core.edge_pipeline import PPGEdgePipeline
-from vitalsense5.algorithms.core.morphology import detect_systolic_peaks
-from vitalsense5.algorithms.core.preprocessing import (
-    apply_bandpass_filter,
-    orient_ppg_polarity,
-)
+from vitalsense5.algorithms.core.preprocessing import estimate_fast_warmup_bpm
 from vitalsense5.contracts import (
     AlarmLevel,
     AlarmThresholds,
@@ -408,6 +404,7 @@ class SerialVitalAdapter:
                     self._ir_buffer.clear()
                     self._red_buffer.clear()
                     self._ts_buffer.clear()
+                    self._pipeline.reset()
                     self._latest_vitals = self._empty_vitals()
                 if conn is not None:
                     try:
@@ -514,30 +511,8 @@ class SerialVitalAdapter:
         spo2_percent: float | None = None,
     ) -> None:
         """Compute fast HR (BPM) and 10s PI/SpO2 during the 5s..60s warm-up window."""
-        bpm: int | None = None
         try:
-            if float(np.std(ir_short)) >= 1e-6:
-                filt = apply_bandpass_filter(
-                    ir_short, lowcut=0.5, highcut=8.0, fs=self._sample_rate_hz, order=4
-                )
-                _, oriented_filt, _ = orient_ppg_polarity(
-                    ir_short, filtered_signal=filt, fs=self._sample_rate_hz
-                )
-                std_f = float(np.std(oriented_filt))
-                if std_f >= 1e-8:
-                    norm_f = (oriented_filt - float(np.mean(oriented_filt))) / std_f
-                    peaks = detect_systolic_peaks(
-                        norm_f, fs=self._sample_rate_hz, min_distance_sec=0.25
-                    )
-                    if len(peaks) >= 3:
-                        ppi_ms = np.diff(peaks) * (1000.0 / self._sample_rate_hz)
-                        valid_ppi = ppi_ms[(ppi_ms >= 250.0) & (ppi_ms <= 2000.0)]
-                        if len(valid_ppi) >= 2:
-                            med_ppi = float(np.median(valid_ppi))
-                            if med_ppi > 0.0 and math.isfinite(med_ppi):
-                                cand = int(round(60000.0 / med_ppi))
-                                if 30 <= cand <= 220:
-                                    bpm = cand
+            bpm = estimate_fast_warmup_bpm(ir_short, fs=self._sample_rate_hz)
         except Exception:
             bpm = None
 
@@ -560,6 +535,12 @@ class SerialVitalAdapter:
             )
             self._latest_vitals = VitalSnapshot(
                 prv_rmssd_ms=prev.prv_rmssd_ms,
+                prv_mean_ms=prev.prv_mean_ms,
+                prv_sdnn_ms=prev.prv_sdnn_ms,
+                prv_pnn50_pct=prev.prv_pnn50_pct,
+                prv_lf_ms2=prev.prv_lf_ms2,
+                prv_hf_ms2=prev.prv_hf_ms2,
+                prv_lf_hf_ratio=prev.prv_lf_hf_ratio,
                 rr_brpm=prev.rr_brpm,
                 pi_percent=pi_percent,
                 spo2_percent=spo2_percent,
@@ -609,11 +590,22 @@ class SerialVitalAdapter:
             prv_dict = result.get("prv", {})
             bp_dict = result.get("bp", {})
 
-            prv_rmssd = (
-                round(float(prv_dict["rmssd"]), 1)
-                if prv_dict.get("is_valid") and math.isfinite(float(prv_dict.get("rmssd", 0.0)))
-                else None
-            )
+            def _prv_float(key: str, digits: int = 1) -> float | None:
+                if not prv_dict.get("is_valid"):
+                    return None
+                raw_v = prv_dict.get(key)
+                if raw_v is None:
+                    return None
+                val = float(raw_v)
+                return round(val, digits) if math.isfinite(val) else None
+
+            prv_rmssd = _prv_float("rmssd", 1)
+            prv_mean = _prv_float("mean_ppi", 1)
+            prv_sdnn = _prv_float("sdppi", 1)
+            prv_pnn50 = _prv_float("pppi50", 1)
+            prv_lf = _prv_float("lf", 1)
+            prv_hf = _prv_float("hf", 1)
+            prv_lf_hf = _prv_float("lf_hf_ratio", 2)
             rr_brpm = (
                 round(float(rr_dict["rr_bpm"]), 1)
                 if rr_dict.get("is_valid") and math.isfinite(float(rr_dict.get("rr_bpm", 0.0)))
@@ -652,6 +644,12 @@ class SerialVitalAdapter:
             )
             self._latest_vitals = VitalSnapshot(
                 prv_rmssd_ms=prv_rmssd,
+                prv_mean_ms=prv_mean,
+                prv_sdnn_ms=prv_sdnn,
+                prv_pnn50_pct=prv_pnn50,
+                prv_lf_ms2=prv_lf,
+                prv_hf_ms2=prv_hf,
+                prv_lf_hf_ratio=prv_lf_hf,
                 rr_brpm=rr_brpm,
                 pi_percent=pi_percent,
                 spo2_percent=spo2_percent,
@@ -868,6 +866,7 @@ class SerialVitalAdapter:
         self._ir_normalizer.reset()
         self._filtered_ir_normalizer.reset()
         self._drop_events.clear()
+        self._pipeline.reset()
         self._latest_vitals = self._empty_vitals()
 
     def _is_heartbeat_timed_out_locked(self) -> bool:
@@ -1084,6 +1083,10 @@ class SerialVitalAdapter:
         with self._lock:
             self._pipeline.sqi_gate_enabled = bool(enabled)
 
+    def set_bp_algorithm(self, algorithm: str) -> None:
+        with self._lock:
+            self._pipeline.set_bp_algorithm(algorithm)
+
     def set_heartbeat_timeout(self, timeout_s: float) -> None:
         with self._lock:
             self._heartbeat_timeout_s = max(0.5, min(30.0, float(timeout_s)))
@@ -1095,6 +1098,7 @@ class SerialVitalAdapter:
         ppg_channel: str | None = None,
         sqi_gate_enabled: bool | None = None,
         heartbeat_timeout_s: float | None = None,
+        bp_algorithm: str | None = None,
     ) -> None:
         if inference_interval_s is not None:
             self.set_inference_interval(inference_interval_s)
@@ -1104,6 +1108,8 @@ class SerialVitalAdapter:
             self.set_sqi_gate_enabled(sqi_gate_enabled)
         if heartbeat_timeout_s is not None:
             self.set_heartbeat_timeout(heartbeat_timeout_s)
+        if bp_algorithm is not None:
+            self.set_bp_algorithm(bp_algorithm)
 
     def set_alarm_thresholds(self, thresholds: AlarmThresholds) -> None:
         with self._lock:

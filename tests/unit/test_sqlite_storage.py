@@ -291,3 +291,95 @@ def test_sqlite_session_full_lifecycle_and_outbox(tmp_path: Path) -> None:
         assert {"patient", "measurement_session", "vital_measurement"} <= entity_types
     finally:
         db.flush_and_close()
+
+
+def test_sqlite_persists_all_7_prv_metrics_and_migrates_legacy_schema(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "legacy_vitals.db"
+    # Create a legacy vital_measurements table without the 6 new PRV columns
+    legacy_conn = sqlite3.connect(str(db_path))
+    legacy_conn.executescript(
+        """
+        CREATE TABLE users (id TEXT PRIMARY KEY, username TEXT UNIQUE, password_hash TEXT, full_name TEXT, role TEXT, is_active INTEGER, created_at TEXT, updated_at TEXT);
+        CREATE TABLE auth_sessions (id TEXT PRIMARY KEY, user_id TEXT, device_id TEXT, is_persistent INTEGER, is_active INTEGER, created_at TEXT, last_seen_at TEXT, signed_out_at TEXT);
+        CREATE TABLE patients (id TEXT PRIMARY KEY, name TEXT, age INTEGER, height_cm INTEGER, weight_kg INTEGER, gender TEXT, created_by_user_id TEXT, sync_status TEXT DEFAULT 'pending', created_at TEXT, updated_at TEXT);
+        CREATE TABLE measurement_sessions (id TEXT PRIMARY KEY, device_id TEXT, patient_id TEXT, operator_user_id TEXT, status TEXT, started_at TEXT, finished_at TEXT, notes TEXT DEFAULT '', sync_status TEXT DEFAULT 'pending', updated_at TEXT);
+        CREATE TABLE vital_measurements (
+            id TEXT PRIMARY KEY, session_id TEXT, device_id TEXT, patient_id TEXT,
+            operator_user_id TEXT, record_type TEXT, prv_ms REAL, rr_brpm REAL,
+            pi_percent REAL, spo2_percent REAL, sbp_mmhg INTEGER, dbp_mmhg INTEGER,
+            bpm INTEGER, sqi REAL, waveform_json TEXT, notes TEXT DEFAULT '',
+            recorded_at TEXT, sync_status TEXT DEFAULT 'pending', updated_at TEXT
+        );
+        CREATE TABLE sync_outbox (id TEXT PRIMARY KEY, entity_type TEXT, entity_id TEXT, operation TEXT, payload_json TEXT, status TEXT DEFAULT 'pending', retry_count INTEGER DEFAULT 0, last_error TEXT, created_at TEXT, updated_at TEXT);
+        """
+    )
+    legacy_conn.commit()
+    legacy_conn.close()
+
+    db = SQLiteDatabase(db_path)
+    try:
+        cols = {str(r["name"]) for r in db.query_all("PRAGMA table_info(vital_measurements)")}
+        assert {
+            "prv_ms",
+            "prv_mean_ms",
+            "prv_sdnn_ms",
+            "prv_pnn50_pct",
+            "prv_lf_ms2",
+            "prv_hf_ms2",
+            "prv_lf_hf_ratio",
+        } <= cols
+
+        pat_store = SQLitePatientStore(db)
+        pat = pat_store.create_patient("Dewi", 34, 162, 58, gender=Gender.FEMALE)
+        handler = SQLiteSessionCommandHandler(db, device_id="rpi5-prv", patient_store=pat_store)
+        s = handler.start_session(pat.patient_id, None)
+        handler.save_snapshot(
+            VitalSnapshot(
+                prv_rmssd_ms=40.0,
+                prv_mean_ms=800.0,
+                prv_sdnn_ms=50.0,
+                prv_pnn50_pct=16.0,
+                prv_lf_ms2=300.0,
+                prv_hf_ms2=200.0,
+                prv_lf_hf_ratio=1.5,
+                rr_brpm=15.0,
+                bp_sys_mmhg=118,
+                bp_dia_mmhg=76,
+                bpm=75,
+            )
+        )
+        handler.save_snapshot(
+            VitalSnapshot(
+                prv_rmssd_ms=50.0,
+                prv_mean_ms=820.0,
+                prv_sdnn_ms=60.0,
+                prv_pnn50_pct=20.0,
+                prv_lf_ms2=400.0,
+                prv_hf_ms2=250.0,
+                prv_lf_hf_ratio=1.6,
+                rr_brpm=17.0,
+                bp_sys_mmhg=122,
+                bp_dia_mmhg=80,
+                bpm=73,
+            )
+        )
+        ok_fin, _ = handler.finish_session()
+        assert ok_fin is True
+
+        meas = handler.list_measurements(s.id)
+        manual = [m for m in meas if m.record_type == "manual_save"]
+        summary = [m for m in meas if m.record_type == "session_summary"][0]
+        assert len(manual) == 2
+        assert manual[0].prv_mean_ms == pytest.approx(800.0)
+        assert manual[0].prv_lf_hf_ratio == pytest.approx(1.5)
+        assert summary.prv_ms == pytest.approx(45.0)
+        assert summary.prv_mean_ms == pytest.approx(810.0)
+        assert summary.prv_sdnn_ms == pytest.approx(55.0)
+        assert summary.prv_pnn50_pct == pytest.approx(18.0)
+        assert summary.prv_lf_ms2 == pytest.approx(350.0)
+        assert summary.prv_hf_ms2 == pytest.approx(225.0)
+        assert summary.prv_lf_hf_ratio == pytest.approx(1.55)
+    finally:
+        db.flush_and_close()

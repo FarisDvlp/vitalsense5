@@ -38,7 +38,14 @@ def _row_to_session(row: sqlite3.Row) -> MeasurementSessionRecord:
     )
 
 
+def _opt_float(row: sqlite3.Row, keys: set[str], key: str) -> float | None:
+    if key not in keys or row[key] is None:
+        return None
+    return float(row[key])
+
+
 def _row_to_measurement(row: sqlite3.Row) -> SavedMeasurementRecord:
+    keys = set(row.keys())
     return SavedMeasurementRecord(
         id=str(row["id"]),
         session_id=str(row["session_id"]),
@@ -48,7 +55,13 @@ def _row_to_measurement(row: sqlite3.Row) -> SavedMeasurementRecord:
             str(row["operator_user_id"]) if row["operator_user_id"] is not None else None
         ),
         record_type=str(row["record_type"]),
-        prv_ms=float(row["prv_ms"]) if row["prv_ms"] is not None else None,
+        prv_ms=_opt_float(row, keys, "prv_ms"),
+        prv_mean_ms=_opt_float(row, keys, "prv_mean_ms"),
+        prv_sdnn_ms=_opt_float(row, keys, "prv_sdnn_ms"),
+        prv_pnn50_pct=_opt_float(row, keys, "prv_pnn50_pct"),
+        prv_lf_ms2=_opt_float(row, keys, "prv_lf_ms2"),
+        prv_hf_ms2=_opt_float(row, keys, "prv_hf_ms2"),
+        prv_lf_hf_ratio=_opt_float(row, keys, "prv_lf_hf_ratio"),
         rr_brpm=float(row["rr_brpm"]) if row["rr_brpm"] is not None else None,
         pi_percent=float(row["pi_percent"]) if row["pi_percent"] is not None else None,
         spo2_percent=float(row["spo2_percent"]) if row["spo2_percent"] is not None else None,
@@ -57,7 +70,7 @@ def _row_to_measurement(row: sqlite3.Row) -> SavedMeasurementRecord:
         bpm=int(row["bpm"]) if row["bpm"] is not None else None,
         sqi=float(row["sqi"]) if row["sqi"] is not None else None,
         waveform_json=str(row["waveform_json"]) if row["waveform_json"] is not None else None,
-        notes=str(row["notes"]) if "notes" in row.keys() and row["notes"] is not None else "",
+        notes=str(row["notes"]) if "notes" in keys and row["notes"] is not None else "",
         recorded_at=str(row["recorded_at"]),
         sync_status=str(row["sync_status"]),
         updated_at=str(row["updated_at"]),
@@ -87,6 +100,12 @@ def _measurement_payload(rec: SavedMeasurementRecord) -> dict[str, Any]:
         "operator_user_id": rec.operator_user_id,
         "record_type": rec.record_type,
         "prv_ms": rec.prv_ms,
+        "prv_mean_ms": rec.prv_mean_ms,
+        "prv_sdnn_ms": rec.prv_sdnn_ms,
+        "prv_pnn50_pct": rec.prv_pnn50_pct,
+        "prv_lf_ms2": rec.prv_lf_ms2,
+        "prv_hf_ms2": rec.prv_hf_ms2,
+        "prv_lf_hf_ratio": rec.prv_lf_hf_ratio,
         "rr_brpm": rec.rr_brpm,
         "pi_percent": rec.pi_percent,
         "spo2_percent": rec.spo2_percent,
@@ -334,6 +353,12 @@ class SQLiteSessionCommandHandler:
                         operator_user_id=current.operator_user_id,
                         record_type="session_summary",
                         prv_ms=_avg_float([m.prv_ms for m in measurements]),
+                        prv_mean_ms=_avg_float([m.prv_mean_ms for m in measurements]),
+                        prv_sdnn_ms=_avg_float([m.prv_sdnn_ms for m in measurements]),
+                        prv_pnn50_pct=_avg_float([m.prv_pnn50_pct for m in measurements]),
+                        prv_lf_ms2=_avg_float([m.prv_lf_ms2 for m in measurements]),
+                        prv_hf_ms2=_avg_float([m.prv_hf_ms2 for m in measurements]),
+                        prv_lf_hf_ratio=_avg_float([m.prv_lf_hf_ratio for m in measurements]),
                         rr_brpm=_avg_float([m.rr_brpm for m in measurements]),
                         pi_percent=_avg_float([m.pi_percent for m in measurements]),
                         spo2_percent=_avg_float([m.spo2_percent for m in measurements]),
@@ -351,10 +376,11 @@ class SQLiteSessionCommandHandler:
                         """
                         INSERT INTO vital_measurements (
                             id, session_id, device_id, patient_id, operator_user_id,
-                            record_type, prv_ms, rr_brpm, pi_percent, spo2_percent,
+                            record_type, prv_ms, prv_mean_ms, prv_sdnn_ms, prv_pnn50_pct,
+                            prv_lf_ms2, prv_hf_ms2, prv_lf_hf_ratio, rr_brpm, pi_percent, spo2_percent,
                             sbp_mmhg, dbp_mmhg, bpm, sqi, waveform_json, notes,
                             recorded_at, sync_status, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, 'session_summary', ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'pending', ?)
+                        ) VALUES (?, ?, ?, ?, ?, 'session_summary', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, 'pending', ?)
                         """,
                         (
                             summary.id,
@@ -363,6 +389,12 @@ class SQLiteSessionCommandHandler:
                             summary.patient_id,
                             summary.operator_user_id,
                             summary.prv_ms,
+                            summary.prv_mean_ms,
+                            summary.prv_sdnn_ms,
+                            summary.prv_pnn50_pct,
+                            summary.prv_lf_ms2,
+                            summary.prv_hf_ms2,
+                            summary.prv_lf_hf_ratio,
                             summary.rr_brpm,
                             summary.pi_percent,
                             summary.spo2_percent,
@@ -463,6 +495,12 @@ class SQLiteSessionCommandHandler:
                     operator_user_id=session.operator_user_id,
                     record_type="manual_save",
                     prv_ms=vitals.prv_rmssd_ms,
+                    prv_mean_ms=vitals.prv_mean_ms,
+                    prv_sdnn_ms=vitals.prv_sdnn_ms,
+                    prv_pnn50_pct=vitals.prv_pnn50_pct,
+                    prv_lf_ms2=vitals.prv_lf_ms2,
+                    prv_hf_ms2=vitals.prv_hf_ms2,
+                    prv_lf_hf_ratio=vitals.prv_lf_hf_ratio,
                     rr_brpm=vitals.rr_brpm,
                     pi_percent=vitals.pi_percent,
                     spo2_percent=vitals.spo2_percent,
@@ -480,10 +518,11 @@ class SQLiteSessionCommandHandler:
                     """
                     INSERT INTO vital_measurements (
                         id, session_id, device_id, patient_id, operator_user_id,
-                        record_type, prv_ms, rr_brpm, pi_percent, spo2_percent,
+                        record_type, prv_ms, prv_mean_ms, prv_sdnn_ms, prv_pnn50_pct,
+                        prv_lf_ms2, prv_hf_ms2, prv_lf_hf_ratio, rr_brpm, pi_percent, spo2_percent,
                         sbp_mmhg, dbp_mmhg, bpm, sqi, waveform_json, notes,
                         recorded_at, sync_status, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, 'manual_save', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                    ) VALUES (?, ?, ?, ?, ?, 'manual_save', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
                     """,
                     (
                         rec.id,
@@ -492,6 +531,12 @@ class SQLiteSessionCommandHandler:
                         rec.patient_id,
                         rec.operator_user_id,
                         rec.prv_ms,
+                        rec.prv_mean_ms,
+                        rec.prv_sdnn_ms,
+                        rec.prv_pnn50_pct,
+                        rec.prv_lf_ms2,
+                        rec.prv_hf_ms2,
+                        rec.prv_lf_hf_ratio,
                         rec.rr_brpm,
                         rec.pi_percent,
                         rec.spo2_percent,

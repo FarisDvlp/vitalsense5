@@ -13,6 +13,7 @@ from typing import Any
 
 from vitalsense5.contracts import (
     CLINICAL_ALARM_PRESETS,
+    PRV_OUTPUT_OPTIONS,
     SETTINGS_CATEGORIES,
     AlarmThresholds,
     SettingControlType,
@@ -167,6 +168,17 @@ def build_default_setting_definitions() -> list[SettingDefinition]:
             default="Auto",
             options=("Auto", "0.5x", "1.0x", "1.5x", "2.0x"),
             description="Adaptive peak normalization or fixed visual trace multiplier.",
+        ),
+        SettingDefinition(
+            key="display.prv_output",
+            category="user.waveform",
+            label="PRV Output",
+            scope=SettingScope.USER,
+            control_type=SettingControlType.DROPDOWN,
+            value="RMSSD (ms)",
+            default="RMSSD (ms)",
+            options=PRV_OUTPUT_OPTIONS,
+            description="PRV metric displayed on the MainScreen; all 7 PRV metrics are always processed and saved in recordings.",
         ),
         # --- USER: Display & Power ---
         SettingDefinition(
@@ -418,6 +430,17 @@ def build_default_setting_definitions() -> list[SettingDefinition]:
             value=True,
             default=True,
             description="Early-reject corrupted PPG windows before estimation.",
+        ),
+        SettingDefinition(
+            key="pipeline.bp_algorithm",
+            category="dev.pipeline",
+            label="BP Model Algorithm",
+            scope=SettingScope.DEVELOPER,
+            control_type=SettingControlType.DROPDOWN,
+            value="blend",
+            default="blend",
+            options=("blend", "ridge", "xgboost"),
+            description="Blood pressure inference model (blend=Ridge+XGBoost, ridge=fastest, xgboost=tree-only).",
         ),
         SettingDefinition(
             key="pipeline.heartbeat_timeout_s",

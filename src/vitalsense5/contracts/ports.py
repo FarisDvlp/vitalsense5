@@ -113,6 +113,7 @@ class HardwareCommandPort(Protocol):
         ppg_channel: str | None = None,
         sqi_gate_enabled: bool | None = None,
         heartbeat_timeout_s: float | None = None,
+        bp_algorithm: str | None = None,
     ) -> None: ...
 
     def set_alarm_thresholds(self, thresholds: AlarmThresholds) -> None: ...

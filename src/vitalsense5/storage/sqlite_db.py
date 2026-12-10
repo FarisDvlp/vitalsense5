@@ -75,6 +75,12 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         operator_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
         record_type TEXT NOT NULL CHECK (record_type IN ('manual_save', 'session_summary')),
         prv_ms REAL,
+        prv_mean_ms REAL,
+        prv_sdnn_ms REAL,
+        prv_pnn50_pct REAL,
+        prv_lf_ms2 REAL,
+        prv_hf_ms2 REAL,
+        prv_lf_hf_ratio REAL,
         rr_brpm REAL,
         pi_percent REAL,
         spo2_percent REAL,
@@ -166,6 +172,15 @@ class SQLiteDatabase:
                 self._conn.execute(stmt)
             self._ensure_column("measurement_sessions", "notes", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column("vital_measurements", "notes", "TEXT NOT NULL DEFAULT ''")
+            for prv_col in (
+                "prv_mean_ms",
+                "prv_sdnn_ms",
+                "prv_pnn50_pct",
+                "prv_lf_ms2",
+                "prv_hf_ms2",
+                "prv_lf_hf_ratio",
+            ):
+                self._ensure_column("vital_measurements", prv_col, "REAL")
             self._conn.commit()
 
     def _ensure_column(self, table: str, column: str, col_def: str) -> None:

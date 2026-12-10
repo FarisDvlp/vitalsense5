@@ -37,8 +37,10 @@ def _feed_coupled_ppg(
     step_ms = int(round(1000.0 / fs))
     for i in range(n_samples):
         seq = start_seq + i
-        phase = (seq / fs) / beat_period_s
-        wave = _unit_pulse(phase) - 0.3
+        t_sec = seq / fs
+        phase = t_sec / beat_period_s
+        resp = 0.05 * math.sin(2.0 * math.pi * 0.25 * t_sec)
+        wave = _unit_pulse(phase) - 0.3 + resp
         ir_val = ir_dc + wave * ir_ac_pp
         red_val = red_dc + wave * red_ac_pp
         adapter.ingest_ndjson_line(

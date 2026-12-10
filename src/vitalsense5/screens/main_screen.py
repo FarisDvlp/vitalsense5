@@ -302,6 +302,9 @@ class MainScreen(QWidget):
         for col in self._vital_columns:
             col.set_visual_alarms_enabled(enabled)
 
+    def set_prv_output(self, mode: str) -> None:
+        self.vital_prv.set_prv_output_mode(mode)
+
     def set_debug_hud_enabled(self, enabled: bool) -> None:
         self.lbl_debug_hud.setVisible(bool(enabled))
         if enabled:

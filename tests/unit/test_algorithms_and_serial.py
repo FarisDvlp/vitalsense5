@@ -17,13 +17,20 @@ from vitalsense5.backend import (
     SerialVitalAdapter,
     patient_record_to_demographics,
 )
+from pathlib import Path
+import sys
+import zipfile
+
 from vitalsense5.algorithms import (
+    BPDeployEstimator,
     BPEstimator,
+    EdgeDevicePipeline,
     EdgePPGMonitor,
     PPGEdgePipeline,
     PRVEstimator,
     RREstimator,
 )
+from vitalsense5.algorithms.core.preprocessing import estimate_fast_warmup_bpm
 from vitalsense5.contracts import (
     ConnectionState,
     Gender,
@@ -50,10 +57,13 @@ def _synthetic_ppg(duration_sec: float = 60.0, fs: float = 200.0) -> np.ndarray:
 
 def test_algorithms_package_imports_and_pipeline_demographics() -> None:
     assert EdgePPGMonitor is PPGEdgePipeline
+    assert EdgeDevicePipeline is PPGEdgePipeline
+    assert BPEstimator is BPDeployEstimator
     pipeline = PPGEdgePipeline(fs=200.0, use_pure_python=True)
     assert isinstance(pipeline.rr_estimator, RREstimator)
     assert isinstance(pipeline.prv_estimator, PRVEstimator)
     assert isinstance(pipeline.bp_estimator, BPEstimator)
+    assert pipeline.bp_algorithm == "blend"
 
     ppg = _synthetic_ppg(duration_sec=60.0, fs=200.0)
     res_no_demo = pipeline.process_window(ppg, fs=200.0)
@@ -61,7 +71,9 @@ def test_algorithms_package_imports_and_pipeline_demographics() -> None:
     assert res_no_demo["status"] == "VALID"
     assert res_no_demo["rr"]["is_valid"] is True
     assert res_no_demo["prv"]["is_valid"] is True
+    assert res_no_demo["prv"]["hr_bpm"] > 0.0
     assert res_no_demo["bp"]["is_valid"] is True
+    assert res_no_demo["bp"]["algorithm"] == "blend"
 
     res_demo = pipeline.process_window(
         ppg,
@@ -72,6 +84,65 @@ def test_algorithms_package_imports_and_pipeline_demographics() -> None:
     assert res_demo["bp"]["is_valid"] is True
     assert 70.0 <= res_demo["bp"]["sbp_mmHg"] <= 195.0
     assert 45.0 <= res_demo["bp"]["dbp_mmHg"] <= 125.0
+
+    for algo in ("ridge", "xgboost", "blend"):
+        pipeline.set_bp_algorithm(algo)
+        res_algo = pipeline.process_window(ppg, fs=200.0)
+        assert res_algo["bp"]["is_valid"] is True
+        assert res_algo["bp"]["algorithm"] == algo
+
+
+def test_pipeline_reset_and_fast_warmup_bpm() -> None:
+    pipeline = PPGEdgePipeline(fs=200.0, rr_enable_smoothing=True)
+    ppg = _synthetic_ppg(duration_sec=60.0, fs=200.0)
+    res = pipeline.process_window(ppg, fs=200.0)
+    assert res["rr"]["is_valid"] is True
+    assert pipeline.rr_estimator.previous_rr is not None
+    pipeline.reset()
+    assert pipeline.rr_estimator.previous_rr is None
+
+    bpm_up = estimate_fast_warmup_bpm(ppg[:1600], fs=200.0)
+    assert bpm_up is not None and 70 <= bpm_up <= 80
+    ppg_inv = 2.0 * float(np.median(ppg)) - ppg
+    bpm_inv = estimate_fast_warmup_bpm(ppg_inv[:1600], fs=200.0)
+    assert bpm_inv is not None and 70 <= bpm_inv <= 80
+
+
+def test_parity_with_edge_deployment_bundle(tmp_path: Path) -> None:
+    bundle_zip = Path(__file__).resolve().parents[2] / "edge_deployment_bundle.zip"
+    assert bundle_zip.is_file()
+    with zipfile.ZipFile(bundle_zip, "r") as zf:
+        zf.extractall(tmp_path)
+
+    bundle_dir = str(tmp_path / "edge_deployment_bundle")
+    sys.path.insert(0, bundle_dir)
+    try:
+        from edge_device_pipeline import EdgeDevicePipeline as BundlePipeline  # type: ignore[import-not-found]
+        from example_device_integration import generate_synthetic_max30102_ppg  # type: ignore[import-not-found]
+
+        for inverted in (False, True):
+            sig = generate_synthetic_max30102_ppg(
+                duration_sec=60.0, fs=200.0, hr_bpm=72.0, rr_bpm=15.0, inverted_reflection=inverted
+            )
+            demo = {"age": 35, "gender": "M", "bmi": 23.5} if inverted else None
+            for algo in ("blend", "ridge", "xgboost"):
+                ref = BundlePipeline(fs=200.0, bp_algorithm=algo).process_window(sig, demographics=demo)
+                opt = PPGEdgePipeline(fs=200.0, bp_algorithm=algo).process_window(sig, demographics=demo)
+                for k in ("sbp_mmHg", "dbp_mmHg", "map_mmHg", "pp_mmHg"):
+                    assert opt["bp"][k] == pytest.approx(ref["bp"][k], abs=1e-9)
+                for k in ("hr_bpm", "mean_ppi", "sdppi", "rmssd", "pppi50", "lf", "hf", "lf_hf_ratio"):
+                    assert opt["prv"][k] == pytest.approx(ref["prv"][k], abs=1e-6)
+                for k in ("rr_bpm", "confidence"):
+                    assert opt["rr"][k] == pytest.approx(ref["rr"][k], abs=1e-6)
+    finally:
+        if bundle_dir in sys.path:
+            sys.path.remove(bundle_dir)
+        for mod_name in list(sys.modules):
+            if mod_name == "Models_v2" or mod_name.startswith("Models_v2.") or mod_name in (
+                "edge_device_pipeline",
+                "example_device_integration",
+            ):
+                sys.modules.pop(mod_name, None)
 
 
 def test_pipeline_rejects_edge_cases() -> None:
@@ -201,6 +272,12 @@ def test_serial_adapter_ndjson_channels_spo2_pi_and_demographics() -> None:
     assert vitals.pi_percent is not None and vitals.pi_percent > 0.0
     assert vitals.rr_brpm is not None
     assert vitals.prv_rmssd_ms is not None
+    assert vitals.prv_mean_ms is not None and vitals.prv_mean_ms > 0.0
+    assert vitals.prv_sdnn_ms is not None
+    assert vitals.prv_pnn50_pct is not None
+    assert vitals.prv_lf_ms2 is not None
+    assert vitals.prv_hf_ms2 is not None
+    assert vitals.prv_lf_hf_ratio is not None
     assert vitals.bp_sys_mmhg is not None
     assert vitals.bp_dia_mmhg is not None
     assert vitals.bpm is not None

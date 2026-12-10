@@ -1,74 +1,88 @@
-"""
-Core Photoplethysmography (PPG) Signal Conditioning and Morphology Package.
+"""Shared Core Layer for Sensor-Aware PPG DSP."""
 
-Exports standard signal processing primitives for preprocessing, signal quality
-indexing (SQI), and fiducial extraction.
-"""
-
+from .profiles import MAX30102Profile, PM6100Profile, SensorProfile, get_sensor_profile
 from .preprocessing import (
+    PreprocessedWindow,
     PreprocessResult,
     apply_bandpass_filter,
     butterworth_bandpass_filter,
     detrend_signal,
+    estimate_fast_warmup_bpm,
+    normalize_zscore,
+    orient_ppg_polarity,
+    preprocess_window,
+    resample_signal,
     segment_windows,
     zscore_normalize,
-    normalize_zscore,
-    preprocess_window,
 )
-
 from .sqi import (
+    BeatTemplateSQIResult,
     SQIResult,
-    compute_skewness_sqi,
-    compute_perfusion_index,
-    compute_cardiac_relative_power,
-    compute_relative_power_sqi,
     composite_sqi_gating,
+    compute_beat_template_sqi,
+    compute_cardiac_relative_power,
+    compute_perfusion_index,
+    compute_relative_power_sqi,
+    compute_saturation_metrics,
+    compute_skewness_sqi,
     evaluate_sqi,
 )
-
 from .morphology import (
     BeatSegment,
+    FiducialMode,
     FiducialResult,
     compute_derivatives,
-    detect_systolic_peaks,
     detect_diastolic_troughs,
     detect_dicrotic_features,
     detect_dicrotic_notches,
-    extract_derivative_fiducials,
-    extract_beat_segments,
-    segment_beats,
+    detect_systolic_peaks,
     extract_all_fiducials,
+    extract_beat_segments,
+    extract_derivative_fiducials,
+    extract_subsample_beat_fiducials,
+    segment_beats,
+    select_fiducial_timestamps,
 )
 
 __all__ = [
-    # Data containers
+    "SensorProfile",
+    "MAX30102Profile",
+    "PM6100Profile",
+    "get_sensor_profile",
+    "PreprocessedWindow",
     "PreprocessResult",
-    "SQIResult",
-    "BeatSegment",
-    "FiducialResult",
-    # Preprocessing
     "apply_bandpass_filter",
     "butterworth_bandpass_filter",
     "detrend_signal",
-    "segment_windows",
     "zscore_normalize",
     "normalize_zscore",
+    "resample_signal",
+    "segment_windows",
+    "orient_ppg_polarity",
     "preprocess_window",
-    # Signal Quality Index
+    "estimate_fast_warmup_bpm",
+    "SQIResult",
+    "BeatTemplateSQIResult",
     "compute_skewness_sqi",
     "compute_perfusion_index",
     "compute_cardiac_relative_power",
     "compute_relative_power_sqi",
+    "compute_saturation_metrics",
     "composite_sqi_gating",
     "evaluate_sqi",
-    # Morphology & Derivatives
+    "compute_beat_template_sqi",
+    "FiducialMode",
+    "BeatSegment",
+    "FiducialResult",
     "compute_derivatives",
     "detect_systolic_peaks",
     "detect_diastolic_troughs",
+    "extract_subsample_beat_fiducials",
     "detect_dicrotic_features",
     "detect_dicrotic_notches",
     "extract_derivative_fiducials",
     "extract_beat_segments",
     "segment_beats",
     "extract_all_fiducials",
+    "select_fiducial_timestamps",
 ]
