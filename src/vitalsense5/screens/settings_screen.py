@@ -2090,6 +2090,54 @@ class SettingsCoordinator(QObject):
                 self._window.refresh_diagnostics_now()
             return
 
+        if key == "hw.flash_esp32":
+            if self._sys is None:
+                return
+            self._window._show_toast("Flashing ESP32-S3 via USB...", level="info")
+            try:
+                vp.stop()
+            except Exception:
+                pass
+
+            def _after_flash(ok: bool, msg: str) -> None:
+                try:
+                    vp.start()
+                except Exception:
+                    pass
+                self._window._show_toast(msg, level="success" if ok else "error")
+
+            self._dispatch_hw_tx(
+                lambda sys_ctrl=self._sys: sys_ctrl.flash_esp32_firmware(),
+                on_done=_after_flash,
+            )
+            return
+
+        if key == "hw.update_and_flash_esp32":
+            if self._sys is None:
+                return
+            self._window._show_toast("Updating app & flashing ESP32-S3...", level="info")
+            try:
+                vp.stop()
+            except Exception:
+                pass
+
+            def _after_update_and_flash(ok: bool, msg: str) -> None:
+                if ok:
+                    self._window._show_toast(msg, level="success")
+                    self._sys.restart_application()  # type: ignore[union-attr]
+                else:
+                    try:
+                        vp.start()
+                    except Exception:
+                        pass
+                    self._window._show_toast(msg, level="error")
+
+            self._dispatch_hw_tx(
+                lambda sys_ctrl=self._sys: sys_ctrl.update_app_and_flash_esp32(),
+                on_done=_after_update_and_flash,
+            )
+            return
+
         if key == "dev.lock_now":
             self._window.lock_developer_mode()
             return

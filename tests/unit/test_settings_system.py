@@ -526,7 +526,85 @@ def test_led_current_250ms_debounce_coalescing(qapp: QApplication) -> None:
         assert led_cmds_after[0] == {"cmd": "set_led_current", "red": 48, "ir": 44}
     finally:
         win.close()
-        adapter.stop()
+
+
+def test_prebuilt_firmware_and_esp32_flash_update_actions(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import json
+    import subprocess
+    import time
+    from pathlib import Path
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    repo_root = Path(__file__).resolve().parents[2]
+    fw_bin = repo_root / "firmware" / "prebuilt" / "firmware.bin"
+    meta_path = repo_root / "firmware" / "prebuilt" / "metadata.json"
+    assert fw_bin.is_file() and fw_bin.stat().st_size > 100_000
+    assert meta_path.is_file()
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["chip"] == "esp32s3"
+    assert meta["flash_offset"] == "0x10000"
+    assert meta["fifo_config"] == "0x3F"
+    assert hashlib.sha256(fw_bin.read_bytes()).hexdigest() == meta["sha256"]
+
+    # 1. LinuxRPiSystemControl.flash_esp32_firmware and update_app_and_flash_esp32 command verification
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok", stderr="")
+
+    ctrl = LinuxRPiSystemControl()
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: "/dev/ttyACM0")
+    monkeypatch.setattr("vitalsense5.adapters.system_control._find_esptool_cmd", lambda: ["/usr/bin/esptool"])
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", lambda name: "/usr/bin/git" if name == "git" else None)
+
+    ok_flash, msg_flash = ctrl.flash_esp32_firmware()
+    assert ok_flash is True and "/dev/ttyACM0" in msg_flash
+    assert recorded_cmds[-1][:6] == ["/usr/bin/esptool", "--chip", "esp32s3", "--port", "/dev/ttyACM0", "--baud"]
+    assert "write_flash" in recorded_cmds[-1] and "0x10000" in recorded_cmds[-1]
+
+    recorded_cmds.clear()
+    ok_upd, msg_upd = ctrl.update_app_and_flash_esp32()
+    assert ok_upd is True and "restarting" in msg_upd.lower()
+    assert any("checkout" in c and "logs/vitalsense5.log" in c for c in recorded_cmds)
+    assert any("pull" in c and "--ff-only" in c for c in recorded_cmds)
+    assert any("pip" in c and "--no-deps" in c for c in recorded_cmds)
+    assert any("write_flash" in c and "0x10000" in c for c in recorded_cmds)
+
+    # Error guard: missing USB port
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: None)
+    ok_no_port, msg_no_port = ctrl.flash_esp32_firmware()
+    assert ok_no_port is False and "USB" in msg_no_port
+
+    # 2. UI SettingsCoordinator action wiring via DesktopMockSystemControl
+    store = InMemorySettingsStore()
+    mock_sys = DesktopMockSystemControl()
+    win = create_app(settings_store=store, system_control=mock_sys, dev_mode=True, kiosk=False, tick_ms=100)
+    try:
+        win.settings_coordinator.execute_action("hw.flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while "flash_esp32" not in mock_sys.actions_triggered and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "flash_esp32" in mock_sys.actions_triggered
+
+        win.settings_coordinator.execute_action("hw.update_and_flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while (
+            "update_and_flash_esp32" not in mock_sys.actions_triggered
+            or "restart_app" not in mock_sys.actions_triggered
+        ) and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "update_and_flash_esp32" in mock_sys.actions_triggered
+        assert "restart_app" in mock_sys.actions_triggered
+    finally:
+        win.close()
 
 
 def test_5x_tap_timing_boundaries(qapp: QApplication, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -573,6 +651,85 @@ def test_5x_tap_timing_boundaries(qapp: QApplication, monkeypatch: pytest.Monkey
             fake_now[0] += 0.4
         QApplication.processEvents()
         assert ss.developer_unlocked
+    finally:
+        win.close()
+
+
+def test_prebuilt_firmware_and_esp32_flash_update_actions(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import json
+    import subprocess
+    import time
+    from pathlib import Path
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    repo_root = Path(__file__).resolve().parents[2]
+    fw_bin = repo_root / "firmware" / "prebuilt" / "firmware.bin"
+    meta_path = repo_root / "firmware" / "prebuilt" / "metadata.json"
+    assert fw_bin.is_file() and fw_bin.stat().st_size > 100_000
+    assert meta_path.is_file()
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["chip"] == "esp32s3"
+    assert meta["flash_offset"] == "0x10000"
+    assert meta["fifo_config"] == "0x3F"
+    assert hashlib.sha256(fw_bin.read_bytes()).hexdigest() == meta["sha256"]
+
+    # 1. LinuxRPiSystemControl.flash_esp32_firmware and update_app_and_flash_esp32 command verification
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok", stderr="")
+
+    ctrl = LinuxRPiSystemControl()
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: "/dev/ttyACM0")
+    monkeypatch.setattr("vitalsense5.adapters.system_control._find_esptool_cmd", lambda: ["/usr/bin/esptool"])
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", lambda name: "/usr/bin/git" if name == "git" else None)
+
+    ok_flash, msg_flash = ctrl.flash_esp32_firmware()
+    assert ok_flash is True and "/dev/ttyACM0" in msg_flash
+    assert recorded_cmds[-1][:6] == ["/usr/bin/esptool", "--chip", "esp32s3", "--port", "/dev/ttyACM0", "--baud"]
+    assert "write_flash" in recorded_cmds[-1] and "0x10000" in recorded_cmds[-1]
+
+    recorded_cmds.clear()
+    ok_upd, msg_upd = ctrl.update_app_and_flash_esp32()
+    assert ok_upd is True and "restarting" in msg_upd.lower()
+    assert any("checkout" in c and "logs/vitalsense5.log" in c for c in recorded_cmds)
+    assert any("pull" in c and "--ff-only" in c for c in recorded_cmds)
+    assert any("pip" in c and "--no-deps" in c for c in recorded_cmds)
+    assert any("write_flash" in c and "0x10000" in c for c in recorded_cmds)
+
+    # Error guard: missing USB port
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: None)
+    ok_no_port, msg_no_port = ctrl.flash_esp32_firmware()
+    assert ok_no_port is False and "USB" in msg_no_port
+
+    # 2. UI SettingsCoordinator action wiring via DesktopMockSystemControl
+    store = InMemorySettingsStore()
+    mock_sys = DesktopMockSystemControl()
+    win = create_app(settings_store=store, system_control=mock_sys, dev_mode=True, kiosk=False, tick_ms=100)
+    try:
+        win.settings_coordinator.execute_action("hw.flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while "flash_esp32" not in mock_sys.actions_triggered and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "flash_esp32" in mock_sys.actions_triggered
+
+        win.settings_coordinator.execute_action("hw.update_and_flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while (
+            "update_and_flash_esp32" not in mock_sys.actions_triggered
+            or "restart_app" not in mock_sys.actions_triggered
+        ) and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "update_and_flash_esp32" in mock_sys.actions_triggered
+        assert "restart_app" in mock_sys.actions_triggered
     finally:
         win.close()
 
@@ -650,8 +807,85 @@ def test_hotswap_serial_on_connect_sync_and_missing_port_resilience(qapp: QAppli
         assert win._poll_timer.isActive()  # noqa: SLF001
     finally:
         win.close()
-        for ad in created_serials:
-            ad.stop()
+
+
+def test_prebuilt_firmware_and_esp32_flash_update_actions(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import json
+    import subprocess
+    import time
+    from pathlib import Path
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    repo_root = Path(__file__).resolve().parents[2]
+    fw_bin = repo_root / "firmware" / "prebuilt" / "firmware.bin"
+    meta_path = repo_root / "firmware" / "prebuilt" / "metadata.json"
+    assert fw_bin.is_file() and fw_bin.stat().st_size > 100_000
+    assert meta_path.is_file()
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["chip"] == "esp32s3"
+    assert meta["flash_offset"] == "0x10000"
+    assert meta["fifo_config"] == "0x3F"
+    assert hashlib.sha256(fw_bin.read_bytes()).hexdigest() == meta["sha256"]
+
+    # 1. LinuxRPiSystemControl.flash_esp32_firmware and update_app_and_flash_esp32 command verification
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok", stderr="")
+
+    ctrl = LinuxRPiSystemControl()
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: "/dev/ttyACM0")
+    monkeypatch.setattr("vitalsense5.adapters.system_control._find_esptool_cmd", lambda: ["/usr/bin/esptool"])
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", lambda name: "/usr/bin/git" if name == "git" else None)
+
+    ok_flash, msg_flash = ctrl.flash_esp32_firmware()
+    assert ok_flash is True and "/dev/ttyACM0" in msg_flash
+    assert recorded_cmds[-1][:6] == ["/usr/bin/esptool", "--chip", "esp32s3", "--port", "/dev/ttyACM0", "--baud"]
+    assert "write_flash" in recorded_cmds[-1] and "0x10000" in recorded_cmds[-1]
+
+    recorded_cmds.clear()
+    ok_upd, msg_upd = ctrl.update_app_and_flash_esp32()
+    assert ok_upd is True and "restarting" in msg_upd.lower()
+    assert any("checkout" in c and "logs/vitalsense5.log" in c for c in recorded_cmds)
+    assert any("pull" in c and "--ff-only" in c for c in recorded_cmds)
+    assert any("pip" in c and "--no-deps" in c for c in recorded_cmds)
+    assert any("write_flash" in c and "0x10000" in c for c in recorded_cmds)
+
+    # Error guard: missing USB port
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: None)
+    ok_no_port, msg_no_port = ctrl.flash_esp32_firmware()
+    assert ok_no_port is False and "USB" in msg_no_port
+
+    # 2. UI SettingsCoordinator action wiring via DesktopMockSystemControl
+    store = InMemorySettingsStore()
+    mock_sys = DesktopMockSystemControl()
+    win = create_app(settings_store=store, system_control=mock_sys, dev_mode=True, kiosk=False, tick_ms=100)
+    try:
+        win.settings_coordinator.execute_action("hw.flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while "flash_esp32" not in mock_sys.actions_triggered and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "flash_esp32" in mock_sys.actions_triggered
+
+        win.settings_coordinator.execute_action("hw.update_and_flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while (
+            "update_and_flash_esp32" not in mock_sys.actions_triggered
+            or "restart_app" not in mock_sys.actions_triggered
+        ) and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "update_and_flash_esp32" in mock_sys.actions_triggered
+        assert "restart_app" in mock_sys.actions_triggered
+    finally:
+        win.close()
 
 
 def test_custom_serial_port_editor_and_mock_mode_no_spurious_hotswap(qapp: QApplication) -> None:
@@ -733,6 +967,85 @@ def test_custom_serial_port_editor_and_mock_mode_no_spurious_hotswap(qapp: QAppl
         win.close()
 
 
+def test_prebuilt_firmware_and_esp32_flash_update_actions(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import json
+    import subprocess
+    import time
+    from pathlib import Path
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    repo_root = Path(__file__).resolve().parents[2]
+    fw_bin = repo_root / "firmware" / "prebuilt" / "firmware.bin"
+    meta_path = repo_root / "firmware" / "prebuilt" / "metadata.json"
+    assert fw_bin.is_file() and fw_bin.stat().st_size > 100_000
+    assert meta_path.is_file()
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["chip"] == "esp32s3"
+    assert meta["flash_offset"] == "0x10000"
+    assert meta["fifo_config"] == "0x3F"
+    assert hashlib.sha256(fw_bin.read_bytes()).hexdigest() == meta["sha256"]
+
+    # 1. LinuxRPiSystemControl.flash_esp32_firmware and update_app_and_flash_esp32 command verification
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok", stderr="")
+
+    ctrl = LinuxRPiSystemControl()
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: "/dev/ttyACM0")
+    monkeypatch.setattr("vitalsense5.adapters.system_control._find_esptool_cmd", lambda: ["/usr/bin/esptool"])
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", lambda name: "/usr/bin/git" if name == "git" else None)
+
+    ok_flash, msg_flash = ctrl.flash_esp32_firmware()
+    assert ok_flash is True and "/dev/ttyACM0" in msg_flash
+    assert recorded_cmds[-1][:6] == ["/usr/bin/esptool", "--chip", "esp32s3", "--port", "/dev/ttyACM0", "--baud"]
+    assert "write_flash" in recorded_cmds[-1] and "0x10000" in recorded_cmds[-1]
+
+    recorded_cmds.clear()
+    ok_upd, msg_upd = ctrl.update_app_and_flash_esp32()
+    assert ok_upd is True and "restarting" in msg_upd.lower()
+    assert any("checkout" in c and "logs/vitalsense5.log" in c for c in recorded_cmds)
+    assert any("pull" in c and "--ff-only" in c for c in recorded_cmds)
+    assert any("pip" in c and "--no-deps" in c for c in recorded_cmds)
+    assert any("write_flash" in c and "0x10000" in c for c in recorded_cmds)
+
+    # Error guard: missing USB port
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: None)
+    ok_no_port, msg_no_port = ctrl.flash_esp32_firmware()
+    assert ok_no_port is False and "USB" in msg_no_port
+
+    # 2. UI SettingsCoordinator action wiring via DesktopMockSystemControl
+    store = InMemorySettingsStore()
+    mock_sys = DesktopMockSystemControl()
+    win = create_app(settings_store=store, system_control=mock_sys, dev_mode=True, kiosk=False, tick_ms=100)
+    try:
+        win.settings_coordinator.execute_action("hw.flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while "flash_esp32" not in mock_sys.actions_triggered and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "flash_esp32" in mock_sys.actions_triggered
+
+        win.settings_coordinator.execute_action("hw.update_and_flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while (
+            "update_and_flash_esp32" not in mock_sys.actions_triggered
+            or "restart_app" not in mock_sys.actions_triggered
+        ) and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "update_and_flash_esp32" in mock_sys.actions_triggered
+        assert "restart_app" in mock_sys.actions_triggered
+    finally:
+        win.close()
+
+
 def test_settings_screen_mnemonic_escaping_and_untruncated_action_buttons(
     qapp: QApplication,
 ) -> None:
@@ -761,7 +1074,7 @@ def test_settings_screen_mnemonic_escaping_and_untruncated_action_buttons(
         action_defs = [
             d for d in store.list_settings() if d.control_type == SettingControlType.ACTION
         ]
-        assert len(action_defs) == 8
+        assert len(action_defs) == 10
         categories_with_actions = sorted({d.category for d in action_defs})
         checked_keys: set[str] = set()
         for cat_id in categories_with_actions:
@@ -784,6 +1097,85 @@ def test_settings_screen_mnemonic_escaping_and_untruncated_action_buttons(
                 )
                 checked_keys.add(defn.key)
         assert checked_keys == {d.key for d in action_defs}
+    finally:
+        win.close()
+
+
+def test_prebuilt_firmware_and_esp32_flash_update_actions(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import json
+    import subprocess
+    import time
+    from pathlib import Path
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    repo_root = Path(__file__).resolve().parents[2]
+    fw_bin = repo_root / "firmware" / "prebuilt" / "firmware.bin"
+    meta_path = repo_root / "firmware" / "prebuilt" / "metadata.json"
+    assert fw_bin.is_file() and fw_bin.stat().st_size > 100_000
+    assert meta_path.is_file()
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["chip"] == "esp32s3"
+    assert meta["flash_offset"] == "0x10000"
+    assert meta["fifo_config"] == "0x3F"
+    assert hashlib.sha256(fw_bin.read_bytes()).hexdigest() == meta["sha256"]
+
+    # 1. LinuxRPiSystemControl.flash_esp32_firmware and update_app_and_flash_esp32 command verification
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok", stderr="")
+
+    ctrl = LinuxRPiSystemControl()
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: "/dev/ttyACM0")
+    monkeypatch.setattr("vitalsense5.adapters.system_control._find_esptool_cmd", lambda: ["/usr/bin/esptool"])
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", lambda name: "/usr/bin/git" if name == "git" else None)
+
+    ok_flash, msg_flash = ctrl.flash_esp32_firmware()
+    assert ok_flash is True and "/dev/ttyACM0" in msg_flash
+    assert recorded_cmds[-1][:6] == ["/usr/bin/esptool", "--chip", "esp32s3", "--port", "/dev/ttyACM0", "--baud"]
+    assert "write_flash" in recorded_cmds[-1] and "0x10000" in recorded_cmds[-1]
+
+    recorded_cmds.clear()
+    ok_upd, msg_upd = ctrl.update_app_and_flash_esp32()
+    assert ok_upd is True and "restarting" in msg_upd.lower()
+    assert any("checkout" in c and "logs/vitalsense5.log" in c for c in recorded_cmds)
+    assert any("pull" in c and "--ff-only" in c for c in recorded_cmds)
+    assert any("pip" in c and "--no-deps" in c for c in recorded_cmds)
+    assert any("write_flash" in c and "0x10000" in c for c in recorded_cmds)
+
+    # Error guard: missing USB port
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: None)
+    ok_no_port, msg_no_port = ctrl.flash_esp32_firmware()
+    assert ok_no_port is False and "USB" in msg_no_port
+
+    # 2. UI SettingsCoordinator action wiring via DesktopMockSystemControl
+    store = InMemorySettingsStore()
+    mock_sys = DesktopMockSystemControl()
+    win = create_app(settings_store=store, system_control=mock_sys, dev_mode=True, kiosk=False, tick_ms=100)
+    try:
+        win.settings_coordinator.execute_action("hw.flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while "flash_esp32" not in mock_sys.actions_triggered and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "flash_esp32" in mock_sys.actions_triggered
+
+        win.settings_coordinator.execute_action("hw.update_and_flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while (
+            "update_and_flash_esp32" not in mock_sys.actions_triggered
+            or "restart_app" not in mock_sys.actions_triggered
+        ) and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "update_and_flash_esp32" in mock_sys.actions_triggered
+        assert "restart_app" in mock_sys.actions_triggered
     finally:
         win.close()
 
@@ -832,5 +1224,84 @@ def test_prv_output_setting_updates_main_screen_column(qapp: QApplication) -> No
         assert win.main_screen.vital_prv.lbl_unit.text() == ""
         assert not win.main_screen.vital_prv.lbl_unit.isVisible()
         assert win.main_screen.vital_prv.lbl_value.text() == "1.26"
+    finally:
+        win.close()
+
+
+def test_prebuilt_firmware_and_esp32_flash_update_actions(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import json
+    import subprocess
+    import time
+    from pathlib import Path
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    repo_root = Path(__file__).resolve().parents[2]
+    fw_bin = repo_root / "firmware" / "prebuilt" / "firmware.bin"
+    meta_path = repo_root / "firmware" / "prebuilt" / "metadata.json"
+    assert fw_bin.is_file() and fw_bin.stat().st_size > 100_000
+    assert meta_path.is_file()
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["chip"] == "esp32s3"
+    assert meta["flash_offset"] == "0x10000"
+    assert meta["fifo_config"] == "0x3F"
+    assert hashlib.sha256(fw_bin.read_bytes()).hexdigest() == meta["sha256"]
+
+    # 1. LinuxRPiSystemControl.flash_esp32_firmware and update_app_and_flash_esp32 command verification
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok", stderr="")
+
+    ctrl = LinuxRPiSystemControl()
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: "/dev/ttyACM0")
+    monkeypatch.setattr("vitalsense5.adapters.system_control._find_esptool_cmd", lambda: ["/usr/bin/esptool"])
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", lambda name: "/usr/bin/git" if name == "git" else None)
+
+    ok_flash, msg_flash = ctrl.flash_esp32_firmware()
+    assert ok_flash is True and "/dev/ttyACM0" in msg_flash
+    assert recorded_cmds[-1][:6] == ["/usr/bin/esptool", "--chip", "esp32s3", "--port", "/dev/ttyACM0", "--baud"]
+    assert "write_flash" in recorded_cmds[-1] and "0x10000" in recorded_cmds[-1]
+
+    recorded_cmds.clear()
+    ok_upd, msg_upd = ctrl.update_app_and_flash_esp32()
+    assert ok_upd is True and "restarting" in msg_upd.lower()
+    assert any("checkout" in c and "logs/vitalsense5.log" in c for c in recorded_cmds)
+    assert any("pull" in c and "--ff-only" in c for c in recorded_cmds)
+    assert any("pip" in c and "--no-deps" in c for c in recorded_cmds)
+    assert any("write_flash" in c and "0x10000" in c for c in recorded_cmds)
+
+    # Error guard: missing USB port
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: None)
+    ok_no_port, msg_no_port = ctrl.flash_esp32_firmware()
+    assert ok_no_port is False and "USB" in msg_no_port
+
+    # 2. UI SettingsCoordinator action wiring via DesktopMockSystemControl
+    store = InMemorySettingsStore()
+    mock_sys = DesktopMockSystemControl()
+    win = create_app(settings_store=store, system_control=mock_sys, dev_mode=True, kiosk=False, tick_ms=100)
+    try:
+        win.settings_coordinator.execute_action("hw.flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while "flash_esp32" not in mock_sys.actions_triggered and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "flash_esp32" in mock_sys.actions_triggered
+
+        win.settings_coordinator.execute_action("hw.update_and_flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while (
+            "update_and_flash_esp32" not in mock_sys.actions_triggered
+            or "restart_app" not in mock_sys.actions_triggered
+        ) and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "update_and_flash_esp32" in mock_sys.actions_triggered
+        assert "restart_app" in mock_sys.actions_triggered
     finally:
         win.close()

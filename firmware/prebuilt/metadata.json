@@ -1,0 +1,12 @@
+{
+  "board": "esp32-s3-zero",
+  "chip": "esp32s3",
+  "flash_offset": "0x10000",
+  "baudrate": 460800,
+  "sample_rate_hz": 200,
+  "fifo_config": "0x3F",
+  "spo2_config": "0x6F",
+  "size_bytes": 326528,
+  "sha256": "199fb7d171f38fed45981f506872df63dc32ffb24c8dd26a7124a5ef8d0ae370",
+  "built_at_utc": "2026-12-10T09:58:08.864449+00:00"
+}

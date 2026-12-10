@@ -16,7 +16,10 @@ import numpy as np
 from scipy.signal import butter
 
 from vitalsense5.algorithms.core.edge_pipeline import PPGEdgePipeline
-from vitalsense5.algorithms.core.preprocessing import estimate_fast_warmup_bpm
+from vitalsense5.algorithms.core.preprocessing import (
+    estimate_effective_sample_rate,
+    estimate_fast_warmup_bpm,
+)
 from vitalsense5.contracts import (
     AlarmLevel,
     AlarmThresholds,
@@ -196,6 +199,8 @@ class SerialVitalAdapter:
         self._port = str(port)
         self._baudrate = int(baudrate)
         self._sample_rate_hz = float(sample_rate_hz)
+        self._window_seconds = float(window_seconds)
+        self._calibration_seconds = float(calibration_seconds)
         self._window_samples = max(int(round(self._sample_rate_hz * 5.0)), int(round(self._sample_rate_hz * window_seconds)))
         self._fast_bpm_samples = max(int(round(self._sample_rate_hz * 5.0)), 100)
         self._calibration_samples = max(
@@ -429,15 +434,20 @@ class SerialVitalAdapter:
                 cal_samples = self._calibration_samples
                 fast_samples = self._fast_bpm_samples
                 full_interval = self._inference_interval_s
+                elapsed_s = (
+                    (self._ts_buffer[-1] - self._ts_buffer[0]) / 1000.0
+                    if len(self._ts_buffer) >= 2 and self._ts_buffer[-1] > self._ts_buffer[0]
+                    else 0.0
+                )
 
-            if buf_len >= cal_samples:
+            if buf_len >= cal_samples or (elapsed_s >= self._calibration_seconds and buf_len >= 100):
                 if now - last_full_run >= full_interval:
                     try:
                         self.run_inference_once()
                     except Exception as exc:
                         logger.warning("SerialVitalAdapter inference error: %s", exc)
                     last_full_run = time.monotonic()
-            elif buf_len >= fast_samples:
+            elif buf_len >= fast_samples or (elapsed_s >= 5.0 and buf_len >= 100):
                 if now - last_warmup_run >= warmup_interval_s:
                     try:
                         self.run_inference_once()
@@ -452,16 +462,28 @@ class SerialVitalAdapter:
             if self._sensor_state == SensorState.FINGER_OFF:
                 return False
             buf_len = len(self._ir_buffer)
-            if buf_len < self._fast_bpm_samples:
+            if buf_len < 100:
                 return False
             ir_arr = np.array(self._ir_buffer, dtype=np.float64)
             red_arr = np.array(self._red_buffer, dtype=np.float64)
             ts_arr = np.array(self._ts_buffer, dtype=np.int64)
-            if buf_len < self._calibration_samples:
-                is_calibrated = False
+            actual_fs = estimate_effective_sample_rate(ts_arr, nominal_fs=self._sample_rate_hz)
+            elapsed_s = (
+                float(ts_arr[-1] - ts_arr[0]) / 1000.0
+                if ts_arr.size >= 2 and ts_arr[-1] > ts_arr[0]
+                else (buf_len / actual_fs)
+            )
+            min_fast = max(100, int(round(actual_fs * 5.0)))
+            if buf_len < min_fast and elapsed_s < 5.0:
+                return False
+            cal_target_s = min(self._window_seconds, self._calibration_seconds)
+            is_calibrated = (
+                buf_len >= self._calibration_samples
+                or (elapsed_s >= cal_target_s and buf_len >= int(round(cal_target_s * actual_fs * 0.90)))
+            )
+            if not is_calibrated:
                 window_drops = 0
             else:
-                is_calibrated = True
                 cutoff_sample = self._sample_rx_count - min(buf_len, self._window_samples)
                 while self._drop_events and self._drop_events[0][0] <= cutoff_sample:
                     self._drop_events.popleft()
@@ -469,12 +491,14 @@ class SerialVitalAdapter:
 
         pi_pct: float | None = None
         spo2_pct: float | None = None
-        if buf_len >= self._oximetry.window_samples and red_arr.size == ir_arr.size:
-            pi_pct, spo2_pct = self._oximetry.estimate_window(ir_arr, red_arr, ts_arr)
+        ox_min_samples = max(1, int(round(actual_fs * 10.0)))
+        if buf_len >= ox_min_samples and red_arr.size == ir_arr.size:
+            pi_pct, spo2_pct = self._oximetry.estimate_window(ir_arr, red_arr, ts_arr, fs=actual_fs)
 
         if not is_calibrated:
             self._run_fast_warmup_vitals(
                 ir_arr,
+                fs=actual_fs,
                 pi_percent=pi_pct,
                 spo2_percent=spo2_pct,
             )
@@ -497,7 +521,7 @@ class SerialVitalAdapter:
         demographics = self._read_active_demographics()
         result = self._pipeline.process_window(
             ir_arr,
-            fs=self._sample_rate_hz,
+            fs=actual_fs,
             demographics=demographics,
         )
         self._apply_pipeline_result(result, pi_percent=pi_pct, spo2_percent=spo2_pct)
@@ -507,12 +531,14 @@ class SerialVitalAdapter:
         self,
         ir_short: np.ndarray,
         *,
+        fs: float | None = None,
         pi_percent: float | None = None,
         spo2_percent: float | None = None,
     ) -> None:
         """Compute fast HR (BPM) and 10s PI/SpO2 during the 5s..60s warm-up window."""
+        eff_fs = float(fs) if fs is not None and fs > 0.0 else self._sample_rate_hz
         try:
-            bpm = estimate_fast_warmup_bpm(ir_short, fs=self._sample_rate_hz)
+            bpm = estimate_fast_warmup_bpm(ir_short, fs=eff_fs)
         except Exception:
             bpm = None
 

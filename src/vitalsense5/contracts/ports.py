@@ -142,6 +142,10 @@ class SystemControlPort(Protocol):
 
     def list_serial_ports(self) -> list[str]: ...
 
+    def flash_esp32_firmware(self, *, port: str | None = None) -> tuple[bool, str]: ...
+
+    def update_app_and_flash_esp32(self, *, port: str | None = None) -> tuple[bool, str]: ...
+
 
 @runtime_checkable
 class AlarmAudioPort(Protocol):

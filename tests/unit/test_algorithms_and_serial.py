@@ -445,3 +445,42 @@ def test_serial_vital_adapter_tracks_sensor_source_and_finger_status() -> None:
     st = adapter.device_status()
     assert st.uart_state == ConnectionState.DISCONNECTED
     assert st.sensor_source == "none"
+
+
+def test_serial_adapter_auto_detects_actual_fs_from_timestamps() -> None:
+    """A 100 Hz stream (10 ms/sample) fed into a nominal 200 Hz adapter reports 80 bpm (not 160) & ~16 brpm."""
+    from vitalsense5.algorithms.core.preprocessing import estimate_effective_sample_rate
+
+    assert estimate_effective_sample_rate(np.arange(0, 1000, 10, dtype=np.int64), nominal_fs=200.0) == pytest.approx(100.0)
+    assert estimate_effective_sample_rate(np.zeros(50, dtype=np.int64), nominal_fs=200.0) == 200.0
+
+    adapter = SerialVitalAdapter(sample_rate_hz=200.0, window_seconds=60.0, calibration_seconds=20.0)
+    fs_true = 100.0
+    duration_sec = 60.0
+    n_samples = int(duration_sec * fs_true)
+    t = np.arange(n_samples, dtype=np.float64) / fs_true
+    period_s = 60.0 / 80.0  # 80 BPM
+    phase = (t / period_s) % 1.0
+    pulse = np.exp(-0.5 * ((phase - 0.20) / 0.05) ** 2) + 0.35 * np.exp(-0.5 * ((phase - 0.45) / 0.08) ** 2)
+    pulse = (pulse - pulse.min()) / (pulse.max() - pulse.min())
+    resp = 0.08 * np.sin(2.0 * math.pi * (16.0 / 60.0) * t)  # 16 brpm
+    ir_sig = 100000.0 - (pulse + resp) * 2000.0  # inverted reflected IR
+
+    # 1. Warm-up at 10s (1000 samples @ 100 Hz)
+    for i in range(1000):
+        adapter.ingest_ndjson_line(
+            json.dumps({"type": "s", "seq": i, "ts": i * 10, "r": 90000, "ir": int(round(ir_sig[i])), "src": "clip", "f": 1})
+        )
+    adapter.run_inference_once()
+    warm_bpm = adapter.latest_vitals().bpm
+    assert warm_bpm is not None and 75 <= warm_bpm <= 85
+
+    # 2. Full 60s window (6000 samples @ 100 Hz)
+    for i in range(1000, n_samples):
+        adapter.ingest_ndjson_line(
+            json.dumps({"type": "s", "seq": i, "ts": i * 10, "r": 90000, "ir": int(round(ir_sig[i])), "src": "clip", "f": 1})
+        )
+    assert adapter.run_inference_once() is True
+    full_vitals = adapter.latest_vitals()
+    assert full_vitals.bpm is not None and 75 <= full_vitals.bpm <= 85
+    assert full_vitals.rr_brpm is not None and 14.0 <= full_vitals.rr_brpm <= 18.0

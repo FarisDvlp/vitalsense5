@@ -289,6 +289,39 @@ def preprocess_window(
     )
 
 
+def estimate_effective_sample_rate(
+    ts_ms: np.ndarray,
+    nominal_fs: float = 200.0,
+) -> float:
+    """
+    Estimate the effective sampling rate (Hz) from millisecond sample timestamps.
+
+    Ignores non-positive jumps and large packet-drop gaps (> 50 ms), falling back
+    to `nominal_fs` whenever timestamps are absent, too short, or out of range.
+    """
+    nom = float(nominal_fs)
+    try:
+        ts = np.asarray(ts_ms, dtype=np.float64)
+    except Exception:
+        return nom
+    if ts.ndim != 1 or ts.size < 20 or not np.all(np.isfinite(ts)):
+        return nom
+
+    dt = np.diff(ts)
+    valid_dt = dt[(dt > 0.0) & (dt <= 50.0)]
+    if valid_dt.size < 19:
+        return nom
+
+    total_ms = float(np.sum(valid_dt))
+    if total_ms <= 500.0:
+        return nom
+
+    measured = float(valid_dt.size * 1000.0 / total_ms)
+    if math.isfinite(measured) and 25.0 <= measured <= 500.0:
+        return measured
+    return nom
+
+
 def estimate_fast_warmup_bpm(ir_short: np.ndarray, fs: float = 200.0) -> Optional[int]:
     """
     Shared fast heart-rate (BPM) estimator for short warm-up PPG buffers (5s..60s).
@@ -341,5 +374,6 @@ __all__ = [
     "segment_windows",
     "orient_ppg_polarity",
     "preprocess_window",
+    "estimate_effective_sample_rate",
     "estimate_fast_warmup_bpm",
 ]

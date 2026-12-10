@@ -87,7 +87,7 @@ constexpr size_t CMD_QUEUE_DEPTH = 8;
 constexpr uint32_t TWDT_TIMEOUT_S = 3;
 
 // ============================================================================
-// 3. MAX30102 Register Map & Native 200 Hz (800 SPS / 4x Ave) Configuration
+// 3. MAX30102 Register Map & Native 200 Hz (400 SPS / 2x Ave) Configuration
 // ============================================================================
 
 constexpr uint8_t MAX30102_I2C_ADDR = 0x57;
@@ -120,18 +120,16 @@ constexpr uint8_t BIT_MODE_SHDN  = 0x80; // Bit 7: Hardware shutdown (LEDs off, 
 constexpr uint8_t BIT_MODE_RESET = 0x40; // Bit 6: Soft reset
 constexpr uint8_t VAL_MODE_SPO2  = 0x03; // Mode 011: SpO2 (Red + IR)
 
-// FIFO_CONFIG (0x08) = 0x5F:
-//   SMP_AVE [7:5] = 010 (4 samples averaged)
+// FIFO_CONFIG (0x08) = 0x3F:
+//   SMP_AVE [7:5] = 001 (2 samples averaged)
 //   FIFO_ROLLOVER_EN [4] = 1 (rollover enabled)
 //   FIFO_A_FULL [3:0] = 0xF (17 samples watermark)
-constexpr uint8_t VAL_FIFO_CONFIG_200HZ = 0x5F;
+constexpr uint8_t VAL_FIFO_CONFIG_200HZ = 0x3F;
 
-// SPO2_CONFIG (0x0A) = 0xEF:
-//   Bit 7 = 1 (matches SparkFun setup convention; reserved/high)
+// SPO2_CONFIG (0x0A) = 0x6F:
 //   SPO2_ADC_RGE [6:5] = 11 (16384 nA full scale)
-//   SPO2_SR [4:2] = 100 (800 SPS raw -> 800 / 4 = 200 Hz effective FIFO output)
+//   SPO2_SR [4:2] = 011 (400 SPS raw — max at 411 us / 18-bit; 400 / 2 = 200 Hz effective FIFO output)
 //   LED_PW [1:0] = 11 (411 us pulse width = 18-bit ADC resolution)
-// Note: Masking bits [6:0] yields 0x6F; writing 0xEF or 0x6F sets identical [6:0] fields.
 constexpr uint8_t VAL_SPO2_CONFIG_200HZ = 0x6F;
 
 // Default LED Pulse Amplitudes (0x24 = 36 -> ~7.2 mA)

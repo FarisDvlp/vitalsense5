@@ -12,7 +12,10 @@ from fastapi import WebSocket
 import numpy as np
 
 from vitalsense5.algorithms.core.edge_pipeline import PPGEdgePipeline
-from vitalsense5.algorithms.core.preprocessing import estimate_fast_warmup_bpm
+from vitalsense5.algorithms.core.preprocessing import (
+    estimate_effective_sample_rate,
+    estimate_fast_warmup_bpm,
+)
 from vitalsense5.backend.oximetry_bridge import OximetryWindowEstimator
 
 from .db import utc_now_iso
@@ -93,9 +96,10 @@ class ESP32DeviceProcessor:
             "bpm": None,
         }
 
-    def _fast_warmup_bpm(self, ir_arr: np.ndarray) -> int | None:
+    def _fast_warmup_bpm(self, ir_arr: np.ndarray, *, fs: float | None = None) -> int | None:
+        eff_fs = float(fs) if fs is not None and fs > 0.0 else self._fs
         try:
-            return estimate_fast_warmup_bpm(ir_arr, fs=self._fs)
+            return estimate_fast_warmup_bpm(ir_arr, fs=eff_fs)
         except Exception:
             return None
 
@@ -106,16 +110,26 @@ class ESP32DeviceProcessor:
             ts_arr = np.array(self._ts_buffer, dtype=np.int64)
             finger = self._finger_detected
 
-        if not finger or ir_arr.size < self._fast_bpm_samples:
+        if not finger or ir_arr.size < 100:
+            return dict(self._latest_vitals)
+
+        actual_fs = estimate_effective_sample_rate(ts_arr, nominal_fs=self._fs)
+        if ir_arr.size < max(100, int(round(actual_fs * 5.0))):
             return dict(self._latest_vitals)
 
         pi_pct: float | None = None
         spo2_pct: float | None = None
-        if ir_arr.size >= self._oximetry.window_samples and red_arr.size == ir_arr.size:
-            pi_pct, spo2_pct = self._oximetry.estimate_window(ir_arr, red_arr, ts_arr)
+        ox_min = max(1, int(round(actual_fs * 10.0)))
+        if ir_arr.size >= ox_min and red_arr.size == ir_arr.size:
+            pi_pct, spo2_pct = self._oximetry.estimate_window(ir_arr, red_arr, ts_arr, fs=actual_fs)
 
-        if ir_arr.size < self._window_samples:
-            bpm = self._fast_warmup_bpm(ir_arr)
+        elapsed_s = (
+            float(ts_arr[-1] - ts_arr[0]) / 1000.0
+            if ts_arr.size >= 2 and ts_arr[-1] > ts_arr[0]
+            else (ir_arr.size / actual_fs)
+        )
+        if ir_arr.size < self._window_samples and elapsed_s < 60.0:
+            bpm = self._fast_warmup_bpm(ir_arr, fs=actual_fs)
             with self._lock:
                 self._latest_vitals = {
                     **self._latest_vitals,
@@ -127,7 +141,7 @@ class ESP32DeviceProcessor:
 
         res = self._pipeline.process_window(
             ir_arr,
-            fs=self._fs,
+            fs=actual_fs,
             demographics=demographics,
         )
         rr_d = res.get("rr", {})
@@ -169,7 +183,7 @@ class ESP32DeviceProcessor:
         bpm = (
             int(round(60000.0 / mean_ppi))
             if mean_ppi > 0.0 and math.isfinite(mean_ppi)
-            else self._fast_warmup_bpm(ir_arr)
+            else self._fast_warmup_bpm(ir_arr, fs=actual_fs)
         )
 
         with self._lock:

@@ -76,10 +76,10 @@ static void test_config_constants_and_register_values() {
     assert(config::TELEMETRY_INTERVAL_MS == 1000);
     assert(config::TWDT_TIMEOUT_S == 3);
 
-    // MAX30102 registers for native 200 Hz (800 SPS / 4x FIFO averaging, 18-bit)
+    // MAX30102 registers for native 200 Hz (400 SPS / 2x FIFO averaging, 18-bit)
     assert(config::MAX30102_I2C_ADDR == 0x57);
     assert(config::MAX30102_EXPECTED_PART_ID == 0x15);
-    assert(config::VAL_FIFO_CONFIG_200HZ == 0x5F);
+    assert(config::VAL_FIFO_CONFIG_200HZ == 0x3F);
     assert((config::VAL_SPO2_CONFIG_200HZ & 0x6F) == 0x6F);
     assert(config::VAL_MODE_SPO2 == 0x03);
     assert(config::DEFAULT_LED_RED_PA == 0x24);

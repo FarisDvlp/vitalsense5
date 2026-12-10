@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import glob
+import hashlib
 import importlib
+import importlib.util
+import json
 import logging
 import os
 from pathlib import Path
@@ -15,6 +19,68 @@ from vitalsense5.contracts import AlarmLevel, SystemControlPort
 logger = logging.getLogger(__name__)
 
 _DEFAULT_SERIAL_PORTS: tuple[str, ...] = ("/dev/ttyAMA0", "/dev/ttyUSB0", "COM3")
+
+
+def _resolve_repo_root() -> Path:
+    env_dir = os.environ.get("VITALSENSE5_REPO_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    return Path(__file__).resolve().parents[3]
+
+
+def _resolve_firmware_bin(repo_root: Path) -> Path:
+    return repo_root / "firmware" / "prebuilt" / "firmware.bin"
+
+
+def _detect_esp32_usb_port() -> str | None:
+    """Detect connected ESP32-S3 USB CDC/bridge serial port, excluding RPi5 UART0 (/dev/ttyAMA*)."""
+    acm_candidates: list[str] = []
+    usb_candidates: list[str] = []
+    other_candidates: list[str] = []
+    try:
+        list_ports_mod = importlib.import_module("serial.tools.list_ports")
+        for info in list_ports_mod.comports():
+            dev = getattr(info, "device", None)
+            if not isinstance(dev, str) or not dev:
+                continue
+            if dev.startswith("/dev/ttyAMA"):
+                continue
+            vid = getattr(info, "vid", None)
+            if vid == 0x303A:
+                return dev
+            if "ttyACM" in dev:
+                acm_candidates.append(dev)
+            elif "ttyUSB" in dev or dev.upper().startswith("COM"):
+                usb_candidates.append(dev)
+            else:
+                other_candidates.append(dev)
+    except Exception:
+        pass
+
+    for path in sorted(glob.glob("/dev/ttyACM*")):
+        if path not in acm_candidates:
+            acm_candidates.append(path)
+    for path in sorted(glob.glob("/dev/ttyUSB*")):
+        if path not in usb_candidates:
+            usb_candidates.append(path)
+
+    for bucket in (acm_candidates, usb_candidates, other_candidates):
+        if bucket:
+            return bucket[0]
+    return None
+
+
+def _find_esptool_cmd() -> list[str] | None:
+    for name in ("esptool", "esptool.py"):
+        exe = shutil.which(name)
+        if exe:
+            return [exe]
+    try:
+        if importlib.util.find_spec("esptool") is not None:
+            return [sys.executable, "-m", "esptool"]
+    except Exception:
+        pass
+    return None
 
 
 def _discover_serial_ports() -> list[str]:
@@ -134,6 +200,111 @@ class LinuxRPiSystemControl:
     def list_serial_ports(self) -> list[str]:
         return _discover_serial_ports()
 
+    def flash_esp32_firmware(self, *, port: str | None = None) -> tuple[bool, str]:
+        repo_root = _resolve_repo_root()
+        fw_bin = _resolve_firmware_bin(repo_root)
+        if not fw_bin.is_file():
+            return False, f"Prebuilt firmware not found: {fw_bin}"
+
+        meta_path = fw_bin.parent / "metadata.json"
+        offset = "0x10000"
+        baud = "460800"
+        chip = "esp32s3"
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                expected_sha = str(meta.get("sha256", "")).strip().lower()
+                if expected_sha:
+                    actual_sha = hashlib.sha256(fw_bin.read_bytes()).hexdigest().lower()
+                    if actual_sha != expected_sha:
+                        return False, "Firmware SHA-256 mismatch — re-pull repository"
+                offset = str(meta.get("flash_offset", offset))
+                baud = str(meta.get("baudrate", baud))
+                chip = str(meta.get("chip", chip))
+            except Exception as exc:
+                return False, f"Invalid firmware metadata: {exc}"
+
+        usb_port = port or _detect_esp32_usb_port()
+        if not usb_port:
+            return False, "No ESP32 USB port found — connect ESP32-S3 via USB-C"
+
+        esptool_cmd = _find_esptool_cmd()
+        if not esptool_cmd:
+            return False, "esptool not installed (run: sudo apt install -y esptool)"
+
+        try:
+            proc = subprocess.run(
+                [
+                    *esptool_cmd,
+                    "--chip",
+                    chip,
+                    "--port",
+                    usb_port,
+                    "--baud",
+                    baud,
+                    "write_flash",
+                    offset,
+                    str(fw_bin),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=90.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True, f"ESP32-S3 flashed on {usb_port}"
+            detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+            short_err = detail[-1] if detail else f"rc={proc.returncode}"
+            return False, f"Flash failed: {short_err}"
+        except Exception as exc:
+            return False, f"Flash failed: {exc}"
+
+    def update_app_and_flash_esp32(self, *, port: str | None = None) -> tuple[bool, str]:
+        repo_root = _resolve_repo_root()
+        git_bin = shutil.which("git")
+        if not git_bin:
+            return False, "git not installed"
+
+        try:
+            # Discard tracked runtime log modifications before fast-forward pull
+            subprocess.run(
+                [git_bin, "-C", str(repo_root), "checkout", "--", "logs/vitalsense5.log"],
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+            )
+            pull_proc = subprocess.run(
+                [git_bin, "-C", str(repo_root), "pull", "--ff-only"],
+                capture_output=True,
+                text=True,
+                timeout=60.0,
+                check=False,
+            )
+            if pull_proc.returncode != 0:
+                detail = (pull_proc.stderr or pull_proc.stdout or "").strip().splitlines()
+                err = detail[-1] if detail else f"rc={pull_proc.returncode}"
+                return False, f"Git pull failed: {err}"
+
+            pip_proc = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--no-deps", "-e", str(repo_root)],
+                capture_output=True,
+                text=True,
+                timeout=120.0,
+                check=False,
+            )
+            if pip_proc.returncode != 0:
+                detail = (pip_proc.stderr or pip_proc.stdout or "").strip().splitlines()
+                err = detail[-1] if detail else f"rc={pip_proc.returncode}"
+                return False, f"Pip install failed: {err}"
+        except Exception as exc:
+            return False, f"Update failed: {exc}"
+
+        ok, msg = self.flash_esp32_firmware(port=port)
+        if not ok:
+            return False, f"App updated, but {msg}"
+        return True, f"App updated & {msg} — restarting..."
+
 
 class DesktopMockSystemControl:
     """Safe desktop / test SystemControlPort that simulates OS power & lifecycle actions."""
@@ -166,6 +337,14 @@ class DesktopMockSystemControl:
 
     def list_serial_ports(self) -> list[str]:
         return _discover_serial_ports()
+
+    def flash_esp32_firmware(self, *, port: str | None = None) -> tuple[bool, str]:
+        self.actions_triggered.append("flash_esp32")
+        return True, "Simulated ESP32-S3 flash (desktop mode)"
+
+    def update_app_and_flash_esp32(self, *, port: str | None = None) -> tuple[bool, str]:
+        self.actions_triggered.append("update_and_flash_esp32")
+        return True, "Simulated update & ESP32-S3 flash (desktop mode)"
 
 
 class NoOpAlarmAudio:
