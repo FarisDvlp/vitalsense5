@@ -44,7 +44,8 @@ enum class CommandType : uint8_t {
     SET_LED_CURRENT  = 2, // {"cmd":"set_led_current","red":0..255,"ir":0..255}
     SET_IR_THRESHOLD = 3, // {"cmd":"set_ir_threshold","threshold":10000..200000}
     RESET_SENSOR     = 4, // {"cmd":"reset_sensor"}
-    GET_STATUS       = 5  // {"cmd":"get_status"}
+    GET_STATUS       = 5, // {"cmd":"get_status"}
+    OTA_BEGIN        = 6  // {"cmd":"ota_begin","size":<bytes>,"md5":"<32hex>"}
 };
 
 /**
@@ -85,6 +86,8 @@ struct FirmwareCommand {
     uint8_t          led_red_pa;
     uint8_t          led_ir_pa;
     uint32_t         ir_threshold;
+    uint32_t         ota_size;
+    char             ota_md5[33];
 };
 
 /**

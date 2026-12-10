@@ -6,7 +6,9 @@
   "sample_rate_hz": 200,
   "fifo_config": "0x3F",
   "spo2_config": "0x6F",
-  "size_bytes": 326528,
-  "sha256": "199fb7d171f38fed45981f506872df63dc32ffb24c8dd26a7124a5ef8d0ae370",
-  "built_at_utc": "2026-12-10T09:58:08.864449+00:00"
+  "uart_ota": true,
+  "size_bytes": 333696,
+  "md5": "b64b3d56eee3c608ed25e9823247cdcb",
+  "sha256": "2553119603226a9aa4353f7e5bfa61ffc91df88ec445a2ab5bb79d6f303f3b26",
+  "built_at_utc": "2026-12-10T10:18:38.154502+00:00"
 }

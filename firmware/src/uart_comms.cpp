@@ -12,6 +12,7 @@
 #include <string.h>
 
 #ifdef ARDUINO
+#include <Update.h>
 #include <esp_task_wdt.h>
 #endif
 
@@ -167,6 +168,46 @@ bool parseDownstreamCommandJson(
         return true;
     }
 
+    // 6. ota_begin: {"cmd":"ota_begin","size":326528,"md5":"<32hex>"}
+    if (strcmp(cmd_str, "ota_begin") == 0) {
+        if (!doc["size"].is<uint32_t>() || !doc["md5"].is<const char*>()) {
+            snprintf(
+                ack_buf,
+                ack_buf_size,
+                "{\"type\":\"err\",\"cmd\":\"ota_begin\",\"ok\":0,\"err\":\"missing_size_or_md5\"}\n"
+            );
+            return false;
+        }
+        const uint32_t ota_sz = doc["size"].as<uint32_t>();
+        const char* md5_str = doc["md5"].as<const char*>();
+        if (ota_sz == 0 || md5_str == nullptr || strlen(md5_str) != 32) {
+            snprintf(
+                ack_buf,
+                ack_buf_size,
+                "{\"type\":\"err\",\"cmd\":\"ota_begin\",\"ok\":0,\"err\":\"invalid_size_or_md5\"}\n"
+            );
+            return false;
+        }
+        for (size_t i = 0; i < 32; ++i) {
+            const char c = md5_str[i];
+            const bool is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!is_hex) {
+                snprintf(
+                    ack_buf,
+                    ack_buf_size,
+                    "{\"type\":\"err\",\"cmd\":\"ota_begin\",\"ok\":0,\"err\":\"invalid_md5_hex\"}\n"
+                );
+                return false;
+            }
+        }
+        out_cmd->type = CommandType::OTA_BEGIN;
+        out_cmd->ota_size = ota_sz;
+        memcpy(out_cmd->ota_md5, md5_str, 32);
+        out_cmd->ota_md5[32] = '\0';
+        snprintf(ack_buf, ack_buf_size, "{\"type\":\"ack\",\"cmd\":\"ota_begin\",\"ok\":1,\"chunk_size\":512}\n");
+        return true;
+    }
+
     snprintf(ack_buf, ack_buf_size, "{\"type\":\"err\",\"cmd\":\"unknown\",\"ok\":0,\"err\":\"unknown_cmd\"}\n");
     return false;
 }
@@ -197,6 +238,138 @@ static void emitTelemetryPacketNow() {
     const int len = formatTelemetryNdjson(line_buf, sizeof(line_buf), snapshot);
     if (len > 0) {
         Serial1.write(reinterpret_cast<const uint8_t*>(line_buf), static_cast<size_t>(len));
+    }
+}
+
+static uint32_t crc32Update(const uint8_t* data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFUL;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= static_cast<uint32_t>(data[i]);
+        for (uint8_t b = 0; b < 8; ++b) {
+            crc = (crc & 1U) ? ((crc >> 1) ^ 0xEDB88320UL) : (crc >> 1);
+        }
+    }
+    return crc ^ 0xFFFFFFFFUL;
+}
+
+static void drainPpgQueueSilently() {
+    PpgSampleFrame dump{};
+    while (g_ppgSampleQueue != nullptr && xQueueReceive(g_ppgSampleQueue, &dump, 0) == pdTRUE) {
+        // Discard samples while UART OTA owns Serial1
+    }
+}
+
+static bool readExactSerial1Bytes(uint8_t* dst, size_t len, uint32_t timeout_ms) {
+    size_t got = 0;
+    const uint32_t start = millis();
+    while (got < len) {
+        esp_task_wdt_reset();
+        drainPpgQueueSilently();
+        if (Serial1.available() > 0) {
+            const int b = Serial1.read();
+            if (b >= 0) {
+                dst[got++] = static_cast<uint8_t>(b);
+                continue;
+            }
+        }
+        if ((millis() - start) >= timeout_ms) {
+            return false;
+        }
+        delay(1);
+    }
+    return true;
+}
+
+static void runUartOtaSession(uint32_t total_size, const char* md5_hex) {
+    if (!Update.begin(total_size, U_FLASH)) {
+        Serial1.print("{\"type\":\"err\",\"cmd\":\"ota_begin\",\"ok\":0,\"err\":\"update_begin_failed\"}\n");
+        Serial1.flush();
+        return;
+    }
+    Update.setMD5(md5_hex);
+    Serial1.print("{\"type\":\"ack\",\"cmd\":\"ota_begin\",\"ok\":1,\"chunk_size\":512}\n");
+    Serial1.flush();
+
+    uint8_t payload[512];
+    uint32_t written_total = 0;
+
+    while (written_total < total_size) {
+        uint8_t hdr[4];
+        if (!readExactSerial1Bytes(hdr, 4, 5000UL)) {
+            Update.abort();
+            Serial1.print("{\"type\":\"err\",\"cmd\":\"ota_chunk\",\"ok\":0,\"err\":\"timeout\"}\n");
+            Serial1.flush();
+            return;
+        }
+        if (hdr[0] != 0xAAU || hdr[1] != 0x55U) {
+            Update.abort();
+            Serial1.print("{\"type\":\"err\",\"cmd\":\"ota_chunk\",\"ok\":0,\"err\":\"bad_magic\"}\n");
+            Serial1.flush();
+            return;
+        }
+        const uint16_t chunk_len = static_cast<uint16_t>(hdr[2]) | (static_cast<uint16_t>(hdr[3]) << 8);
+        if (chunk_len == 0 || chunk_len > sizeof(payload) || (written_total + chunk_len) > total_size) {
+            Update.abort();
+            Serial1.print("{\"type\":\"err\",\"cmd\":\"ota_chunk\",\"ok\":0,\"err\":\"bad_length\"}\n");
+            Serial1.flush();
+            return;
+        }
+        if (!readExactSerial1Bytes(payload, chunk_len, 5000UL)) {
+            Update.abort();
+            Serial1.print("{\"type\":\"err\",\"cmd\":\"ota_chunk\",\"ok\":0,\"err\":\"payload_timeout\"}\n");
+            Serial1.flush();
+            return;
+        }
+        uint8_t crc_bytes[4];
+        if (!readExactSerial1Bytes(crc_bytes, 4, 2000UL)) {
+            Update.abort();
+            Serial1.print("{\"type\":\"err\",\"cmd\":\"ota_chunk\",\"ok\":0,\"err\":\"crc_timeout\"}\n");
+            Serial1.flush();
+            return;
+        }
+        const uint32_t expected_crc =
+            static_cast<uint32_t>(crc_bytes[0]) |
+            (static_cast<uint32_t>(crc_bytes[1]) << 8) |
+            (static_cast<uint32_t>(crc_bytes[2]) << 16) |
+            (static_cast<uint32_t>(crc_bytes[3]) << 24);
+        if (crc32Update(payload, chunk_len) != expected_crc) {
+            Update.abort();
+            Serial1.print("{\"type\":\"err\",\"cmd\":\"ota_chunk\",\"ok\":0,\"err\":\"crc_mismatch\"}\n");
+            Serial1.flush();
+            return;
+        }
+
+        const size_t w = Update.write(payload, chunk_len);
+        if (w != chunk_len) {
+            Update.abort();
+            Serial1.print("{\"type\":\"err\",\"cmd\":\"ota_chunk\",\"ok\":0,\"err\":\"flash_write_failed\"}\n");
+            Serial1.flush();
+            return;
+        }
+        written_total += chunk_len;
+
+        if (written_total < total_size) {
+            char chunk_ack[96];
+            snprintf(
+                chunk_ack,
+                sizeof(chunk_ack),
+                "{\"type\":\"ack\",\"cmd\":\"ota_chunk\",\"ok\":1,\"offset\":%lu}\n",
+                static_cast<unsigned long>(written_total)
+            );
+            Serial1.print(chunk_ack);
+            Serial1.flush();
+        }
+    }
+
+    if (Update.end(true) && Update.isFinished()) {
+        Serial1.print("{\"type\":\"ack\",\"cmd\":\"ota_end\",\"ok\":1}\n");
+        Serial1.flush();
+        delay(150);
+        ESP.restart();
+    } else {
+        Update.abort();
+        Serial1.print("{\"type\":\"err\",\"cmd\":\"ota_end\",\"ok\":0,\"err\":\"md5_or_end_failed\"}\n");
+        Serial1.flush();
     }
 }
 
@@ -270,6 +443,10 @@ void taskUartCommsEntry(void* pvParameters) {
                         // Handled directly on Core 0
                         s_immediateTelemetryRequested = true;
                         Serial1.print(ack_buf);
+                    } else if (cmd.type == CommandType::OTA_BEGIN) {
+                        runUartOtaSession(cmd.ota_size, cmd.ota_md5);
+                        rx_pos = 0;
+                        break;
                     } else if (g_cmdQueue == nullptr ||
                                xQueueSend(g_cmdQueue, &cmd, 0) != pdTRUE) {
                         // Queue full or unavailable: report failure instead of false ok:1

@@ -545,6 +545,8 @@ def test_prebuilt_firmware_and_esp32_flash_update_actions(
     assert fw_bin.is_file() and fw_bin.stat().st_size > 100_000
     assert meta_path.is_file()
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["uart_ota"] is True
+    assert isinstance(meta.get("md5"), str) and len(meta["md5"]) == 32
     assert meta["chip"] == "esp32s3"
     assert meta["flash_offset"] == "0x10000"
     assert meta["fifo_config"] == "0x3F"
@@ -562,6 +564,94 @@ def test_prebuilt_firmware_and_esp32_flash_update_actions(
     monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: "/dev/ttyACM0")
     monkeypatch.setattr("vitalsense5.adapters.system_control._find_esptool_cmd", lambda: ["/usr/bin/esptool"])
     monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", lambda name: "/usr/bin/git" if name == "git" else None)
+    monkeypatch.setattr(LinuxRPiSystemControl, "_resolve_uart_port_and_baud", staticmethod(lambda: ("/dev/ttyAMA0", 460800)))
+
+    # 1) Primary UART OTA success path (without calling esptool)
+    import io
+    import struct
+    import sys
+    import types
+    import zlib
+
+    class _FakeSerial:
+        def __init__(self, port, baudrate, timeout=0.5, write_timeout=2.0):
+            self.port = port
+            self.baudrate = baudrate
+            self._rx = io.BytesIO()
+            self._buf = bytearray()
+            self._expected_size = 0
+            self._received = 0
+            self._chunks = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def reset_input_buffer(self):
+            pass
+
+        def reset_output_buffer(self):
+            pass
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+        def _push_line(self, obj: dict):
+            pos = self._rx.tell()
+            rest = self._rx.read()
+            self._rx = io.BytesIO(rest + (json.dumps(obj) + "\n").encode("utf-8"))
+            self._rx.seek(0)
+
+        def write(self, data: bytes):
+            self._buf.extend(data)
+            # Parse JSON command lines
+            if b"\n" in self._buf and not self._buf.startswith(b"\xaa\x55"):
+                line, rest = bytes(self._buf).split(b"\n", 1)
+                self._buf = bytearray(rest)
+                cmd = json.loads(line.decode("utf-8"))
+                if cmd.get("cmd") == "ota_begin":
+                    self._expected_size = int(cmd["size"])
+                    self._push_line({"type": "ack", "cmd": "ota_begin", "ok": 1, "chunk_size": 512})
+                return len(data)
+
+            # Parse binary chunk frames: [0xAA, 0x55, len_le, payload, crc32_le]
+            while len(self._buf) >= 8 and self._buf[0] == 0xAA and self._buf[1] == 0x55:
+                length = struct.unpack_from("<H", self._buf, 2)[0]
+                total = 4 + length + 4
+                if len(self._buf) < total:
+                    break
+                payload = bytes(self._buf[4 : 4 + length])
+                crc_got = struct.unpack_from("<I", self._buf, 4 + length)[0]
+                assert crc_got == (zlib.crc32(payload) & 0xFFFFFFFF)
+                del self._buf[:total]
+                self._received += length
+                self._chunks += 1
+                self._push_line({"type": "ack", "cmd": "ota_chunk", "ok": 1, "offset": self._received})
+                if self._received == self._expected_size:
+                    self._push_line({"type": "ack", "cmd": "ota_end", "ok": 1, "size": self._received})
+            return len(data)
+
+        def readline(self):
+            return self._rx.readline()
+
+    fake_serial_mod = types.SimpleNamespace(Serial=_FakeSerial)
+    monkeypatch.setitem(sys.modules, "serial", fake_serial_mod)
+
+    ok_uart, msg_uart = ctrl.flash_esp32_firmware()
+    assert ok_uart is True and "UART OTA" in msg_uart and "/dev/ttyAMA0" in msg_uart
+    assert recorded_cmds == []
+
+    # 2) Automatic USB-C esptool fallback when running ESP32 lacks UART OTA support
+    monkeypatch.setattr(
+        LinuxRPiSystemControl,
+        "_flash_via_uart_ota",
+        staticmethod(lambda *args, **kwargs: (False, "ESP32 rejected OTA: unknown_cmd", True)),
+    )
 
     ok_flash, msg_flash = ctrl.flash_esp32_firmware()
     assert ok_flash is True and "/dev/ttyACM0" in msg_flash
@@ -576,10 +666,10 @@ def test_prebuilt_firmware_and_esp32_flash_update_actions(
     assert any("pip" in c and "--no-deps" in c for c in recorded_cmds)
     assert any("write_flash" in c and "0x10000" in c for c in recorded_cmds)
 
-    # Error guard: missing USB port
+    # Error guard: missing USB port during fallback
     monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: None)
     ok_no_port, msg_no_port = ctrl.flash_esp32_firmware()
-    assert ok_no_port is False and "USB" in msg_no_port
+    assert ok_no_port is False and "one-time USB-C flash" in msg_no_port
 
     # 2. UI SettingsCoordinator action wiring via DesktopMockSystemControl
     store = InMemorySettingsStore()
@@ -672,6 +762,8 @@ def test_prebuilt_firmware_and_esp32_flash_update_actions(
     assert fw_bin.is_file() and fw_bin.stat().st_size > 100_000
     assert meta_path.is_file()
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["uart_ota"] is True
+    assert isinstance(meta.get("md5"), str) and len(meta["md5"]) == 32
     assert meta["chip"] == "esp32s3"
     assert meta["flash_offset"] == "0x10000"
     assert meta["fifo_config"] == "0x3F"
@@ -689,6 +781,94 @@ def test_prebuilt_firmware_and_esp32_flash_update_actions(
     monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: "/dev/ttyACM0")
     monkeypatch.setattr("vitalsense5.adapters.system_control._find_esptool_cmd", lambda: ["/usr/bin/esptool"])
     monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", lambda name: "/usr/bin/git" if name == "git" else None)
+    monkeypatch.setattr(LinuxRPiSystemControl, "_resolve_uart_port_and_baud", staticmethod(lambda: ("/dev/ttyAMA0", 460800)))
+
+    # 1) Primary UART OTA success path (without calling esptool)
+    import io
+    import struct
+    import sys
+    import types
+    import zlib
+
+    class _FakeSerial:
+        def __init__(self, port, baudrate, timeout=0.5, write_timeout=2.0):
+            self.port = port
+            self.baudrate = baudrate
+            self._rx = io.BytesIO()
+            self._buf = bytearray()
+            self._expected_size = 0
+            self._received = 0
+            self._chunks = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def reset_input_buffer(self):
+            pass
+
+        def reset_output_buffer(self):
+            pass
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+        def _push_line(self, obj: dict):
+            pos = self._rx.tell()
+            rest = self._rx.read()
+            self._rx = io.BytesIO(rest + (json.dumps(obj) + "\n").encode("utf-8"))
+            self._rx.seek(0)
+
+        def write(self, data: bytes):
+            self._buf.extend(data)
+            # Parse JSON command lines
+            if b"\n" in self._buf and not self._buf.startswith(b"\xaa\x55"):
+                line, rest = bytes(self._buf).split(b"\n", 1)
+                self._buf = bytearray(rest)
+                cmd = json.loads(line.decode("utf-8"))
+                if cmd.get("cmd") == "ota_begin":
+                    self._expected_size = int(cmd["size"])
+                    self._push_line({"type": "ack", "cmd": "ota_begin", "ok": 1, "chunk_size": 512})
+                return len(data)
+
+            # Parse binary chunk frames: [0xAA, 0x55, len_le, payload, crc32_le]
+            while len(self._buf) >= 8 and self._buf[0] == 0xAA and self._buf[1] == 0x55:
+                length = struct.unpack_from("<H", self._buf, 2)[0]
+                total = 4 + length + 4
+                if len(self._buf) < total:
+                    break
+                payload = bytes(self._buf[4 : 4 + length])
+                crc_got = struct.unpack_from("<I", self._buf, 4 + length)[0]
+                assert crc_got == (zlib.crc32(payload) & 0xFFFFFFFF)
+                del self._buf[:total]
+                self._received += length
+                self._chunks += 1
+                self._push_line({"type": "ack", "cmd": "ota_chunk", "ok": 1, "offset": self._received})
+                if self._received == self._expected_size:
+                    self._push_line({"type": "ack", "cmd": "ota_end", "ok": 1, "size": self._received})
+            return len(data)
+
+        def readline(self):
+            return self._rx.readline()
+
+    fake_serial_mod = types.SimpleNamespace(Serial=_FakeSerial)
+    monkeypatch.setitem(sys.modules, "serial", fake_serial_mod)
+
+    ok_uart, msg_uart = ctrl.flash_esp32_firmware()
+    assert ok_uart is True and "UART OTA" in msg_uart and "/dev/ttyAMA0" in msg_uart
+    assert recorded_cmds == []
+
+    # 2) Automatic USB-C esptool fallback when running ESP32 lacks UART OTA support
+    monkeypatch.setattr(
+        LinuxRPiSystemControl,
+        "_flash_via_uart_ota",
+        staticmethod(lambda *args, **kwargs: (False, "ESP32 rejected OTA: unknown_cmd", True)),
+    )
 
     ok_flash, msg_flash = ctrl.flash_esp32_firmware()
     assert ok_flash is True and "/dev/ttyACM0" in msg_flash
@@ -703,10 +883,10 @@ def test_prebuilt_firmware_and_esp32_flash_update_actions(
     assert any("pip" in c and "--no-deps" in c for c in recorded_cmds)
     assert any("write_flash" in c and "0x10000" in c for c in recorded_cmds)
 
-    # Error guard: missing USB port
+    # Error guard: missing USB port during fallback
     monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: None)
     ok_no_port, msg_no_port = ctrl.flash_esp32_firmware()
-    assert ok_no_port is False and "USB" in msg_no_port
+    assert ok_no_port is False and "one-time USB-C flash" in msg_no_port
 
     # 2. UI SettingsCoordinator action wiring via DesktopMockSystemControl
     store = InMemorySettingsStore()
@@ -826,6 +1006,8 @@ def test_prebuilt_firmware_and_esp32_flash_update_actions(
     assert fw_bin.is_file() and fw_bin.stat().st_size > 100_000
     assert meta_path.is_file()
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["uart_ota"] is True
+    assert isinstance(meta.get("md5"), str) and len(meta["md5"]) == 32
     assert meta["chip"] == "esp32s3"
     assert meta["flash_offset"] == "0x10000"
     assert meta["fifo_config"] == "0x3F"
@@ -843,6 +1025,94 @@ def test_prebuilt_firmware_and_esp32_flash_update_actions(
     monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: "/dev/ttyACM0")
     monkeypatch.setattr("vitalsense5.adapters.system_control._find_esptool_cmd", lambda: ["/usr/bin/esptool"])
     monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", lambda name: "/usr/bin/git" if name == "git" else None)
+    monkeypatch.setattr(LinuxRPiSystemControl, "_resolve_uart_port_and_baud", staticmethod(lambda: ("/dev/ttyAMA0", 460800)))
+
+    # 1) Primary UART OTA success path (without calling esptool)
+    import io
+    import struct
+    import sys
+    import types
+    import zlib
+
+    class _FakeSerial:
+        def __init__(self, port, baudrate, timeout=0.5, write_timeout=2.0):
+            self.port = port
+            self.baudrate = baudrate
+            self._rx = io.BytesIO()
+            self._buf = bytearray()
+            self._expected_size = 0
+            self._received = 0
+            self._chunks = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def reset_input_buffer(self):
+            pass
+
+        def reset_output_buffer(self):
+            pass
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+        def _push_line(self, obj: dict):
+            pos = self._rx.tell()
+            rest = self._rx.read()
+            self._rx = io.BytesIO(rest + (json.dumps(obj) + "\n").encode("utf-8"))
+            self._rx.seek(0)
+
+        def write(self, data: bytes):
+            self._buf.extend(data)
+            # Parse JSON command lines
+            if b"\n" in self._buf and not self._buf.startswith(b"\xaa\x55"):
+                line, rest = bytes(self._buf).split(b"\n", 1)
+                self._buf = bytearray(rest)
+                cmd = json.loads(line.decode("utf-8"))
+                if cmd.get("cmd") == "ota_begin":
+                    self._expected_size = int(cmd["size"])
+                    self._push_line({"type": "ack", "cmd": "ota_begin", "ok": 1, "chunk_size": 512})
+                return len(data)
+
+            # Parse binary chunk frames: [0xAA, 0x55, len_le, payload, crc32_le]
+            while len(self._buf) >= 8 and self._buf[0] == 0xAA and self._buf[1] == 0x55:
+                length = struct.unpack_from("<H", self._buf, 2)[0]
+                total = 4 + length + 4
+                if len(self._buf) < total:
+                    break
+                payload = bytes(self._buf[4 : 4 + length])
+                crc_got = struct.unpack_from("<I", self._buf, 4 + length)[0]
+                assert crc_got == (zlib.crc32(payload) & 0xFFFFFFFF)
+                del self._buf[:total]
+                self._received += length
+                self._chunks += 1
+                self._push_line({"type": "ack", "cmd": "ota_chunk", "ok": 1, "offset": self._received})
+                if self._received == self._expected_size:
+                    self._push_line({"type": "ack", "cmd": "ota_end", "ok": 1, "size": self._received})
+            return len(data)
+
+        def readline(self):
+            return self._rx.readline()
+
+    fake_serial_mod = types.SimpleNamespace(Serial=_FakeSerial)
+    monkeypatch.setitem(sys.modules, "serial", fake_serial_mod)
+
+    ok_uart, msg_uart = ctrl.flash_esp32_firmware()
+    assert ok_uart is True and "UART OTA" in msg_uart and "/dev/ttyAMA0" in msg_uart
+    assert recorded_cmds == []
+
+    # 2) Automatic USB-C esptool fallback when running ESP32 lacks UART OTA support
+    monkeypatch.setattr(
+        LinuxRPiSystemControl,
+        "_flash_via_uart_ota",
+        staticmethod(lambda *args, **kwargs: (False, "ESP32 rejected OTA: unknown_cmd", True)),
+    )
 
     ok_flash, msg_flash = ctrl.flash_esp32_firmware()
     assert ok_flash is True and "/dev/ttyACM0" in msg_flash
@@ -857,10 +1127,10 @@ def test_prebuilt_firmware_and_esp32_flash_update_actions(
     assert any("pip" in c and "--no-deps" in c for c in recorded_cmds)
     assert any("write_flash" in c and "0x10000" in c for c in recorded_cmds)
 
-    # Error guard: missing USB port
+    # Error guard: missing USB port during fallback
     monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: None)
     ok_no_port, msg_no_port = ctrl.flash_esp32_firmware()
-    assert ok_no_port is False and "USB" in msg_no_port
+    assert ok_no_port is False and "one-time USB-C flash" in msg_no_port
 
     # 2. UI SettingsCoordinator action wiring via DesktopMockSystemControl
     store = InMemorySettingsStore()
@@ -984,6 +1254,8 @@ def test_prebuilt_firmware_and_esp32_flash_update_actions(
     assert fw_bin.is_file() and fw_bin.stat().st_size > 100_000
     assert meta_path.is_file()
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["uart_ota"] is True
+    assert isinstance(meta.get("md5"), str) and len(meta["md5"]) == 32
     assert meta["chip"] == "esp32s3"
     assert meta["flash_offset"] == "0x10000"
     assert meta["fifo_config"] == "0x3F"
@@ -1001,6 +1273,94 @@ def test_prebuilt_firmware_and_esp32_flash_update_actions(
     monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: "/dev/ttyACM0")
     monkeypatch.setattr("vitalsense5.adapters.system_control._find_esptool_cmd", lambda: ["/usr/bin/esptool"])
     monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", lambda name: "/usr/bin/git" if name == "git" else None)
+    monkeypatch.setattr(LinuxRPiSystemControl, "_resolve_uart_port_and_baud", staticmethod(lambda: ("/dev/ttyAMA0", 460800)))
+
+    # 1) Primary UART OTA success path (without calling esptool)
+    import io
+    import struct
+    import sys
+    import types
+    import zlib
+
+    class _FakeSerial:
+        def __init__(self, port, baudrate, timeout=0.5, write_timeout=2.0):
+            self.port = port
+            self.baudrate = baudrate
+            self._rx = io.BytesIO()
+            self._buf = bytearray()
+            self._expected_size = 0
+            self._received = 0
+            self._chunks = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def reset_input_buffer(self):
+            pass
+
+        def reset_output_buffer(self):
+            pass
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+        def _push_line(self, obj: dict):
+            pos = self._rx.tell()
+            rest = self._rx.read()
+            self._rx = io.BytesIO(rest + (json.dumps(obj) + "\n").encode("utf-8"))
+            self._rx.seek(0)
+
+        def write(self, data: bytes):
+            self._buf.extend(data)
+            # Parse JSON command lines
+            if b"\n" in self._buf and not self._buf.startswith(b"\xaa\x55"):
+                line, rest = bytes(self._buf).split(b"\n", 1)
+                self._buf = bytearray(rest)
+                cmd = json.loads(line.decode("utf-8"))
+                if cmd.get("cmd") == "ota_begin":
+                    self._expected_size = int(cmd["size"])
+                    self._push_line({"type": "ack", "cmd": "ota_begin", "ok": 1, "chunk_size": 512})
+                return len(data)
+
+            # Parse binary chunk frames: [0xAA, 0x55, len_le, payload, crc32_le]
+            while len(self._buf) >= 8 and self._buf[0] == 0xAA and self._buf[1] == 0x55:
+                length = struct.unpack_from("<H", self._buf, 2)[0]
+                total = 4 + length + 4
+                if len(self._buf) < total:
+                    break
+                payload = bytes(self._buf[4 : 4 + length])
+                crc_got = struct.unpack_from("<I", self._buf, 4 + length)[0]
+                assert crc_got == (zlib.crc32(payload) & 0xFFFFFFFF)
+                del self._buf[:total]
+                self._received += length
+                self._chunks += 1
+                self._push_line({"type": "ack", "cmd": "ota_chunk", "ok": 1, "offset": self._received})
+                if self._received == self._expected_size:
+                    self._push_line({"type": "ack", "cmd": "ota_end", "ok": 1, "size": self._received})
+            return len(data)
+
+        def readline(self):
+            return self._rx.readline()
+
+    fake_serial_mod = types.SimpleNamespace(Serial=_FakeSerial)
+    monkeypatch.setitem(sys.modules, "serial", fake_serial_mod)
+
+    ok_uart, msg_uart = ctrl.flash_esp32_firmware()
+    assert ok_uart is True and "UART OTA" in msg_uart and "/dev/ttyAMA0" in msg_uart
+    assert recorded_cmds == []
+
+    # 2) Automatic USB-C esptool fallback when running ESP32 lacks UART OTA support
+    monkeypatch.setattr(
+        LinuxRPiSystemControl,
+        "_flash_via_uart_ota",
+        staticmethod(lambda *args, **kwargs: (False, "ESP32 rejected OTA: unknown_cmd", True)),
+    )
 
     ok_flash, msg_flash = ctrl.flash_esp32_firmware()
     assert ok_flash is True and "/dev/ttyACM0" in msg_flash
@@ -1015,10 +1375,10 @@ def test_prebuilt_firmware_and_esp32_flash_update_actions(
     assert any("pip" in c and "--no-deps" in c for c in recorded_cmds)
     assert any("write_flash" in c and "0x10000" in c for c in recorded_cmds)
 
-    # Error guard: missing USB port
+    # Error guard: missing USB port during fallback
     monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: None)
     ok_no_port, msg_no_port = ctrl.flash_esp32_firmware()
-    assert ok_no_port is False and "USB" in msg_no_port
+    assert ok_no_port is False and "one-time USB-C flash" in msg_no_port
 
     # 2. UI SettingsCoordinator action wiring via DesktopMockSystemControl
     store = InMemorySettingsStore()
@@ -1118,6 +1478,8 @@ def test_prebuilt_firmware_and_esp32_flash_update_actions(
     assert fw_bin.is_file() and fw_bin.stat().st_size > 100_000
     assert meta_path.is_file()
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["uart_ota"] is True
+    assert isinstance(meta.get("md5"), str) and len(meta["md5"]) == 32
     assert meta["chip"] == "esp32s3"
     assert meta["flash_offset"] == "0x10000"
     assert meta["fifo_config"] == "0x3F"
@@ -1135,6 +1497,94 @@ def test_prebuilt_firmware_and_esp32_flash_update_actions(
     monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: "/dev/ttyACM0")
     monkeypatch.setattr("vitalsense5.adapters.system_control._find_esptool_cmd", lambda: ["/usr/bin/esptool"])
     monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", lambda name: "/usr/bin/git" if name == "git" else None)
+    monkeypatch.setattr(LinuxRPiSystemControl, "_resolve_uart_port_and_baud", staticmethod(lambda: ("/dev/ttyAMA0", 460800)))
+
+    # 1) Primary UART OTA success path (without calling esptool)
+    import io
+    import struct
+    import sys
+    import types
+    import zlib
+
+    class _FakeSerial:
+        def __init__(self, port, baudrate, timeout=0.5, write_timeout=2.0):
+            self.port = port
+            self.baudrate = baudrate
+            self._rx = io.BytesIO()
+            self._buf = bytearray()
+            self._expected_size = 0
+            self._received = 0
+            self._chunks = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def reset_input_buffer(self):
+            pass
+
+        def reset_output_buffer(self):
+            pass
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+        def _push_line(self, obj: dict):
+            pos = self._rx.tell()
+            rest = self._rx.read()
+            self._rx = io.BytesIO(rest + (json.dumps(obj) + "\n").encode("utf-8"))
+            self._rx.seek(0)
+
+        def write(self, data: bytes):
+            self._buf.extend(data)
+            # Parse JSON command lines
+            if b"\n" in self._buf and not self._buf.startswith(b"\xaa\x55"):
+                line, rest = bytes(self._buf).split(b"\n", 1)
+                self._buf = bytearray(rest)
+                cmd = json.loads(line.decode("utf-8"))
+                if cmd.get("cmd") == "ota_begin":
+                    self._expected_size = int(cmd["size"])
+                    self._push_line({"type": "ack", "cmd": "ota_begin", "ok": 1, "chunk_size": 512})
+                return len(data)
+
+            # Parse binary chunk frames: [0xAA, 0x55, len_le, payload, crc32_le]
+            while len(self._buf) >= 8 and self._buf[0] == 0xAA and self._buf[1] == 0x55:
+                length = struct.unpack_from("<H", self._buf, 2)[0]
+                total = 4 + length + 4
+                if len(self._buf) < total:
+                    break
+                payload = bytes(self._buf[4 : 4 + length])
+                crc_got = struct.unpack_from("<I", self._buf, 4 + length)[0]
+                assert crc_got == (zlib.crc32(payload) & 0xFFFFFFFF)
+                del self._buf[:total]
+                self._received += length
+                self._chunks += 1
+                self._push_line({"type": "ack", "cmd": "ota_chunk", "ok": 1, "offset": self._received})
+                if self._received == self._expected_size:
+                    self._push_line({"type": "ack", "cmd": "ota_end", "ok": 1, "size": self._received})
+            return len(data)
+
+        def readline(self):
+            return self._rx.readline()
+
+    fake_serial_mod = types.SimpleNamespace(Serial=_FakeSerial)
+    monkeypatch.setitem(sys.modules, "serial", fake_serial_mod)
+
+    ok_uart, msg_uart = ctrl.flash_esp32_firmware()
+    assert ok_uart is True and "UART OTA" in msg_uart and "/dev/ttyAMA0" in msg_uart
+    assert recorded_cmds == []
+
+    # 2) Automatic USB-C esptool fallback when running ESP32 lacks UART OTA support
+    monkeypatch.setattr(
+        LinuxRPiSystemControl,
+        "_flash_via_uart_ota",
+        staticmethod(lambda *args, **kwargs: (False, "ESP32 rejected OTA: unknown_cmd", True)),
+    )
 
     ok_flash, msg_flash = ctrl.flash_esp32_firmware()
     assert ok_flash is True and "/dev/ttyACM0" in msg_flash
@@ -1149,10 +1599,10 @@ def test_prebuilt_firmware_and_esp32_flash_update_actions(
     assert any("pip" in c and "--no-deps" in c for c in recorded_cmds)
     assert any("write_flash" in c and "0x10000" in c for c in recorded_cmds)
 
-    # Error guard: missing USB port
+    # Error guard: missing USB port during fallback
     monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: None)
     ok_no_port, msg_no_port = ctrl.flash_esp32_firmware()
-    assert ok_no_port is False and "USB" in msg_no_port
+    assert ok_no_port is False and "one-time USB-C flash" in msg_no_port
 
     # 2. UI SettingsCoordinator action wiring via DesktopMockSystemControl
     store = InMemorySettingsStore()
@@ -1245,6 +1695,8 @@ def test_prebuilt_firmware_and_esp32_flash_update_actions(
     assert fw_bin.is_file() and fw_bin.stat().st_size > 100_000
     assert meta_path.is_file()
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["uart_ota"] is True
+    assert isinstance(meta.get("md5"), str) and len(meta["md5"]) == 32
     assert meta["chip"] == "esp32s3"
     assert meta["flash_offset"] == "0x10000"
     assert meta["fifo_config"] == "0x3F"
@@ -1262,6 +1714,94 @@ def test_prebuilt_firmware_and_esp32_flash_update_actions(
     monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: "/dev/ttyACM0")
     monkeypatch.setattr("vitalsense5.adapters.system_control._find_esptool_cmd", lambda: ["/usr/bin/esptool"])
     monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", lambda name: "/usr/bin/git" if name == "git" else None)
+    monkeypatch.setattr(LinuxRPiSystemControl, "_resolve_uart_port_and_baud", staticmethod(lambda: ("/dev/ttyAMA0", 460800)))
+
+    # 1) Primary UART OTA success path (without calling esptool)
+    import io
+    import struct
+    import sys
+    import types
+    import zlib
+
+    class _FakeSerial:
+        def __init__(self, port, baudrate, timeout=0.5, write_timeout=2.0):
+            self.port = port
+            self.baudrate = baudrate
+            self._rx = io.BytesIO()
+            self._buf = bytearray()
+            self._expected_size = 0
+            self._received = 0
+            self._chunks = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def reset_input_buffer(self):
+            pass
+
+        def reset_output_buffer(self):
+            pass
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+        def _push_line(self, obj: dict):
+            pos = self._rx.tell()
+            rest = self._rx.read()
+            self._rx = io.BytesIO(rest + (json.dumps(obj) + "\n").encode("utf-8"))
+            self._rx.seek(0)
+
+        def write(self, data: bytes):
+            self._buf.extend(data)
+            # Parse JSON command lines
+            if b"\n" in self._buf and not self._buf.startswith(b"\xaa\x55"):
+                line, rest = bytes(self._buf).split(b"\n", 1)
+                self._buf = bytearray(rest)
+                cmd = json.loads(line.decode("utf-8"))
+                if cmd.get("cmd") == "ota_begin":
+                    self._expected_size = int(cmd["size"])
+                    self._push_line({"type": "ack", "cmd": "ota_begin", "ok": 1, "chunk_size": 512})
+                return len(data)
+
+            # Parse binary chunk frames: [0xAA, 0x55, len_le, payload, crc32_le]
+            while len(self._buf) >= 8 and self._buf[0] == 0xAA and self._buf[1] == 0x55:
+                length = struct.unpack_from("<H", self._buf, 2)[0]
+                total = 4 + length + 4
+                if len(self._buf) < total:
+                    break
+                payload = bytes(self._buf[4 : 4 + length])
+                crc_got = struct.unpack_from("<I", self._buf, 4 + length)[0]
+                assert crc_got == (zlib.crc32(payload) & 0xFFFFFFFF)
+                del self._buf[:total]
+                self._received += length
+                self._chunks += 1
+                self._push_line({"type": "ack", "cmd": "ota_chunk", "ok": 1, "offset": self._received})
+                if self._received == self._expected_size:
+                    self._push_line({"type": "ack", "cmd": "ota_end", "ok": 1, "size": self._received})
+            return len(data)
+
+        def readline(self):
+            return self._rx.readline()
+
+    fake_serial_mod = types.SimpleNamespace(Serial=_FakeSerial)
+    monkeypatch.setitem(sys.modules, "serial", fake_serial_mod)
+
+    ok_uart, msg_uart = ctrl.flash_esp32_firmware()
+    assert ok_uart is True and "UART OTA" in msg_uart and "/dev/ttyAMA0" in msg_uart
+    assert recorded_cmds == []
+
+    # 2) Automatic USB-C esptool fallback when running ESP32 lacks UART OTA support
+    monkeypatch.setattr(
+        LinuxRPiSystemControl,
+        "_flash_via_uart_ota",
+        staticmethod(lambda *args, **kwargs: (False, "ESP32 rejected OTA: unknown_cmd", True)),
+    )
 
     ok_flash, msg_flash = ctrl.flash_esp32_firmware()
     assert ok_flash is True and "/dev/ttyACM0" in msg_flash
@@ -1276,10 +1816,10 @@ def test_prebuilt_firmware_and_esp32_flash_update_actions(
     assert any("pip" in c and "--no-deps" in c for c in recorded_cmds)
     assert any("write_flash" in c and "0x10000" in c for c in recorded_cmds)
 
-    # Error guard: missing USB port
+    # Error guard: missing USB port during fallback
     monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: None)
     ok_no_port, msg_no_port = ctrl.flash_esp32_firmware()
-    assert ok_no_port is False and "USB" in msg_no_port
+    assert ok_no_port is False and "one-time USB-C flash" in msg_no_port
 
     # 2. UI SettingsCoordinator action wiring via DesktopMockSystemControl
     store = InMemorySettingsStore()

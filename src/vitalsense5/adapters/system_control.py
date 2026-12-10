@@ -11,8 +11,11 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
+import time
+import zlib
 
 from vitalsense5.contracts import AlarmLevel, SystemControlPort
 
@@ -213,12 +216,125 @@ class LinuxRPiSystemControl:
     def list_serial_ports(self) -> list[str]:
         return _discover_serial_ports()
 
+    @staticmethod
+    def _resolve_uart_port_and_baud() -> tuple[str, int]:
+        port = "/dev/ttyAMA0"
+        baud = 460800
+        settings_path = Path(
+            os.environ.get("VITALSENSE5_SETTINGS_PATH", "/var/lib/vitalsense5/settings.json")
+        )
+        if settings_path.is_file():
+            try:
+                raw = json.loads(settings_path.read_text(encoding="utf-8"))
+                vals = raw.get("values", raw) if isinstance(raw, dict) else {}
+                if isinstance(vals, dict):
+                    p = str(vals.get("source.serial_port", "")).strip()
+                    if p:
+                        port = p
+                    b = vals.get("source.baudrate")
+                    if b is not None:
+                        baud = int(str(b))
+            except Exception:
+                pass
+        return port, baud
+
+    @staticmethod
+    def _flash_via_uart_ota(
+        fw_bytes: bytes,
+        *,
+        md5_hex: str,
+        uart_port: str,
+        baudrate: int = 460800,
+    ) -> tuple[bool, str, bool]:
+        """
+        Stream firmware over UART1 (`ota_begin` + framed 512B CRC32 chunks).
+        Returns `(ok, message, unsupported_by_running_fw)`.
+        """
+        try:
+            serial_mod = importlib.import_module("serial")
+        except Exception as exc:
+            return False, f"pyserial unavailable: {exc}", False
+
+        try:
+            conn = serial_mod.Serial(uart_port, baudrate, timeout=1.5)
+        except Exception as exc:
+            return False, f"Cannot open UART {uart_port}: {exc}", False
+
+        def _read_ota_reply(expected_cmd: str, timeout_s: float = 4.0) -> tuple[dict[str, object] | None, str]:
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                raw_line = conn.readline()
+                if not raw_line:
+                    continue
+                line = raw_line.decode("utf-8", errors="ignore").strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    msg = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                if msg.get("cmd") == expected_cmd or msg.get("err") == "unknown_cmd":
+                    return msg, ""
+            return None, f"Timeout waiting for {expected_cmd} ACK"
+
+        try:
+            if hasattr(conn, "reset_input_buffer"):
+                conn.reset_input_buffer()
+            begin_pkt = (
+                json.dumps({"cmd": "ota_begin", "size": len(fw_bytes), "md5": md5_hex}, separators=(",", ":"))
+                + "\n"
+            ).encode("utf-8")
+            conn.write(begin_pkt)
+            if hasattr(conn, "flush"):
+                conn.flush()
+
+            reply, err = _read_ota_reply("ota_begin", timeout_s=4.0)
+            if reply is None:
+                return False, err, True
+            if reply.get("type") != "ack" or int(reply.get("ok", 0)) != 1:
+                err_code = str(reply.get("err", "ota_begin_rejected"))
+                return False, f"ESP32 rejected OTA: {err_code}", err_code == "unknown_cmd"
+
+            chunk_size = max(64, min(512, int(reply.get("chunk_size", 512))))
+            total = len(fw_bytes)
+            offset = 0
+            while offset < total:
+                chunk = fw_bytes[offset : offset + chunk_size]
+                crc = zlib.crc32(chunk) & 0xFFFFFFFF
+                frame = b"\xaa\x55" + struct.pack("<H", len(chunk)) + chunk + struct.pack("<I", crc)
+                conn.write(frame)
+                if hasattr(conn, "flush"):
+                    conn.flush()
+                offset += len(chunk)
+                if offset < total:
+                    c_reply, c_err = _read_ota_reply("ota_chunk", timeout_s=4.0)
+                    if c_reply is None:
+                        return False, c_err, False
+                    if c_reply.get("type") != "ack" or int(c_reply.get("ok", 0)) != 1:
+                        return False, f"Chunk failed: {c_reply.get('err', 'error')}", False
+
+            end_reply, end_err = _read_ota_reply("ota_end", timeout_s=6.0)
+            if end_reply is None:
+                return False, end_err, False
+            if end_reply.get("type") != "ack" or int(end_reply.get("ok", 0)) != 1:
+                return False, f"OTA verify failed: {end_reply.get('err', 'error')}", False
+            return True, f"ESP32-S3 flashed via UART OTA ({uart_port})", False
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     def flash_esp32_firmware(self, *, port: str | None = None) -> tuple[bool, str]:
         repo_root = _resolve_repo_root()
         fw_bin = _resolve_firmware_bin(repo_root)
         if not fw_bin.is_file():
             return False, f"Prebuilt firmware not found: {fw_bin}"
 
+        fw_bytes = fw_bin.read_bytes()
+        md5_hex = hashlib.md5(fw_bytes).hexdigest().lower()
         meta_path = fw_bin.parent / "metadata.json"
         offset = "0x10000"
         baud = "460800"
@@ -228,7 +344,7 @@ class LinuxRPiSystemControl:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
                 expected_sha = str(meta.get("sha256", "")).strip().lower()
                 if expected_sha:
-                    actual_sha = hashlib.sha256(fw_bin.read_bytes()).hexdigest().lower()
+                    actual_sha = hashlib.sha256(fw_bytes).hexdigest().lower()
                     if actual_sha != expected_sha:
                         return False, "Firmware SHA-256 mismatch — re-pull repository"
                 offset = str(meta.get("flash_offset", offset))
@@ -237,9 +353,25 @@ class LinuxRPiSystemControl:
             except Exception as exc:
                 return False, f"Invalid firmware metadata: {exc}"
 
-        usb_port = port or _detect_esp32_usb_port()
+        # 1. Try UART OTA on the RPi5 <-> ESP32-S3 UART link first (unless a USB port was explicitly passed)
+        uart_port, uart_baud = self._resolve_uart_port_and_baud()
+        target_uart = port or uart_port
+        if target_uart and ("ttyAMA" in target_uart or port is None):
+            ok_ota, msg_ota, unsupported = self._flash_via_uart_ota(
+                fw_bytes,
+                md5_hex=md5_hex,
+                uart_port=target_uart,
+                baudrate=uart_baud,
+            )
+            if ok_ota:
+                return True, msg_ota
+            if not unsupported:
+                return False, msg_ota
+
+        # 2. Fallback to USB-C esptool (required once if ESP32 does not yet have UART OTA firmware)
+        usb_port = port if (port and "ttyAMA" not in port) else _detect_esp32_usb_port()
         if not usb_port:
-            return False, "No ESP32 USB port found — connect ESP32-S3 via USB-C"
+            return False, "ESP32 needs one-time USB-C flash to enable UART OTA (no USB port found)"
 
         esptool_cmd = _find_esptool_cmd()
         if not esptool_cmd:
@@ -265,7 +397,7 @@ class LinuxRPiSystemControl:
                 check=False,
             )
             if proc.returncode == 0:
-                return True, f"ESP32-S3 flashed on {usb_port}"
+                return True, f"ESP32-S3 flashed via USB ({usb_port})"
             detail = (proc.stderr or proc.stdout or "").strip().splitlines()
             short_err = detail[-1] if detail else f"rc={proc.returncode}"
             return False, f"Flash failed: {short_err}"
