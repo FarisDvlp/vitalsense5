@@ -13,6 +13,7 @@ import time
 from typing import Any
 
 import numpy as np
+from scipy.signal import butter
 
 from vitalsense5.algorithms.core.edge_pipeline import PPGEdgePipeline
 from vitalsense5.algorithms.core.morphology import detect_systolic_peaks
@@ -81,60 +82,74 @@ class _SlidingWindowMax:
         return dq[0][1]
 
 
-class _RedACNormalizer:
-    """O(1) streaming DC-removal and adaptive amplitude normalizer for 18-bit PPG display."""
+class _StreamingPPGBandpassNormalizer:
+    """O(1) DF2T 2nd-order Butterworth bandpass + adaptive envelope normalizer for 200 Hz PPG."""
 
-    def __init__(self, sample_rate_hz: float = 200.0) -> None:
-        self._alpha_dc = 2.0 / (max(1.0, sample_rate_hz) * 1.0 + 1.0)  # ~1s EMA
-        self._max_tracker = _SlidingWindowMax(max(20, int(round(sample_rate_hz * 2.0))))
-        self._dc: float | None = None
-
-    def reset(self) -> None:
-        self._dc = None
-        self._max_tracker.reset()
-
-    def push(self, raw_r: float) -> float:
-        if self._dc is None:
-            self._dc = raw_r
-            return 0.0
-        self._dc += self._alpha_dc * (raw_r - self._dc)
-        ac = raw_r - self._dc
-        peak = self._max_tracker.push(abs(ac))
-        if peak < 1e-6:
-            return 0.0
-        normalized = (ac / peak) * 0.85
-        return max(-1.0, min(1.0, float(normalized)))
-
-
-class _FilteredIRNormalizer:
-    """Lightweight O(1) bandpass-smoothed AC normalizer for 200 Hz Filtered IR display."""
-
-    def __init__(self, sample_rate_hz: float = 200.0) -> None:
-        fs = max(1.0, sample_rate_hz)
-        self._alpha_hp = 2.0 / (fs * 1.0 + 1.0)
-        self._alpha_lp = 2.0 / (fs * 0.04 + 1.0)  # ~8 Hz lowpass smoothing
-        self._dc: float | None = None
-        self._lp: float = 0.0
-        self._max_tracker = _SlidingWindowMax(max(20, int(round(fs * 2.0))))
+    def __init__(
+        self,
+        sample_rate_hz: float = 200.0,
+        *,
+        lowcut_hz: float = 0.5,
+        highcut_hz: float = 6.0,
+        invert_polarity: bool = True,
+    ) -> None:
+        fs = max(4.0, float(sample_rate_hz))
+        nyq = 0.5 * fs
+        lo = max(0.05, min(float(lowcut_hz), nyq * 0.45))
+        hi = max(lo + 0.25, min(float(highcut_hz), nyq * 0.90))
+        sos = butter(2, [lo, hi], btype="bandpass", fs=fs, output="sos")
+        # Extract pure-Python floats for zero-allocation per-sample DF2T biquad filtering
+        self._sections: list[tuple[float, float, float, float, float]] = [
+            (float(s[0]), float(s[1]), float(s[2]), float(s[4]), float(s[5]))
+            for s in sos
+        ]
+        self._z1: list[float] = [0.0] * len(self._sections)
+        self._z2: list[float] = [0.0] * len(self._sections)
+        self._invert = bool(invert_polarity)
+        self._dc_offset: float | None = None
+        self._max_tracker = _SlidingWindowMax(max(20, int(round(fs * 2.5))))
+        self._env: float = 0.0
 
     def reset(self) -> None:
-        self._dc = None
-        self._lp = 0.0
+        self._dc_offset = None
+        self._env = 0.0
+        for i in range(len(self._z1)):
+            self._z1[i] = 0.0
+            self._z2[i] = 0.0
         self._max_tracker.reset()
 
-    def push(self, raw_ir: float) -> float:
-        if self._dc is None:
-            self._dc = raw_ir
-            self._lp = 0.0
+    def push(self, raw_val: float) -> float:
+        x = -raw_val if self._invert else raw_val
+        if self._dc_offset is None:
+            # Subtract initial DC baseline so biquad filters start transient-free
+            self._dc_offset = x
             return 0.0
-        self._dc += self._alpha_hp * (raw_ir - self._dc)
-        ac = raw_ir - self._dc
-        self._lp += self._alpha_lp * (ac - self._lp)
-        peak = self._max_tracker.push(abs(self._lp))
-        if peak < 1e-6:
+
+        y = x - self._dc_offset
+        sections = self._sections
+        z1 = self._z1
+        z2 = self._z2
+        for i, (b0, b1, b2, a1, a2) in enumerate(sections):
+            out = b0 * y + z1[i]
+            z1[i] = b1 * y - a1 * out + z2[i]
+            z2[i] = b2 * y - a2 * out
+            y = out
+
+        peak = self._max_tracker.push(abs(y))
+        if self._env <= 0.0:
+            self._env = peak
+        else:
+            self._env = 0.92 * self._env + 0.08 * peak
+
+        denom = max(self._env, peak)
+        if denom < 1e-6:
             return 0.0
-        normalized = (self._lp / peak) * 0.85
-        return max(-1.0, min(1.0, float(normalized)))
+        normalized = (y / denom) * 0.85
+        if normalized < -1.0:
+            return -1.0
+        if normalized > 1.0:
+            return 1.0
+        return float(normalized)
 
 
 _SENSOR_MODE_WIRE_MAP: dict[str, str] = {
@@ -168,6 +183,7 @@ class SerialVitalAdapter:
         baudrate: int = 460800,
         sample_rate_hz: float = 200.0,
         window_seconds: float = 60.0,
+        calibration_seconds: float = 20.0,
         inference_interval_s: float = 5.0,
         heartbeat_timeout_s: float = 2.0,
         startup_grace_s: float = 5.0,
@@ -186,6 +202,10 @@ class SerialVitalAdapter:
         self._sample_rate_hz = float(sample_rate_hz)
         self._window_samples = max(int(round(self._sample_rate_hz * 5.0)), int(round(self._sample_rate_hz * window_seconds)))
         self._fast_bpm_samples = max(int(round(self._sample_rate_hz * 5.0)), 100)
+        self._calibration_samples = max(
+            self._fast_bpm_samples,
+            min(self._window_samples, int(round(self._sample_rate_hz * float(calibration_seconds)))),
+        )
         self._inference_interval_s = max(0.5, float(inference_interval_s))
         self._heartbeat_timeout_s = max(0.5, float(heartbeat_timeout_s))
         self._startup_grace_s = max(0.5, float(startup_grace_s))
@@ -213,10 +233,25 @@ class SerialVitalAdapter:
             window_seconds=10.0,
         )
         self._waveform_queue: deque[float] = deque(maxlen=max(200, int(round(self._sample_rate_hz * 10.0))))
-        self._red_normalizer = _RedACNormalizer(sample_rate_hz=self._sample_rate_hz)
-        self._ir_normalizer = _RedACNormalizer(sample_rate_hz=self._sample_rate_hz)
-        self._filtered_ir_normalizer = _FilteredIRNormalizer(sample_rate_hz=self._sample_rate_hz)
-        self._ppg_channel: str = "Red (AC)"
+        self._red_normalizer = _StreamingPPGBandpassNormalizer(
+            sample_rate_hz=self._sample_rate_hz,
+            lowcut_hz=0.5,
+            highcut_hz=8.0,
+            invert_polarity=True,
+        )
+        self._ir_normalizer = _StreamingPPGBandpassNormalizer(
+            sample_rate_hz=self._sample_rate_hz,
+            lowcut_hz=0.5,
+            highcut_hz=8.0,
+            invert_polarity=True,
+        )
+        self._filtered_ir_normalizer = _StreamingPPGBandpassNormalizer(
+            sample_rate_hz=self._sample_rate_hz,
+            lowcut_hz=0.5,
+            highcut_hz=6.0,
+            invert_polarity=True,
+        )
+        self._ppg_channel: str = "Filtered IR"
         self._alarm_thresholds = AlarmThresholds()
 
         # UART TX ACK synchronization state
@@ -230,7 +265,7 @@ class SerialVitalAdapter:
         self._sync_sensor_mode: str = "auto"
         self._sync_led_red_pa: int = 36
         self._sync_led_ir_pa: int = 36
-        self._sync_ir_threshold: int = 50000
+        self._sync_ir_threshold: int = 20000
         self._has_hw_sync_config: bool = False
 
         # Extended diagnostics state
@@ -387,15 +422,31 @@ class SerialVitalAdapter:
         except Exception as exc:
             logger.warning("PPGEdgePipeline warmup failed: %s", exc)
 
-        last_run = 0.0
+        last_full_run = 0.0
+        last_warmup_run = 0.0
+        warmup_interval_s = 2.0
         while self._running:
             now = time.monotonic()
-            if now - last_run >= self._inference_interval_s:
-                try:
-                    if self.run_inference_once():
-                        last_run = time.monotonic()
-                except Exception as exc:
-                    logger.warning("SerialVitalAdapter inference error: %s", exc)
+            with self._lock:
+                buf_len = len(self._ir_buffer)
+                cal_samples = self._calibration_samples
+                fast_samples = self._fast_bpm_samples
+                full_interval = self._inference_interval_s
+
+            if buf_len >= cal_samples:
+                if now - last_full_run >= full_interval:
+                    try:
+                        self.run_inference_once()
+                    except Exception as exc:
+                        logger.warning("SerialVitalAdapter inference error: %s", exc)
+                    last_full_run = time.monotonic()
+            elif buf_len >= fast_samples:
+                if now - last_warmup_run >= warmup_interval_s:
+                    try:
+                        self.run_inference_once()
+                    except Exception as exc:
+                        logger.warning("SerialVitalAdapter warm-up inference error: %s", exc)
+                    last_warmup_run = time.monotonic()
             time.sleep(0.25)
 
     def run_inference_once(self) -> bool:
@@ -409,12 +460,12 @@ class SerialVitalAdapter:
             ir_arr = np.array(self._ir_buffer, dtype=np.float64)
             red_arr = np.array(self._red_buffer, dtype=np.float64)
             ts_arr = np.array(self._ts_buffer, dtype=np.int64)
-            if buf_len < self._window_samples:
-                is_full_window = False
+            if buf_len < self._calibration_samples:
+                is_calibrated = False
                 window_drops = 0
             else:
-                is_full_window = True
-                cutoff_sample = self._sample_rx_count - self._window_samples
+                is_calibrated = True
+                cutoff_sample = self._sample_rx_count - min(buf_len, self._window_samples)
                 while self._drop_events and self._drop_events[0][0] <= cutoff_sample:
                     self._drop_events.popleft()
                 window_drops = sum(missed for _, missed in self._drop_events)
@@ -424,7 +475,7 @@ class SerialVitalAdapter:
         if buf_len >= self._oximetry.window_samples and red_arr.size == ir_arr.size:
             pi_pct, spo2_pct = self._oximetry.estimate_window(ir_arr, red_arr, ts_arr)
 
-        if not is_full_window:
+        if not is_calibrated:
             self._run_fast_warmup_vitals(
                 ir_arr,
                 pi_percent=pi_pct,
@@ -432,8 +483,8 @@ class SerialVitalAdapter:
             )
             return False
 
-        # Guard against excessive UART packet discontinuities in the 60s window (>5% missing)
-        max_allowed_drops = max(10, int(round(self._window_samples * 0.05)))
+        # Guard against excessive UART packet discontinuities in the active window (>5% missing)
+        max_allowed_drops = max(10, int(round(min(buf_len, self._window_samples) * 0.05)))
         if window_drops > max_allowed_drops:
             logger.warning(
                 "Skipping PPG inference window due to excessive UART packet drops (%d > %d)",
@@ -871,10 +922,10 @@ class SerialVitalAdapter:
                 self._sensor_state == SensorState.CALIBRATING
                 and uart_state == ConnectionState.CONNECTED
                 and len(self._ir_buffer) > 0
-                and len(self._ir_buffer) < self._window_samples
+                and len(self._ir_buffer) < self._calibration_samples
             ):
                 elapsed_s = int(len(self._ir_buffer) / self._sample_rate_hz)
-                total_s = int(round(self._window_samples / self._sample_rate_hz))
+                total_s = int(round(self._calibration_samples / self._sample_rate_hz))
                 status_msg = f"Calibrating: {elapsed_s}s / {total_s}s"
 
             return DeviceStatus(

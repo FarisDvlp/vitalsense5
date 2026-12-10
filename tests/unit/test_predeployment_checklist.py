@@ -352,7 +352,7 @@ def test_4_3_1_decoupled_per_vital_validity_and_fast_warmup_bpm() -> None:
         adapter.ingest_ndjson_line(
             json.dumps({"type": "s", "seq": idx, "ts": idx * 5, "r": 90000, "ir": int(round(ir_val)), "src": "clip", "f": 1})
         )
-    assert "Calibrating: 8s / 60s" in adapter.device_status().status_message
+    assert "Calibrating: 8s / 20s" in adapter.device_status().status_message
     adapter.run_inference_once()
     fast_vitals = adapter.latest_vitals()
     assert fast_vitals.bpm is not None
@@ -574,3 +574,86 @@ def test_4_4_sys_excepthook_writes_traceback_to_log(
     text = log_file.read_text(encoding="utf-8")
     assert "Unhandled exception in main thread" in text
     assert "Simulated crash traceback" in text
+
+
+def test_20s_calibration_completes_while_rolling_buffer_grows_to_60s() -> None:
+    adapter = SerialVitalAdapter(
+        sample_rate_hz=200.0,
+        window_seconds=60.0,
+        calibration_seconds=20.0,
+    )
+    sig_25s = _synthetic_ppg(duration_sec=25.0, fs=200.0, inverted=True)
+    for idx, ir_val in enumerate(sig_25s):
+        adapter.ingest_ndjson_line(
+            json.dumps(
+                {
+                    "type": "s",
+                    "seq": idx,
+                    "ts": idx * 5,
+                    "r": 90000,
+                    "ir": int(round(ir_val)),
+                    "src": "clip",
+                    "f": 1,
+                }
+            )
+        )
+    # At 25s (> 20s calibration, < 60s full buffer), calibration completes and rolling buffer keeps growing
+    assert adapter.run_inference_once() is True
+    diag = adapter.diagnostics_snapshot()
+    assert diag.ir_buffer_len == 5000
+    assert diag.ir_buffer_capacity == 12000
+
+
+def test_streaming_butterworth_normalizer_attenuates_hf_noise_and_inverts_polarity() -> None:
+    from vitalsense5.backend.serial_vital_adapter import _StreamingPPGBandpassNormalizer
+
+    norm = _StreamingPPGBandpassNormalizer(
+        sample_rate_hz=200.0,
+        lowcut_hz=0.5,
+        highcut_hz=6.0,
+        invert_polarity=True,
+    )
+    fs = 200.0
+    # 1) High-frequency 50 Hz noise (500 ADC amp) should be heavily attenuated by 6 Hz lowpass
+    for i in range(600):
+        t = i / fs
+        norm.push(100000.0 + 500.0 * math.sin(2.0 * math.pi * 50.0 * t))
+    hf_env = norm._env  # noqa: SLF001
+
+    norm.reset()
+    # 2) In-band 1.2 Hz signal (500 ADC amp) passes with much higher envelope than 50 Hz noise
+    for i in range(600):
+        t = i / fs
+        norm.push(100000.0 + 500.0 * math.sin(2.0 * math.pi * 1.2 * t))
+    inband_env = norm._env  # noqa: SLF001
+    assert hf_env < inband_env * 0.05
+
+    norm.reset()
+    # 3) Inverted MAX30102 pulse (downward ADC dip on systole) produces upward systolic peak
+    sig = _synthetic_ppg(duration_sec=6.0, fs=fs, inverted=True)
+    out = [norm.push(float(v)) for v in sig]
+    steady = out[400:]
+    assert max(steady) > abs(min(steady))
+    assert max(steady) > 0.35
+
+
+def test_ppg_canvas_partial_dirty_rect_and_wrap_around(qapp: Any) -> None:
+    from vitalsense5.widgets.ppg_canvas import PPGCanvasWidget
+
+    canvas = PPGCanvasWidget(sample_rate_hz=200.0, window_seconds=2.0)
+    canvas.show()
+    qapp.processEvents()
+
+    # Partial update (no wrap)
+    canvas.append_samples([0.1 * math.sin(i * 0.1) for i in range(40)])
+    qapp.processEvents()
+    assert canvas.sweep_index == 40
+
+    # Wrap past 2.0s (400 samples)
+    canvas.append_samples([0.2 * math.sin(i * 0.1) for i in range(420)])
+    qapp.processEvents()
+    assert canvas.sweep_index == 60
+    img = canvas.grab().toImage()
+    assert img.width() == canvas.width()
+    assert img.height() == canvas.height()
+    canvas.close()

@@ -108,7 +108,7 @@ class MainWindow(QMainWindow):
         auth_store: AuthPort | None = None,
         dev_mode: bool = False,
         kiosk: bool = False,
-        tick_ms: int = 33,
+        tick_ms: int = 16,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)

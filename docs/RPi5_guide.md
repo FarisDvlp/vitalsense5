@@ -146,6 +146,7 @@ sudo apt install -y \
   python3-venv \
   python3-pip \
   python3-pyqt6 \
+  python3-pyqt6.qtsvg \
   python3-numpy \
   python3-scipy \
   python3-pil \

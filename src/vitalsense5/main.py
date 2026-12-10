@@ -167,7 +167,7 @@ def create_app(
     auth_store: AuthPort | None = None,
     dev_mode: bool | None = None,
     kiosk: bool = False,
-    tick_ms: int = 33,
+    tick_ms: int = 16,
     use_serial: bool | None = None,
     serial_port: str | None = None,
     baudrate: int | None = None,
@@ -333,8 +333,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tick-ms",
         type=int,
-        default=33,
-        help="UI polling interval in milliseconds (default: 33)",
+        default=16,
+        help="UI polling interval in milliseconds (default: 16)",
     )
     return parser
 

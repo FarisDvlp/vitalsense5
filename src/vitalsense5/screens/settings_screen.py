@@ -1887,7 +1887,7 @@ class SettingsCoordinator(QObject):
             try:
                 vp.reconfigure_pipeline(  # type: ignore[attr-defined]
                     inference_interval_s=float(self._safe_get("pipeline.inference_interval_s", 5)),
-                    ppg_channel=str(self._safe_get("pipeline.ppg_channel", "Red (AC)")),
+                    ppg_channel=str(self._safe_get("pipeline.ppg_channel", "Filtered IR")),
                     sqi_gate_enabled=bool(self._safe_get("pipeline.sqi_gate_enabled", True)),
                     heartbeat_timeout_s=float(self._safe_get("pipeline.heartbeat_timeout_s", 2.0)),
                 )
@@ -1900,7 +1900,7 @@ class SettingsCoordinator(QObject):
                     sensor_mode=str(self._safe_get("sensor.mode", "Auto")),
                     led_red_pa=int(round(float(self._safe_get("hw.led_red_pa", 36)))),
                     led_ir_pa=int(round(float(self._safe_get("hw.led_ir_pa", 36)))),
-                    ir_threshold=int(round(float(self._safe_get("hw.ir_finger_threshold", 50000)))),
+                    ir_threshold=int(round(float(self._safe_get("hw.ir_finger_threshold", 20000)))),
                 )
             except Exception:
                 pass
@@ -2096,7 +2096,7 @@ class SettingsCoordinator(QObject):
                 mode_val = str(self._safe_get("sensor.mode", "Auto"))
                 red_val = int(round(float(self._safe_get("hw.led_red_pa", 36))))
                 ir_val = int(round(float(self._safe_get("hw.led_ir_pa", 36))))
-                thresh_val = int(round(float(self._safe_get("hw.ir_finger_threshold", 50000))))
+                thresh_val = int(round(float(self._safe_get("hw.ir_finger_threshold", 20000))))
 
                 def _sync_factory_hw(
                     port: HardwareCommandPort = vp,

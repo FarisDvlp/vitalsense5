@@ -154,6 +154,10 @@ class PPGCanvasWidget(QWidget):
 
     def append_samples(self, samples: Sequence[float]) -> None:
         added = False
+        wrapped_or_cleared = False
+        start_idx = self._write_idx
+        end_idx = self._write_idx
+
         for raw in samples:
             if isinstance(raw, bool):
                 continue
@@ -166,17 +170,39 @@ class PPGCanvasWidget(QWidget):
             if self._clear_on_next_sample:
                 self._reset_sweep_buffer()
                 self._clear_on_next_sample = False
+                wrapped_or_cleared = True
+                start_idx = 0
             clamped = max(-1.0, min(1.0, val))
             self._slots[self._write_idx] = clamped
             self._last_written_idx = self._write_idx
+            end_idx = self._write_idx
             next_idx = self._write_idx + 1
             if next_idx >= self._max_samples:
                 self._write_idx = 0
                 self._has_wrapped = True
+                wrapped_or_cleared = True
             else:
                 self._write_idx = next_idx
             added = True
-        if added:
+
+        if not added:
+            return
+        if wrapped_or_cleared or end_idx < start_idx:
+            self.update()
+            return
+
+        # Repaint only the newly swept columns + erase gap (+ small margin for line joins/dot)
+        bw = BORDERS.PPG_OUTER_WIDTH
+        usable_w = max(1.0, float(self.width() - 2 * bw - 4))
+        left_x = float(bw + 2)
+        step_x = usable_w / max(1, self._max_samples - 1)
+        dirty_start_idx = max(0, start_idx - 2)
+        dirty_end_idx = min(self._max_samples - 1, end_idx + self._gap_samples + 2)
+        x0 = max(0, int(math.floor(left_x + dirty_start_idx * step_x)) - 10)
+        x1 = min(self.width(), int(math.ceil(left_x + dirty_end_idx * step_x)) + 10)
+        if x1 > x0:
+            self.update(QRect(x0, 0, x1 - x0, self.height()))
+        else:
             self.update()
 
     def append_batch(self, batch: WaveformBatch) -> None:
@@ -352,13 +378,24 @@ class PPGCanvasWidget(QWidget):
         h = self.height()
         bw = BORDERS.PPG_OUTER_WIDTH
 
-        # 1-3. Blit cached border + background + grid pixmap
+        full_rect = QRect(0, 0, w, h)
+        dirty_rect = event.rect() if hasattr(event, "rect") else full_rect  # type: ignore[union-attr]
+        if dirty_rect.isEmpty():
+            dirty_rect = full_rect
+        else:
+            dirty_rect = dirty_rect.intersected(full_rect)
+
+        # 1-3. Blit only the dirty region from cached border + background + grid pixmap
         bg_pm = self._ensure_background_cache(w, h)
-        painter.drawPixmap(0, 0, bg_pm)
+        painter.drawPixmap(dirty_rect, bg_pm, dirty_rect)
 
         inner = QRect(bw, bw, max(1, w - 2 * bw), max(1, h - 2 * bw))
+        clip_rect = inner.intersected(dirty_rect)
+        if clip_rect.isEmpty():
+            painter.end()
+            return
         painter.save()
-        painter.setClipRect(inner)
+        painter.setClipRect(clip_rect)
 
         # 4. 2px #313131 antialiased ICU-sweep PPG waveform trace + 0.25s blank erase gap
         if not self._suppress_trace and self._last_written_idx is not None:
@@ -378,6 +415,12 @@ class PPGCanvasWidget(QWidget):
             gain = self._gain_multiplier
             slots = self._slots
 
+            vis_min_idx = max(0, int(math.floor((float(clip_rect.left() - 6) - left_x) / step_x)))
+            vis_max_idx = min(
+                self._max_samples - 1,
+                int(math.ceil((float(clip_rect.right() + 6) - left_x) / step_x)),
+            )
+
             def _y_at(idx: int) -> float:
                 raw_val = slots[idx]
                 scaled = 0.0 if raw_val is None else raw_val * gain
@@ -389,16 +432,17 @@ class PPGCanvasWidget(QWidget):
                 return QPointF(left_x + idx * step_x, _y_at(idx))
 
             def _draw_segment(start_idx: int, end_idx: int) -> None:
-                count = end_idx - start_idx + 1
-                if count < 2:
+                seg_start = max(start_idx, vis_min_idx)
+                seg_end = min(end_idx, vis_max_idx)
+                if seg_end - seg_start + 1 < 2:
                     return
                 pts: list[QPointF] = []
                 # Decimate to <= 1 min/max envelope pair per pixel column when dense
                 if step_x < 0.5:
-                    cur_col = int(left_x + start_idx * step_x)
-                    col_min_y = _y_at(start_idx)
+                    cur_col = int(left_x + seg_start * step_x)
+                    col_min_y = _y_at(seg_start)
                     col_max_y = col_min_y
-                    for idx in range(start_idx + 1, end_idx + 1):
+                    for idx in range(seg_start + 1, seg_end + 1):
                         col = int(left_x + idx * step_x)
                         py = _y_at(idx)
                         if col == cur_col:
@@ -419,7 +463,7 @@ class PPGCanvasWidget(QWidget):
                     if col_max_y != col_min_y:
                         pts.append(QPointF(cx, col_max_y))
                 else:
-                    for idx in range(start_idx, end_idx + 1):
+                    for idx in range(seg_start, seg_end + 1):
                         pts.append(QPointF(left_x + idx * step_x, _y_at(idx)))
                 if len(pts) >= 2:
                     painter.drawPolyline(QPolygonF(pts))
