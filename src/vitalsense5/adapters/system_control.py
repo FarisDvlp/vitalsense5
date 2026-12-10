@@ -25,6 +25,19 @@ def _resolve_repo_root() -> Path:
     env_dir = os.environ.get("VITALSENSE5_REPO_DIR", "").strip()
     if env_dir:
         return Path(env_dir)
+
+    candidates: list[Path] = [
+        *Path(__file__).resolve().parents,
+        Path.cwd().resolve(),
+        *Path.cwd().resolve().parents,
+        Path("/opt/vitalsense5"),
+    ]
+    for candidate in candidates:
+        if (candidate / "firmware" / "prebuilt" / "firmware.bin").is_file():
+            return candidate
+    for candidate in candidates:
+        if (candidate / ".git").exists():
+            return candidate
     return Path(__file__).resolve().parents[3]
 
 
