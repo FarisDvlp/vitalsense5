@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime
 import logging
 import math
 import subprocess
 import sys
 import time
-from typing import Literal
+from typing import Any, Literal
 
 from PyQt6 import sip
 from PyQt6.QtCore import QEvent, QObject, QTimer, Qt
@@ -123,6 +124,8 @@ class MainWindow(QMainWindow):
         self._alarm_audio = alarm_audio
         self._auth_store = auth_store
         self._current_auth_session: AuthSession | None = None
+        self._cloud_sync_worker: Any = None
+        self._cloud_sync_enabled: bool = False
         self._kiosk = False
         self._tick_ms = max(10, int(tick_ms))
 
@@ -299,10 +302,50 @@ class MainWindow(QMainWindow):
         return self._patient_store
 
     def _sync_local_only_mode(self) -> None:
-        local_only = not isinstance(self._vital_port, SimulationControlPort)
+        local_only = (not self._cloud_sync_enabled) and (
+            not isinstance(self._vital_port, SimulationControlPort)
+        )
         self.main_screen.header_bar.set_local_only_mode(local_only)
         self.patient_screen.header_bar.set_local_only_mode(local_only)
         self.settings_screen.header_bar.set_local_only_mode(local_only)
+
+    def set_cloud_sync_worker(self, worker: Any) -> None:
+        self._cloud_sync_worker = worker
+        self.reconfigure_cloud_sync(
+            enabled=bool(self._settings_store.get_value("cloud_sync_enabled"))
+            if self._has_setting("cloud_sync_enabled")
+            else False,
+            server_url=str(self._settings_store.get_value("cloud_server_url"))
+            if self._has_setting("cloud_server_url")
+            else "http://127.0.0.1:8000",
+            device_id=str(self._settings_store.get_value("device_id"))
+            if self._has_setting("device_id")
+            else "rpi5-main",
+        )
+
+    def _has_setting(self, key: str) -> bool:
+        try:
+            self._settings_store.get_value(key)
+            return True
+        except Exception:
+            return False
+
+    def reconfigure_cloud_sync(
+        self,
+        *,
+        enabled: bool | None = None,
+        server_url: str | None = None,
+        device_id: str | None = None,
+    ) -> None:
+        if enabled is not None:
+            self._cloud_sync_enabled = bool(enabled)
+        if self._cloud_sync_worker is not None and hasattr(self._cloud_sync_worker, "configure"):
+            self._cloud_sync_worker.configure(
+                enabled=enabled,
+                server_url=server_url,
+                device_id=device_id,
+            )
+        self._sync_local_only_mode()
 
     def _sync_launch_settings(self, *, kiosk: bool) -> None:
         """Align runtime-only launch state (kiosk & active adapter type) in SettingsPort."""
@@ -1392,6 +1435,11 @@ class MainWindow(QMainWindow):
 
         try:
             status = self._vital_port.device_status()
+            if (
+                self._cloud_sync_worker is not None
+                and getattr(self._cloud_sync_worker, "enabled", False)
+            ):
+                status = replace(status, cloud_state=self._cloud_sync_worker.cloud_state)
             self._last_status = status
             if hasattr(cur_screen, "update_device_status"):
                 cur_screen.update_device_status(status)  # type: ignore[union-attr]

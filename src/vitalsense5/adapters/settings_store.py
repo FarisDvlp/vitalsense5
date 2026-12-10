@@ -225,6 +225,37 @@ def build_default_setting_definitions() -> list[SettingDefinition]:
             confirm_message="Power off VitalSense5?",
             danger=True,
         ),
+        # --- USER: Network / Cloud ---
+        SettingDefinition(
+            key="cloud_sync_enabled",
+            category="user.cloud",
+            label="Cloud Synchronization",
+            scope=SettingScope.USER,
+            control_type=SettingControlType.TOGGLE,
+            value=False,
+            default=False,
+            description="Automatically sync local patients and measurements to the VitalSense5 Web Backend.",
+        ),
+        SettingDefinition(
+            key="cloud_server_url",
+            category="user.cloud",
+            label="Cloud Server URL",
+            scope=SettingScope.USER,
+            control_type=SettingControlType.VALUE,
+            value="http://127.0.0.1:8000",
+            default="http://127.0.0.1:8000",
+            description="Base HTTP URL of the VitalSense5 Web Backend server.",
+        ),
+        SettingDefinition(
+            key="device_id",
+            category="user.cloud",
+            label="Device ID",
+            scope=SettingScope.USER,
+            control_type=SettingControlType.VALUE,
+            value="rpi5-main",
+            default="rpi5-main",
+            description="Unique device identifier reported during cloud synchronization.",
+        ),
         # --- DEVELOPER: ESP32 Hardware ---
         SettingDefinition(
             key="hw.led_red_pa",

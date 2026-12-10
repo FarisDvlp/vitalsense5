@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>VitalSense5 — PPG Vital Sign Monitor</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- 1. LOGIN SCREEN -->
+  <section id="login_screen" class="login-shell">
+    <div class="login-brand">
+      <img src="/assets/icons/vs5_logo.svg" alt="VitalSense5" class="login-brand__logo" />
+      <div>
+        <h1 class="login-brand__title">VitalSense5</h1>
+        <p class="login-brand__sub">Clinical PPG Monitor &amp; Multi-Device Dashboard</p>
+      </div>
+    </div>
+
+    <form id="login_form" class="login-card" autocomplete="on">
+      <h2 class="login-card__heading">Operator Sign In</h2>
+      <input
+        id="login_username"
+        class="pill-input"
+        type="text"
+        placeholder="Username"
+        autocomplete="username"
+        required
+      />
+      <div class="password-row">
+        <input
+          id="login_password"
+          class="pill-input"
+          type="password"
+          placeholder="Password"
+          autocomplete="current-password"
+          required
+        />
+        <button id="btn_toggle_pw" type="button" class="btn-toggle-pw">SHOW</button>
+      </div>
+
+      <label class="remember-row">
+        <input id="chk_remember_me" type="checkbox" checked />
+        <span>Remember Me</span>
+      </label>
+
+      <div id="login_error" class="error-msg"></div>
+
+      <button id="btn_login" type="submit" class="action-btn action-btn--success">
+        LOGIN
+      </button>
+    </form>
+  </section>
+
+  <!-- 2. MAIN DASHBOARD SCREEN -->
+  <main id="dashboard_screen" class="dashboard-shell hidden">
+    <header class="header-bar">
+      <div class="header-left">
+        <img src="/assets/icons/vs5_logo.svg" alt="VitalSense5" class="header-logo" />
+        <div class="header-identity">
+          <div id="lbl_active_patient" class="header-patient">No Active Patient</div>
+          <div class="header-time-row">
+            <div id="lbl_datetime" class="header-datetime">--/-- --- --:--</div>
+            <div id="cloud_indicator" class="cloud-badge online" title="Server / WebSocket status">
+              <img src="/assets/icons/cloud.svg" alt="Cloud" class="cloud-badge__icon" />
+              <span id="lbl_cloud_status" class="cloud-badge__text">Online</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="header-right">
+        <div class="device-picker">
+          <select id="device_selector" aria-label="Select Device"></select>
+          <button id="btn_refresh_devices" type="button" class="device-refresh-btn" title="Refresh Devices">
+            ↻
+          </button>
+          <span id="lbl_device_badge" class="device-status-pill offline">OFFLINE</span>
+        </div>
+
+        <div id="lbl_hw_status" class="hw-status disconnected">Disconnected:  UART&#10;Disconnected: ESP32</div>
+
+        <div class="battery-box">
+          <span id="lbl_battery_pct">--%</span>
+          <img src="/assets/icons/battery.svg" alt="Battery" class="battery-box__icon" />
+        </div>
+      </div>
+
+      <button id="btn_settings" type="button" class="icon-btn header-gear-btn" title="Settings">
+        <img src="/assets/icons/settings.svg" alt="Settings" />
+      </button>
+    </header>
+
+    <!-- 5-Column Real-Time Vital Signs -->
+    <section class="vitals-grid" aria-label="Real-Time Physiological Metrics">
+      <div class="vital-col vital-col--prv">
+        <div>
+          <div class="vital-col__title">PRV</div>
+          <div class="vital-col__sub">RMSSD</div>
+        </div>
+        <div class="vital-col__val-row">
+          <span id="val_prv" class="vital-col__value">--</span>
+          <span class="vital-col__unit">ms</span>
+        </div>
+      </div>
+
+      <div class="vital-col vital-col--rr">
+        <div>
+          <div class="vital-col__title">RR</div>
+        </div>
+        <div class="vital-col__val-row">
+          <span id="val_rr" class="vital-col__value">--</span>
+          <span class="vital-col__unit">brpm</span>
+        </div>
+      </div>
+
+      <div class="vital-col vital-col--pi">
+        <div>
+          <div class="vital-col__title">PI</div>
+        </div>
+        <div class="vital-col__val-row">
+          <span id="val_pi" class="vital-col__value">--</span>
+          <span class="vital-col__unit">%</span>
+        </div>
+      </div>
+
+      <div class="vital-col vital-col--spo2">
+        <div>
+          <div class="vital-col__title">SpO2</div>
+        </div>
+        <div class="vital-col__val-row">
+          <span id="val_spo2" class="vital-col__value">--</span>
+          <span class="vital-col__unit">%</span>
+        </div>
+      </div>
+
+      <div class="vital-col vital-col--bp">
+        <div class="bp-header-row">
+          <div class="vital-col__title">BP</div>
+          <div class="pr-inline">
+            <span class="pr-inline__label">PR</span>
+            <span id="val_pr" class="pr-inline__value">--</span>
+            <span class="pr-inline__unit">bpm</span>
+          </div>
+        </div>
+        <div class="bp-values-row">
+          <div>
+            <div class="bp-part__sub">SYS</div>
+            <div>
+              <span id="val_bp_sys" class="bp-part__val">--</span>
+              <span class="bp-part__unit">mmHg</span>
+            </div>
+          </div>
+          <div>
+            <div class="bp-part__sub">DIA</div>
+            <div>
+              <span id="val_bp_dia" class="bp-part__val">--</span>
+              <span class="bp-part__unit">mmHg</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Live PPG Waveform Area -->
+    <section class="ppg-section">
+      <div class="ppg-meta-bar">
+        <span id="lbl_source_status">Source: --</span>
+        <span id="lbl_finger_status">Finger: --</span>
+      </div>
+      <div class="ppg-canvas-wrap">
+        <canvas id="ppg_canvas"></canvas>
+        <div id="ppg_offline_overlay" class="ppg-offline-overlay">
+          DEVICE OFFLINE / DISCONNECTED
+        </div>
+      </div>
+    </section>
+
+    <div id="toast_banner" class="toast-banner hidden"></div>
+
+    <!-- Footer Action Controls -->
+    <footer class="footer-bar">
+      <div class="footer-left">
+        <button id="btn_patient" type="button" class="action-btn">PATIENT</button>
+        <button id="btn_history" type="button" class="action-btn">HISTORY</button>
+        <button id="btn_cancel" type="button" class="action-btn action-btn--danger hidden">
+          CANCEL
+        </button>
+      </div>
+      <div class="footer-center">
+        <span id="lbl_recording_timer" class="recording-timer hidden">00:00:00.000</span>
+      </div>
+      <div class="footer-right">
+        <button id="btn_record" type="button" class="action-btn action-btn--danger">
+          RECORD
+        </button>
+      </div>
+    </footer>
+  </main>
+
+  <!-- 3. MODAL SCRIM & DIALOGS -->
+  <div id="modal_scrim" class="modal-scrim hidden">
+    <!-- A. Save Measurement Notes Dialog -->
+    <div id="save_measurement_modal" class="modal-card modal-card--narrow hidden">
+      <div class="modal-header">
+        <h3 class="modal-title">Save Measurement</h3>
+      </div>
+      <div class="modal-body">
+        <div id="lbl_save_summary" class="patient-item__meta"></div>
+        <label for="input_measurement_notes">Notes / Catatan (Opsional)</label>
+        <input
+          id="input_measurement_notes"
+          class="pill-input"
+          type="text"
+          placeholder="Misal: pasien menggunakan cat kuku, tangan dingin, dll."
+        />
+      </div>
+      <div class="modal-footer">
+        <button id="btn_measurement_discard" type="button" class="action-btn action-btn--danger">
+          DISCARD
+        </button>
+        <button id="btn_measurement_save" type="button" class="action-btn action-btn--success">
+          SAVE
+        </button>
+      </div>
+    </div>
+
+    <!-- B. Patient Management Modal -->
+    <div id="patient_modal" class="modal-card hidden">
+      <div class="modal-header">
+        <h3 class="modal-title">Patient Management</h3>
+        <button id="btn_close_patient_modal" type="button" class="action-btn action-btn--sm">
+          CLOSE
+        </button>
+      </div>
+      <div class="modal-body">
+        <div id="patient_list" class="patient-list"></div>
+
+        <form id="patient_form" class="card-panel">
+          <strong id="patient_form_title">Add / Edit Patient</strong>
+          <input id="pat_edit_id" type="hidden" />
+          <div class="form-grid">
+            <input id="pat_name" class="pill-input" type="text" placeholder="Patient Name" required />
+            <select id="pat_gender" class="pill-select">
+              <option value="Male">Male</option>
+              <option value="Female">Female</option>
+            </select>
+            <input id="pat_age" class="pill-input" type="number" min="1" max="120" placeholder="Age (yr)" required />
+            <input id="pat_height" class="pill-input" type="number" min="30" max="250" placeholder="Height (cm)" required />
+            <input id="pat_weight" class="pill-input" type="number" min="1" max="300" placeholder="Weight (kg)" required />
+          </div>
+          <div id="pat_form_error" class="error-msg"></div>
+          <div class="modal-footer">
+            <button id="btn_pat_reset" type="button" class="action-btn action-btn--sm">NEW</button>
+            <div style="display:flex;gap:8px;">
+              <button id="btn_pat_delete" type="button" class="action-btn action-btn--danger action-btn--sm hidden">
+                DELETE
+              </button>
+              <button id="btn_pat_save" type="submit" class="action-btn action-btn--success action-btn--sm">
+                SAVE PATIENT
+              </button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- C. Measurement History & CSV Export Modal -->
+    <div id="history_modal" class="modal-card modal-card--wide hidden">
+      <div class="modal-header">
+        <h3 class="modal-title">Measurement History</h3>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="btn_export_csv" type="button" class="action-btn action-btn--success action-btn--sm">
+            EXPORT CSV
+          </button>
+          <button id="btn_close_history_modal" type="button" class="action-btn action-btn--sm">
+            CLOSE
+          </button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="form-grid">
+          <select id="hist_filter_patient" class="pill-select">
+            <option value="">All Patients</option>
+          </select>
+          <select id="hist_filter_device" class="pill-select">
+            <option value="">All Devices</option>
+          </select>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Date / Time</th>
+                <th>Patient</th>
+                <th>Device ID</th>
+                <th>PRV (ms)</th>
+                <th>RR (brpm)</th>
+                <th>PI (%)</th>
+                <th>SpO2 (%)</th>
+                <th>BP (SYS/DIA)</th>
+                <th>PR (bpm)</th>
+                <th>Notes</th>
+              </tr>
+            </thead>
+            <tbody id="history_table_body"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- D. Settings Modal (Account + Admin User Mgmt + Admin Web Lab Sync) -->
+    <div id="settings_modal" class="modal-card modal-card--wide hidden">
+      <div class="modal-header">
+        <h3 class="modal-title">Settings</h3>
+        <button id="btn_close_settings_modal" type="button" class="action-btn action-btn--sm">
+          DONE
+        </button>
+      </div>
+
+      <div class="tabs-row">
+        <button id="tab_btn_account" type="button" class="tab-btn active" data-tab="account">
+          Account
+        </button>
+        <button id="tab_btn_users" type="button" class="tab-btn hidden" data-tab="users">
+          User Management
+        </button>
+        <button id="tab_btn_weblab" type="button" class="tab-btn hidden" data-tab="weblab">
+          Web Lab Sync
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <!-- Tab 1: Account -->
+        <div id="tab_panel_account" class="card-panel">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+            <div>
+              <div id="acc_full_name" class="patient-item__name">--</div>
+              <div id="acc_meta" class="patient-item__meta">--</div>
+            </div>
+            <button id="btn_logout" type="button" class="action-btn action-btn--danger action-btn--sm">
+              LOGOUT
+            </button>
+          </div>
+        </div>
+
+        <!-- Tab 2: User Management (Admin Only) -->
+        <div id="tab_panel_users" class="card-panel hidden">
+          <form id="add_user_form" class="card-panel">
+            <strong>+ ADD USER</strong>
+            <div class="form-grid">
+              <input id="new_user_username" class="pill-input" type="text" placeholder="Username" required />
+              <input id="new_user_fullname" class="pill-input" type="text" placeholder="Full Name" required />
+              <input id="new_user_password" class="pill-input" type="password" placeholder="Password" required />
+              <select id="new_user_role" class="pill-select">
+                <option value="operator">operator</option>
+                <option value="admin">admin</option>
+              </select>
+            </div>
+            <div id="add_user_error" class="error-msg"></div>
+            <div>
+              <button type="submit" class="action-btn action-btn--success action-btn--sm">
+                CREATE USER
+              </button>
+            </div>
+          </form>
+
+          <div id="admin_users_list" class="patient-list"></div>
+        </div>
+
+        <!-- Tab 3: Web Lab Sync (Admin Only) -->
+        <div id="tab_panel_weblab" class="card-panel hidden">
+          <form id="weblab_form" class="card-panel">
+            <strong>Web Lab Forwarder Configuration</strong>
+            <label class="remember-row">
+              <input id="weblab_enabled" type="checkbox" />
+              <span>Enable automatic forwarding to Web Lab</span>
+            </label>
+            <div class="form-grid">
+              <input id="weblab_target_url" class="pill-input" type="url" placeholder="https://weblab.example/api/ingest" />
+              <input id="weblab_api_key" class="pill-input" type="password" placeholder="Bearer API Key" />
+            </div>
+            <div id="weblab_status_msg" class="patient-item__meta"></div>
+            <div>
+              <button type="submit" class="action-btn action-btn--success action-btn--sm">
+                SAVE WEBLAB CONFIG
+              </button>
+            </div>
+          </form>
+
+          <div class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Session ID</th>
+                  <th>Target URL</th>
+                  <th>Status</th>
+                  <th>HTTP</th>
+                  <th>Attempts</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="weblab_logs_body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/api.js"></script>
+  <script src="/static/ppg_canvas.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

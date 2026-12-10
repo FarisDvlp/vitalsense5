@@ -208,6 +208,7 @@ SETTINGS_CATEGORIES: tuple[tuple[str, str, SettingScope], ...] = (
     ("user.waveform", "Waveform", SettingScope.USER),
     ("user.display_power", "Display & Power", SettingScope.USER),
     ("user.account", "Account", SettingScope.USER),
+    ("user.cloud", "Network / Cloud", SettingScope.USER),
     ("dev.esp32", "ESP32 Hardware", SettingScope.DEVELOPER),
     ("dev.source", "Data Source", SettingScope.DEVELOPER),
     ("dev.pipeline", "Pipeline", SettingScope.DEVELOPER),
