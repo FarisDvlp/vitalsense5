@@ -3,7 +3,7 @@
 **Target MCU:** Waveshare ESP32-S3-Zero Mini Development Board (`ESP32-S3FH4R2`, Dual-Core Xtensa LX7 @ 240 MHz, 4 MB Flash, 2 MB Quad PSRAM)  
 **Build System & Framework:** PlatformIO (`espressif32`, `framework = arduino`) in [`firmware/`](../firmware/)  
 **Host Target:** Raspberry Pi 5 (2 GB) running the VitalSense5 Python Backend (`PySerial` + `SciPy`/`NumPy` + `PyQt6` Kiosk UI)  
-**Related Documents:** [`project.md`](project.md) · [`FRONTEND_PLAN.md`](FRONTEND_PLAN.md) · [`algorithm_implementation.md`](algorithm_implementation.md) · [`predeployment_checklist.md`](predeployment_checklist.md) · [`src/vitalsense5/contracts/models.py`](../src/vitalsense5/contracts/models.py)
+**Related Documents:** [`project.md`](project.md) · [`software.md`](software.md) · [`FRONTEND_PLAN.md`](FRONTEND_PLAN.md) · [`algorithm_implementation.md`](algorithm_implementation.md) · [`predeployment_checklist.md`](predeployment_checklist.md) · [`src/vitalsense5/contracts/models.py`](../src/vitalsense5/contracts/models.py)
 
 ---
 

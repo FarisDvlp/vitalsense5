@@ -2,7 +2,7 @@
 
 > Real-time ICU-monitor style physiological monitoring system based on Photoplethysmography (PPG).
 
-**Related Docs:** [`FRONTEND_PLAN.md`](FRONTEND_PLAN.md) · [`firmware.md`](firmware.md) · [`algorithm_implementation.md`](algorithm_implementation.md) · [`TEAM_GUIDE.md`](TEAM_GUIDE.md) · [`predeployment_checklist.md`](predeployment_checklist.md)
+**Related Docs:** [`software.md`](software.md) · [`FRONTEND_PLAN.md`](FRONTEND_PLAN.md) · [`firmware.md`](firmware.md) · [`algorithm_implementation.md`](algorithm_implementation.md) · [`TEAM_GUIDE.md`](TEAM_GUIDE.md) · [`predeployment_checklist.md`](predeployment_checklist.md)
 
 ---
 

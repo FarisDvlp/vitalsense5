@@ -193,6 +193,7 @@ VitalSense5/
 │   └── icons/                             # vs5_logo.svg, cloud.svg, battery.svg, dropdown_arrow.svg
 ├── docs/
 │   ├── project.md                         # Hardware BOM & system architecture spec
+│   ├── software.md                        # Raspberry Pi 5 software architecture & subsystem overview
 │   ├── firmware.md                        # ESP32-S3 FreeRTOS & NDJSON protocol spec
 │   ├── algorithm_implementation.md        # PPGEdgePipeline DSP & ML estimators guide
 │   ├── FRONTEND_PLAN.md                   # 1280x720 PyQt6 UI & Protocol contract spec
@@ -228,6 +229,7 @@ VitalSense5/
 | Document | Description |
 |---|---|
 | [`docs/project.md`](docs/project.md) | Hardware BOM, dual-bus communication, software stack, and physiological output summary. |
+| [`docs/software.md`](docs/software.md) | Raspberry Pi 5 software architecture, hexagonal contracts, threading, DSP/ML pipeline, storage & UI overview. |
 | [`docs/TEAM_GUIDE.md`](docs/TEAM_GUIDE.md) | End-to-end onboarding guide for Firmware, Algorithms, Backend/DB, and Frontend sub-teams. |
 | [`docs/FRONTEND_PLAN.md`](docs/FRONTEND_PLAN.md) | `1280×720` `PyQt6` layout tokens, screen/modal hierarchy, touchscreen ergonomics, and `Protocol` ports. |
 | [`docs/firmware.md`](docs/firmware.md) | ESP32-S3-Zero FreeRTOS dual-core architecture, wiring table, INA219 SoC curve, and NDJSON UART spec. |
