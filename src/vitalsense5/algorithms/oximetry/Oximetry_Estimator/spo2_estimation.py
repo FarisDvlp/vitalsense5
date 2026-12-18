@@ -43,7 +43,12 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import logging
+import math
+from numbers import Real
 from typing import Deque, Optional
+
+logger = logging.getLogger(__name__)
 
 import numpy as np
 
@@ -59,10 +64,15 @@ MAXIM_POLYNOMIAL_C1 = -45.06
 MAXIM_POLYNOMIAL_C2 = 30.354
 MAXIM_POLYNOMIAL_C3 = 94.845
 
-# Validated MonoQuad calibration curve (Cirebon + Garut, SQI Good + Marginal)
-MONOQUAD_C2 = -16.580278405173434
-MONOQUAD_C1 = 3.316055681034687
-MONOQUAD_C0 = 99.28152007582953
+# Validated M2_MonoQuad calibration curve (100%-data fit on V0 + S0:
+# 186 paired recordings / 93 subjects across Cirebon + Garut, SQI Good + Marginal,
+# strictly monotonically decreasing across R in [0.1, 1.2]).
+MONOQUAD_C2 = -15.8143
+MONOQUAD_C1 = 3.1629
+MONOQUAD_C0 = 99.2254
+
+MONOQUAD_R_MIN_INCLUSIVE = 0.1
+MONOQUAD_R_MAX_INCLUSIVE = 1.2
 
 DEFAULT_SPO2_CURVE_MODE = "monoquad"
 SUPPORTED_SPO2_CURVE_MODES = ("monoquad", "maxim")
@@ -120,23 +130,130 @@ def maxim_polynomial_spo2(ratio_of_ratios: float) -> float:
 
 def monoquad_polynomial_spo2(ratio_of_ratios: float) -> float:
     """
-    Convert R to SpO2 (%) using the validated MonoQuad polynomial clipped to [0, 100].
+    Convert R to SpO2 (%) using the validated M2_MonoQuad (V0+S0) polynomial
+    over monotonic domain 0.1 <= R <= 1.2, clipped to [0.0, 100.0].
     """
+    if isinstance(ratio_of_ratios, (bool, np.bool_)) or not isinstance(ratio_of_ratios, Real):
+        raise ValueError(f"Ratio of ratios must be a finite real number, not {type(ratio_of_ratios).__name__}.")
     r = float(ratio_of_ratios)
-    if not np.isfinite(r):
+    if not math.isfinite(r):
         raise ValueError("Ratio of ratios is not finite.")
-    if not (DEFAULT_R_MIN_EXCLUSIVE < r < DEFAULT_R_MAX_EXCLUSIVE):
+    if not (MONOQUAD_R_MIN_INCLUSIVE <= r <= MONOQUAD_R_MAX_INCLUSIVE):
         raise ValueError(
-            f"R={r:.4f} is outside the accepted range "
-            f"(0, {DEFAULT_R_MAX_EXCLUSIVE})."
+            f"R={r:.4f} is outside the accepted MonoQuad range "
+            f"[{MONOQUAD_R_MIN_INCLUSIVE}, {MONOQUAD_R_MAX_INCLUSIVE}]."
         )
 
     spo2 = MONOQUAD_C2 * r * r + MONOQUAD_C1 * r + MONOQUAD_C0
-    if not np.isfinite(spo2):
+    if not math.isfinite(spo2):
         raise ValueError(
             f"MonoQuad polynomial returned a non-finite output ({spo2!r}%)."
         )
-    return float(np.clip(spo2, 0.0, 100.0))
+    return float(max(0.0, min(100.0, spo2)))
+
+
+def estimate_spo2_monoquad(
+    ratio_of_ratios: object,
+    sqi_class: Optional[str] = None,
+) -> Optional[float]:
+    """
+    Safe functional SpO2 estimator using M2_MonoQuad (V0+S0).
+
+    Returns None when sqi_class is "Poor", or when R is non-numeric, non-finite,
+    or outside [0.1, 1.2]. Otherwise returns SpO2 (%) clipped to [0.0, 100.0].
+    """
+    if sqi_class is not None and str(sqi_class).strip().lower() == "poor":
+        return None
+    if isinstance(ratio_of_ratios, (bool, np.bool_)) or not isinstance(ratio_of_ratios, Real):
+        return None
+    r = float(ratio_of_ratios)
+    if not math.isfinite(r):
+        return None
+    if not (MONOQUAD_R_MIN_INCLUSIVE <= r <= MONOQUAD_R_MAX_INCLUSIVE):
+        return None
+    spo2 = MONOQUAD_C2 * r * r + MONOQUAD_C1 * r + MONOQUAD_C0
+    return float(max(0.0, min(100.0, spo2)))
+
+
+@dataclass(frozen=True)
+class SpO2DisplayResult:
+    """Result separating raw SpO2 estimation from GUI display-hold state."""
+
+    spo2_raw: Optional[float]
+    spo2_display: Optional[float]
+    is_held: bool
+    hold_remaining_s: float
+    quality_status: str
+    valid_raw: bool
+
+
+class SpO2DisplayHold:
+    """
+    Stateful GUI display-hold wrapper for momentary Poor/invalid windows.
+
+    Keeps raw SpO2 (`spo2_raw`) auditable and separate from `spo2_display`,
+    holding the last valid reading for up to `hold_seconds` (default 4.0 s).
+    """
+
+    def __init__(self, hold_seconds: float = 4.0) -> None:
+        if isinstance(hold_seconds, (bool, np.bool_)) or not isinstance(hold_seconds, Real):
+            raise ValueError("hold_seconds must be a finite real number >= 0.")
+        hold_val = float(hold_seconds)
+        if not math.isfinite(hold_val) or hold_val < 0.0:
+            raise ValueError("hold_seconds must be finite and >= 0.")
+        self.hold_seconds = hold_val
+        self._last_valid_spo2: Optional[float] = None
+        self._last_valid_ts: Optional[float] = None
+
+    def reset(self) -> None:
+        """Clear held display state (e.g. on finger removal or session reset)."""
+        self._last_valid_spo2 = None
+        self._last_valid_ts = None
+
+    def update(
+        self,
+        timestamp_s: float,
+        ratio_of_ratios: object,
+        sqi_class: str = "Good",
+    ) -> SpO2DisplayResult:
+        """Evaluate raw SpO2 and return held display output if within hold window."""
+        ts = float(timestamp_s)
+        quality = str(sqi_class).strip() if sqi_class is not None else "Unknown"
+        spo2_raw = estimate_spo2_monoquad(ratio_of_ratios, sqi_class=quality)
+
+        if spo2_raw is not None:
+            self._last_valid_spo2 = spo2_raw
+            self._last_valid_ts = ts
+            return SpO2DisplayResult(
+                spo2_raw=spo2_raw,
+                spo2_display=spo2_raw,
+                is_held=False,
+                hold_remaining_s=self.hold_seconds,
+                quality_status=quality,
+                valid_raw=True,
+            )
+
+        if self._last_valid_spo2 is not None and self._last_valid_ts is not None:
+            elapsed = ts - self._last_valid_ts
+            if 0.0 <= elapsed <= self.hold_seconds:
+                return SpO2DisplayResult(
+                    spo2_raw=None,
+                    spo2_display=self._last_valid_spo2,
+                    is_held=True,
+                    hold_remaining_s=max(0.0, self.hold_seconds - elapsed),
+                    quality_status=quality,
+                    valid_raw=False,
+                )
+
+        self.reset()
+        return SpO2DisplayResult(
+            spo2_raw=None,
+            spo2_display=None,
+            is_held=False,
+            hold_remaining_s=0.0,
+            quality_status=quality,
+            valid_raw=False,
+        )
 
 
 class StreamingSpO2Estimator:
@@ -355,20 +472,29 @@ class StreamingSpO2Estimator:
                 metrics=metrics,
             )
 
-        if not (self.r_min_exclusive < r_value < self.r_max_exclusive):
-            return self._invalid_result(
-                unwrapped,
-                window_start,
-                (
-                    f"R={r_value:.4f} is outside the configured acceptance range "
-                    f"({self.r_min_exclusive}, {self.r_max_exclusive})."
-                ),
-                metrics=metrics,
-            )
-
         if self.curve_mode == "monoquad":
+            if not (MONOQUAD_R_MIN_INCLUSIVE <= r_value <= MONOQUAD_R_MAX_INCLUSIVE):
+                return self._invalid_result(
+                    unwrapped,
+                    window_start,
+                    (
+                        f"R={r_value:.4f} is outside the accepted MonoQuad range "
+                        f"[{MONOQUAD_R_MIN_INCLUSIVE}, {MONOQUAD_R_MAX_INCLUSIVE}]."
+                    ),
+                    metrics=metrics,
+                )
             spo2 = monoquad_polynomial_spo2(r_value)
         else:
+            if not (self.r_min_exclusive < r_value < self.r_max_exclusive):
+                return self._invalid_result(
+                    unwrapped,
+                    window_start,
+                    (
+                        f"R={r_value:.4f} is outside the configured acceptance range "
+                        f"({self.r_min_exclusive}, {self.r_max_exclusive})."
+                    ),
+                    metrics=metrics,
+                )
             spo2 = (
                 MAXIM_POLYNOMIAL_C1 * r_value * r_value
                 + MAXIM_POLYNOMIAL_C2 * r_value
@@ -470,3 +596,69 @@ class StreamingSpO2Estimator:
             finger_present=is_finger_present,
             seq=getattr(sample, "seq", None),
         )
+
+
+def create_spo2_c3_estimator(
+    sample_rate_hz: float = 200.0,
+    window_seconds: float = 5.0,
+    warmup_seconds: float = 5.0,
+    min_beats: int = 3,
+    curve_mode: str = "monoquad",
+    **kwargs,
+) -> StreamingSpO2Estimator:
+    """
+    Create a StreamingSpO2Estimator configured for the Stage 6/7 C3 SpO2/PI branch.
+
+    Uses a 5.0-s rolling window with M2_MonoQuad calibration while leaving the
+    10.0-s default StreamingSpO2Estimator untouched for RR/PRV paths.
+    """
+    return StreamingSpO2Estimator(
+        sample_rate_hz=sample_rate_hz,
+        window_seconds=window_seconds,
+        warmup_seconds=warmup_seconds,
+        min_beats=min_beats,
+        curve_mode=curve_mode,
+        **kwargs,
+    )
+
+
+def _format_reasons_field(raw_reasons: object) -> list[str]:
+    """Normalize string or sequence reason fields without splitting chars of a str."""
+    if raw_reasons is None:
+        return []
+    if isinstance(raw_reasons, str):
+        return [s.strip() for s in raw_reasons.split(";") if s.strip()]
+    return [str(s) for s in raw_reasons if str(s).strip()]
+
+
+def log_sqi_poor_event(
+    sqi_result: object,
+    gate_decision: Optional[object] = None,
+    *,
+    log: Optional[logging.Logger] = None,
+) -> Optional[str]:
+    """
+    Emit and return a concise 1-line debug log when a window is classified as Poor.
+
+    Returns the formatted log string when `sqi_class == "Poor"`, or None otherwise.
+    """
+    sqi_class = getattr(sqi_result, "sqi_class", None)
+    if sqi_class != "Poor":
+        return None
+
+    pi_ir_pct = float(getattr(sqi_result, "pi_ir_pct", 0.0))
+    beats_used = int(getattr(sqi_result, "beats_used", 0))
+    fail_reasons = _format_reasons_field(getattr(sqi_result, "fail_reasons", None))
+    g2_reasons = (
+        _format_reasons_field(getattr(gate_decision, "g2_reasons", None))
+        if gate_decision is not None
+        else []
+    )
+    msg = (
+        f"[SQI] sqi_class={sqi_class} pi_ir_pct={pi_ir_pct:.3f} "
+        f"beats_used={beats_used} fail_reasons={fail_reasons} "
+        f"g2_reasons={g2_reasons}"
+    )
+    target_log = log if log is not None else logger
+    target_log.debug(msg)
+    return msg

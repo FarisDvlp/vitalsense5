@@ -64,6 +64,52 @@ SQI_THRESHOLDS: Dict[str, float] = {
 MAX_ADC_18BIT = (1 << 18) - 1  # 262143
 
 
+@dataclass(frozen=True)
+class SQIProfileConfig:
+    """Explicit configuration profile for window-level PPG SQI evaluation."""
+
+    name: str
+    window_seconds: float
+    thresholds: Dict[str, float]
+    snr_pr_band: Tuple[float, float] = (0.65, 3.0)
+    snr_analysis_band: Tuple[float, float] = (0.3, 8.0)
+
+
+def make_spo2_pi_c3_sqi_config() -> SQIProfileConfig:
+    """
+    Create the Stage 6/7 C3 SQI profile specifically for the 5-s SpO2 & PI branch.
+
+    Preserves all C0 defaults unchanged; adjusts only:
+    - window_seconds = 5.0
+    - poor_min_beats = 3, good_min_beats = 4 (Good >= 4, Marginal == 3, Poor < 3)
+    - spectral SNR noise band shifted from 0.3-8.0 Hz to 0.7-8.0 Hz (pr_band 0.70-3.0 Hz)
+    - relaxed inter-beat amplitude CV bounds (poor 0.45/0.50, good 0.25/0.30)
+    Strict safety limits (ir_red_corr >= 0.70, fill_ratio >= 0.85, dc_drift <= 8.0%,
+    motion_spike <= 2.5x, adc_clipping) remain identical to C0.
+    """
+    thresholds = dict(SQI_THRESHOLDS)
+    thresholds.update(
+        {
+            "poor_min_beats": 3,
+            "good_min_beats": 4,
+            "poor_max_amp_cv_ir": 0.45,
+            "poor_max_amp_cv_red": 0.50,
+            "good_max_amp_cv_ir": 0.25,
+            "good_max_amp_cv_red": 0.30,
+        }
+    )
+    return SQIProfileConfig(
+        name="C3_SPO2_PI_5S_FLAT_TOUCH",
+        window_seconds=5.0,
+        thresholds=thresholds,
+        snr_pr_band=(0.70, 3.0),
+        snr_analysis_band=(0.7, 8.0),
+    )
+
+
+SPO2_PI_FLAT_TOUCH_SQI_CONFIG: SQIProfileConfig = make_spo2_pi_c3_sqi_config()
+
+
 def longest_constant_run(arr: np.ndarray) -> int:
     """Return length of the longest run of identical consecutive values."""
     if arr.size == 0:
@@ -234,14 +280,26 @@ def evaluate_window_sqi(
     min_hr_bpm: float = 40.0,
     max_hr_bpm: float = 180.0,
     prominence_fraction: float = 0.10,
+    profile: Optional[SQIProfileConfig] = None,
 ) -> WindowSQIResult:
     """
-    Evaluate technical signal quality and Pulse Rate (PR) of one 10-s PPG window.
+    Evaluate technical signal quality and Pulse Rate (PR) of one PPG window.
 
     Uses the exact same peak detection parameters as `processing/ac_dc_extraction.py`
     so that beat-consistency metrics reflect the production pipeline's view.
+    When `profile` is None, uses the default 10-s C0 thresholds (RR/PRV safe).
     """
-    T = SQI_THRESHOLDS
+    if profile is not None:
+        T = profile.thresholds
+        eff_window_seconds = float(profile.window_seconds)
+        pr_band = profile.snr_pr_band
+        analysis_band = profile.snr_analysis_band
+    else:
+        T = SQI_THRESHOLDS
+        eff_window_seconds = float(window_seconds)
+        pr_band = (0.65, 3.0)
+        analysis_band = (0.3, 8.0)
+
     ir_raw = np.asarray(ir_raw, dtype=np.float64)
     red_raw = np.asarray(red_raw, dtype=np.float64)
     ir_ac = np.asarray(ir_ac, dtype=np.float64)
@@ -251,7 +309,7 @@ def evaluate_window_sqi(
     ts_ms = np.asarray(ts_ms, dtype=np.int64)
 
     n = int(ir_ac.size)
-    expected_n = int(round(fs * window_seconds))
+    expected_n = int(round(fs * eff_window_seconds))
     fill_ratio = n / float(expected_n) if expected_n > 0 else 0.0
 
     has_non_finite_raw = bool(
@@ -268,8 +326,12 @@ def evaluate_window_sqi(
     has_gap = bool(np.any(dt > max_gap_ms) or np.any(dt < 0))
 
     # Spectral SNR on filtered AC
-    snr_ir_db, cpr_ir, _ = compute_spectral_snr(ir_ac, fs=fs)
-    snr_red_db, _, _ = compute_spectral_snr(red_ac, fs=fs)
+    snr_ir_db, cpr_ir, _ = compute_spectral_snr(
+        ir_ac, fs=fs, pr_band=pr_band, analysis_band=analysis_band
+    )
+    snr_red_db, _, _ = compute_spectral_snr(
+        red_ac, fs=fs, pr_band=pr_band, analysis_band=analysis_band
+    )
 
     # Dual-wavelength coherence
     ir_red_corr = safe_pearson(ir_ac, red_ac)
@@ -459,4 +521,43 @@ def evaluate_window_sqi(
         ac_spike_ratio_red=ac_spike_ratio_red,
         has_clipping=has_clipping,
         has_gap=has_gap,
+    )
+
+
+def evaluate_spo2_pi_window_sqi(
+    ir_raw: np.ndarray,
+    red_raw: np.ndarray,
+    ir_ac: np.ndarray,
+    ir_dc: np.ndarray,
+    red_ac: np.ndarray,
+    red_dc: np.ndarray,
+    ts_ms: np.ndarray,
+    fs: float = 200.0,
+    max_gap_ms: int = 30,
+    min_hr_bpm: float = 40.0,
+    max_hr_bpm: float = 180.0,
+    prominence_fraction: float = 0.10,
+    profile: SQIProfileConfig = SPO2_PI_FLAT_TOUCH_SQI_CONFIG,
+) -> WindowSQIResult:
+    """
+    Convenience SQI evaluator for the 5-s C3 SpO2 & PI branch (clip & flat-touch).
+
+    Uses `SPO2_PI_FLAT_TOUCH_SQI_CONFIG` by default without altering the 10-s C0
+    default `evaluate_window_sqi` path used for RR/PRV.
+    """
+    return evaluate_window_sqi(
+        ir_raw=ir_raw,
+        red_raw=red_raw,
+        ir_ac=ir_ac,
+        ir_dc=ir_dc,
+        red_ac=red_ac,
+        red_dc=red_dc,
+        ts_ms=ts_ms,
+        fs=fs,
+        window_seconds=profile.window_seconds,
+        max_gap_ms=max_gap_ms,
+        min_hr_bpm=min_hr_bpm,
+        max_hr_bpm=max_hr_bpm,
+        prominence_fraction=prominence_fraction,
+        profile=profile,
     )
