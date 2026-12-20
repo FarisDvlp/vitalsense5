@@ -18,6 +18,8 @@ from .models import (
     UserRecord,
     VitalSnapshot,
     WaveformBatch,
+    WifiNetworkInfo,
+    WifiStatus,
 )
 
 
@@ -145,6 +147,20 @@ class SystemControlPort(Protocol):
     def flash_esp32_firmware(self, *, port: str | None = None) -> tuple[bool, str]: ...
 
     def update_app_and_flash_esp32(self, *, port: str | None = None) -> tuple[bool, str]: ...
+
+    def get_wifi_status(self) -> WifiStatus: ...
+
+    def set_wifi_enabled(self, enabled: bool) -> tuple[bool, str]: ...
+
+    def scan_wifi_networks(self) -> tuple[bool, list[WifiNetworkInfo], str]: ...
+
+    def connect_wifi(
+        self, ssid: str, password: str = "", *, hidden: bool = False
+    ) -> tuple[bool, str]: ...
+
+    def disconnect_wifi(self) -> tuple[bool, str]: ...
+
+    def forget_wifi(self, ssid: str) -> tuple[bool, str]: ...
 
 
 @runtime_checkable

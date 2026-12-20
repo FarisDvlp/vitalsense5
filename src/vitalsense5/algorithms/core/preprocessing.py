@@ -308,8 +308,8 @@ def estimate_effective_sample_rate(
         return nom
 
     dt = np.diff(ts)
-    valid_dt = dt[(dt > 0.0) & (dt <= 50.0)]
-    if valid_dt.size < 19:
+    valid_dt = dt[(dt >= 0.0) & (dt <= 50.0)]
+    if valid_dt.size < 19 or int(np.sum(valid_dt > 0.0)) < 5:
         return nom
 
     total_ms = float(np.sum(valid_dt))

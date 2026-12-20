@@ -178,6 +178,7 @@ class MainWindow(QMainWindow):
         self.patient_screen = PatientScreen(self.screen_stack)
         self.settings_screen = SettingsScreen(
             settings_store=self._settings_store,
+            system_control=self._system_control,
             parent=self.screen_stack,
         )
         self.screen_stack.addWidget(self.login_screen)
@@ -388,6 +389,9 @@ class MainWindow(QMainWindow):
         self.settings_screen.dev_unlock_requested.connect(self._on_dev_unlock_requested)
         self.settings_screen.locked_setting_tapped.connect(self._on_locked_setting_tapped)
         self.settings_screen.inputs_rebuilt.connect(self._register_settings_keyboard_targets)
+        self.settings_screen.wifi_message.connect(
+            lambda msg, lvl: self._show_toast(msg, level=lvl)
+        )
         self.settings_screen.category_changed.connect(self._on_settings_category_changed)
         self.settings_screen.logout_requested.connect(self._on_logout_requested)
         self.settings_screen.add_user_requested.connect(self.open_add_user_dialog)

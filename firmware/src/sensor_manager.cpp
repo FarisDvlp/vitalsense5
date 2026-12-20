@@ -549,12 +549,25 @@ void SensorManager::checkHotPlugAndArbitrate(uint32_t now_ms) {
 
     // 1. Probe Bus 1 (Finger Clip) if not currently active
     if (active_source_ != SensorSource::CLIP) {
-        const bool bus1_ack = probeBus1WithSpeedFallback(
-            bus1_,
-            &bus1_freq_hz_,
-            &bus1_err,
-            &bus1_id
-        );
+        bool bus1_ack = false;
+        if (active_source_ == SensorSource::ONBOARD && !clip_present_) {
+            bus1_ack = probeMax30102AtSpeed(bus1_, &bus1_err, &bus1_id);
+            if (!bus1_ack && bus1_err != 2U) {
+                bus1_ack = probeBus1WithSpeedFallback(
+                    bus1_,
+                    &bus1_freq_hz_,
+                    &bus1_err,
+                    &bus1_id
+                );
+            }
+        } else {
+            bus1_ack = probeBus1WithSpeedFallback(
+                bus1_,
+                &bus1_freq_hz_,
+                &bus1_err,
+                &bus1_id
+            );
+        }
         if (bus1_ack && (!clip_present_ || !clip_configured_)) {
             clip_present_ = true;
             clip_configured_ = configureMax30102For200Hz_(bus1_);
@@ -609,9 +622,6 @@ void SensorManager::checkHotPlugAndArbitrate(uint32_t now_ms) {
             static_cast<unsigned long>(bus1_freq_hz_),
             static_cast<unsigned int>(last_finger_detected_)
         );
-        if (!clip_present_) {
-            logBus1PinAndAddressScan(bus1_, bus1_freq_hz_);
-        }
     }
 }
 
@@ -683,8 +693,9 @@ size_t SensorManager::drainActiveFifo(
         last_finger_detected_ = finger;
 
         PpgSampleFrame& frame = out_frames[count];
+        const uint32_t sample_offset_ms = static_cast<uint32_t>((samples_to_read - 1U - i) * 5U);
         frame.seq          = sample_seq_++;
-        frame.timestamp_ms = now_ms;
+        frame.timestamp_ms = (now_ms >= sample_offset_ms) ? (now_ms - sample_offset_ms) : now_ms;
         frame.red          = raw_red;
         frame.ir           = raw_ir;
         frame.source       = src_code;

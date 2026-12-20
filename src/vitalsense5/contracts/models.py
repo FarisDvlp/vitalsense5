@@ -425,6 +425,29 @@ def verify_pin(entered_pin: str, stored_secret: str) -> bool:
     return hmac.compare_digest(entered, stored)
 
 
+@dataclass(frozen=True)
+class WifiNetworkInfo:
+    """Nearby Wi-Fi network discovered via NetworkManager (`nmcli`)."""
+
+    ssid: str
+    signal: int
+    security: str
+    in_use: bool = False
+    saved: bool = False
+
+
+@dataclass(frozen=True)
+class WifiStatus:
+    """Current Wi-Fi radio and connection status."""
+
+    enabled: bool
+    connected: bool
+    ssid: str | None = None
+    ip_address: str | None = None
+    signal: int | None = None
+    message: str = ""
+
+
 __all__ = [
     "AlarmLevel",
     "AlarmThresholds",
@@ -447,6 +470,8 @@ __all__ = [
     "UserRecord",
     "VitalSnapshot",
     "WaveformBatch",
+    "WifiNetworkInfo",
+    "WifiStatus",
     "hash_pin",
     "thresholds_from_settings",
     "verify_pin",

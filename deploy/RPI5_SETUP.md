@@ -68,6 +68,8 @@ sudo cp deploy/90-vitalsense5-power.rules /etc/polkit-1/rules.d/
 sudo chmod 0644 /etc/polkit-1/rules.d/90-vitalsense5-power.rules
 
 # Optional sudoers fallback (if Polkit is unavailable)
+# Also grants non-interactive `/usr/bin/nmcli` for in-app Wi-Fi switching
+# in Settings -> Network / Cloud.
 sudo cp deploy/vitalsense5-sudoers /etc/sudoers.d/vitalsense5
 sudo chmod 0440 /etc/sudoers.d/vitalsense5
 

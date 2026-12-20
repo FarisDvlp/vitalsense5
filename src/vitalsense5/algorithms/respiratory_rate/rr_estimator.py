@@ -38,7 +38,7 @@ class RREstimator:
         sensor_profile: Union[str, SensorProfile, None] = "max30102",
         window_sec: float = 60.0,
         resample_fs: float = 4.0,
-        burg_order: int = 14,
+        burg_order: int = 10,
         n_fft: int = 1024,
         consensus_tol_bpm: float = 3.0,
         enable_temporal_smoothing: bool = False,
@@ -86,13 +86,14 @@ class RREstimator:
         return resample_riv_4hz(values, t_non_uniform, resample_fs=self.resample_fs)
 
     def _bandpass_riv(self, sig_4hz: np.ndarray, lowcut: float, highcut: float) -> np.ndarray:
-        """Applies 2nd-order zero-phase Butterworth bandpass to a 4 Hz RIV series."""
+        """Applies zero-phase Butterworth bandpass (4th-order when length >= 30) to a 4 Hz RIV series."""
         sig = scipy.signal.detrend(np.asarray(sig_4hz, dtype=np.float64), type="linear")
         if len(sig) < 24 or float(np.std(sig)) < 1e-12:
             return sig
         hi = min(highcut, 0.45 * self.resample_fs)
         lo = max(0.05, min(lowcut, hi - 0.05))
-        sos = _get_bandpass_sos(lo, hi, self.resample_fs, 2)
+        order = 4 if len(sig) >= 30 else 2
+        sos = _get_bandpass_sos(lo, hi, self.resample_fs, order)
         return np.asarray(scipy.signal.sosfiltfilt(sos, sig), dtype=np.float64)
 
     def _dual_psd(
@@ -121,15 +122,16 @@ class RREstimator:
             detrend="linear",
         )
         p_welch = p_welch_full[band]
+        eff_burg_order = min(self.burg_order, max(4, len(sig_4hz) // 12))
         p_burg = compute_burg_psd(
-            sig_4hz, freqs=freqs_band, fs=self.resample_fs, order=self.burg_order
+            sig_4hz, freqs=freqs_band, fs=self.resample_fs, order=eff_burg_order
         )
 
         w_sum = float(np.sum(p_welch))
         b_sum = float(np.sum(p_burg))
         p_w_norm = p_welch / max(w_sum, 1e-15)
         p_b_norm = p_burg / max(b_sum, 1e-15)
-        fused_psd = 0.60 * p_b_norm + 0.40 * p_w_norm
+        fused_psd = 0.50 * p_b_norm + 0.50 * p_w_norm
         if suppress_bands:
             fused_psd = suppress_psd_bands(freqs_band, fused_psd, suppress_bands)
         return freqs_band, fused_psd
@@ -151,18 +153,24 @@ class RREstimator:
         f_pk = float(freqs[pk_idx])
         p_pk = float(psd[pk_idx])
 
-        # Harmonic guard: if dominant peak has strong half-frequency fundamental in band
-        if f_pk >= 2.0 * float(freqs[0]):
+        # Harmonic guard: only switch to half-frequency when f_pk >= 0.42 Hz (25.2 brpm)
+        # AND a genuine local maximum (not a rising filter skirt) exists near f_pk / 2.
+        if f_pk >= max(0.42, 2.0 * float(freqs[0])):
             f_half = 0.5 * f_pk
-            half_mask = np.abs(freqs - f_half) <= 0.025
-            if np.any(half_mask):
-                p_half = float(np.max(psd[half_mask]))
-                f_half_best = float(freqs[half_mask][np.argmax(psd[half_mask])])
-                if p_half >= 0.55 * p_pk and (
-                    ref_freq is None or abs(f_half_best - ref_freq) < abs(f_pk - ref_freq)
-                ):
-                    f_pk = f_half_best
-                    p_pk = p_half
+            local_peaks, _ = scipy.signal.find_peaks(psd)
+            if len(local_peaks) > 0:
+                half_candidates = [
+                    int(idx) for idx in local_peaks if abs(float(freqs[idx]) - f_half) <= 0.025
+                ]
+                if half_candidates:
+                    best_idx = max(half_candidates, key=lambda idx: float(psd[idx]))
+                    p_half = float(psd[best_idx])
+                    f_half_best = float(freqs[best_idx])
+                    if p_half >= 0.75 * p_pk and (
+                        ref_freq is None or abs(f_half_best - ref_freq) < abs(f_pk - ref_freq)
+                    ):
+                        f_pk = f_half_best
+                        p_pk = p_half
 
         noise_power = float((np.sum(psd) - p_pk) / max(1, len(psd) - 1))
         pnr = float(p_pk / max(noise_power, 1e-15))
@@ -216,7 +224,7 @@ class RREstimator:
             [float(self.profile.rr_weights.get(name, 0.1)) for name in channel_names],
             dtype=np.float64,
         )
-        eff_weights = np.maximum(0.0, prof_w) * np.maximum(0.0, p_arr)
+        eff_weights = np.maximum(0.0, prof_w) * np.log1p(np.minimum(np.maximum(0.0, p_arr), 20.0))
 
         active = eff_weights > 0.0
         if not np.any(active):
@@ -376,19 +384,12 @@ class RREstimator:
         if not ch_specs:
             return None
 
-        rifv_ref_f: Optional[float] = None
-        if "RIFV" in ch_names:
-            r_idx = ch_names.index("RIFV")
-            f_r, p_r = ch_specs[r_idx]
-            rifv_ref_f, _ = self._pick_peak_with_harmonic_guard(f_r, p_r, ref_freq=None)
-
         estimates_bpm: List[float] = []
         pnrs: List[float] = []
         entropies: List[float] = []
         peak_ratios: List[float] = []
         for name, (freqs_b, psd_b) in zip(ch_names, ch_specs):
-            ref = None if name == "RIFV" else rifv_ref_f
-            pk_f, pnr = self._pick_peak_with_harmonic_guard(freqs_b, psd_b, ref_freq=ref)
+            pk_f, pnr = self._pick_peak_with_harmonic_guard(freqs_b, psd_b, ref_freq=None)
             ent, p1_p2 = self._compute_psd_clarity(psd_b)
             estimates_bpm.append(float(pk_f * 60.0))
             pnrs.append(float(pnr))
@@ -425,6 +426,8 @@ class RREstimator:
         if not return_diagnostics:
             return fused_rr, confidence, pnrs
 
+        cluster_ents = [entropies[i] for i in fuse_det["best_cluster_indices"] if 0 <= i < len(entropies)]
+        mean_entropy = float(np.mean(cluster_ents)) if cluster_ents else 1.0
         diag = {
             "riv_estimates_bpm": {nm: round(val, 2) for nm, val in zip(ch_names, estimates_bpm)},
             "riv_pnrs": {nm: round(val, 2) for nm, val in zip(ch_names, pnrs)},
@@ -433,6 +436,7 @@ class RREstimator:
             "cluster_size": int(fuse_det["cluster_size"]),
             "cluster_std_bpm": round(float(fuse_det["cluster_std_bpm"]), 3),
             "f_geo_bpm": round(float(np.clip(f_geo_bpm, f_low * 60.0, f_high * 60.0)), 2),
+            "mean_entropy": round(mean_entropy, 4),
         }
         return fused_rr, confidence, pnrs, diag
 
@@ -613,9 +617,27 @@ class RREstimator:
             )
             if ext is not None:
                 ext_rr, ext_conf, ext_pnrs, ext_diag = ext
-                if ext_rr < f_low_default * 60.0 and dsp_rr <= (f_low_default + 0.025) * 60.0:
+                if ext_rr < f_low_default * 60.0:
                     ext_med_pnr = float(np.median(ext_pnrs)) if ext_pnrs else 0.0
-                    if ext_conf >= 0.60 and ext_med_pnr >= 6.0:
+                    ext_ent = float(ext_diag.get("mean_entropy", 1.0))
+                    near_edge_ok = (
+                        dsp_rr <= (f_low_default + 0.025) * 60.0
+                        and ext_diag["cluster_size"] >= 3
+                        and ext_diag["cluster_std_bpm"] <= 2.5
+                        and ext_conf >= 0.65
+                        and ext_med_pnr >= 6.0
+                        and ext_ent <= 0.75
+                    )
+                    harmonic_slow_ok = (
+                        abs(dsp_rr - 2.0 * ext_rr) <= 3.5
+                        and ext_diag["cluster_size"] >= 4
+                        and ext_diag["cluster_std_bpm"] <= 1.5
+                        and ext_conf >= 0.70
+                        and ext_conf > dsp_conf + 0.10
+                        and ext_med_pnr >= 15.0
+                        and ext_ent <= 0.70
+                    )
+                    if near_edge_ok or harmonic_slow_ok:
                         dsp_rr, dsp_conf, dsp_diag = ext_rr, ext_conf, ext_diag
 
         fused_rr = float(dsp_rr)

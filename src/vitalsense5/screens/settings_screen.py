@@ -38,6 +38,8 @@ from vitalsense5.contracts import (
     SystemControlPort,
     UserRecord,
     VitalDataPort,
+    WifiNetworkInfo,
+    WifiStatus,
     thresholds_from_settings,
 )
 
@@ -218,6 +220,8 @@ class SettingsScreen(QWidget):
     logout_requested = pyqtSignal()
     add_user_requested = pyqtSignal()
     toggle_user_active_requested = pyqtSignal(str, bool)
+    wifi_message = pyqtSignal(str, str)
+    _wifi_task_finished = pyqtSignal(str, bool, object, str)
 
     _CUSTOM_SENTINEL = "Custom..."
     _DETAIL_X = 344
@@ -230,6 +234,7 @@ class SettingsScreen(QWidget):
         self,
         *,
         settings_store: SettingsPort,
+        system_control: SystemControlPort | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -240,6 +245,7 @@ class SettingsScreen(QWidget):
         )
 
         self._settings_store = settings_store
+        self._system_control: SystemControlPort | None = system_control
         self._developer_unlocked: bool = False
         self._recording_locked: bool = False
         self._selected_category: str = "user.sensor"
@@ -262,6 +268,28 @@ class SettingsScreen(QWidget):
         self._unpersisted_value_keys: set[str] = set()
         self._readonly_labels: dict[str, QLabel] = {}
         self._active_dropdown_key: str | None = None
+
+        # Wi-Fi Manager state (credentials are never persisted to settings.json)
+        self._wifi_edits: dict[str, QLineEdit] = {}
+        self._wifi_status: WifiStatus = WifiStatus(
+            enabled=False, connected=False, message="Checking Wi-Fi..."
+        )
+        self._wifi_networks: list[WifiNetworkInfo] = []
+        self._wifi_busy: bool = False
+        self._wifi_selected_ssid: str = ""
+        self._wifi_selected_saved: bool = False
+        self._wifi_selected_security: str = ""
+        self._wifi_manual_mode: bool = False
+        self._wifi_connect_open: bool = False
+        self._wifi_status_label: QLabel | None = None
+        self._wifi_toggle_btn: _SettingsToggleButton | None = None
+        self._wifi_btn_scan: QPushButton | None = None
+        self._wifi_btn_disconnect: QPushButton | None = None
+        self._wifi_btn_forget: QPushButton | None = None
+        self._wifi_list_container: QWidget | None = None
+        self._wifi_list_layout: QVBoxLayout | None = None
+        self._wifi_connect_panel: QFrame | None = None
+        self._wifi_task_finished.connect(self._on_wifi_task_finished)
 
         # 1. Header bar (0, 0, 1280, 124) with prefixed child objectNames
         self.header_bar = StatusHeaderBar(
@@ -563,14 +591,19 @@ class SettingsScreen(QWidget):
             )
         self._detail_outer.activate()
 
+    def set_system_control(self, system_control: SystemControlPort | None) -> None:
+        self._system_control = system_control
+
     def ensure_edit_visible(self, edit: QLineEdit) -> None:
-        if not sip.isdeleted(edit) and edit in self._value_edits.values():
+        if not sip.isdeleted(edit) and (
+            edit in self._value_edits.values() or edit in self._wifi_edits.values()
+        ):
             self.close_dropdown_popover()
             self._detail_outer.activate()
             self.detail_scroll.ensureWidgetVisible(edit, 20, 20)
 
     def get_value_line_edits(self) -> list[tuple[str, QLineEdit]]:
-        return list(self._value_edits.items())
+        return [*self._value_edits.items(), *self._wifi_edits.items()]
 
     def select_category(self, category_id: str) -> None:
         self.commit_or_revert_all_values()
@@ -604,6 +637,15 @@ class SettingsScreen(QWidget):
         self._last_valid_values.clear()
         self._unpersisted_value_keys.clear()
         self._readonly_labels.clear()
+        self._wifi_edits.clear()
+        self._wifi_status_label = None
+        self._wifi_toggle_btn = None
+        self._wifi_btn_scan = None
+        self._wifi_btn_disconnect = None
+        self._wifi_btn_forget = None
+        self._wifi_list_container = None
+        self._wifi_list_layout = None
+        self._wifi_connect_panel = None
 
         # Remove trailing stretches before rebuilding
         while self._detail_layout.count():
@@ -622,6 +664,16 @@ class SettingsScreen(QWidget):
 
         all_defs = self._settings_store.list_settings()
         cat_defs = [d for d in all_defs if d.category == self._selected_category]
+
+        if self._selected_category == "user.cloud":
+            self._build_wifi_section()
+            if cat_defs:
+                wifi_div = QFrame(self._detail_content)
+                wifi_div.setObjectName("settings_div_wifi_section")
+                wifi_div.setFixedHeight(1)
+                wifi_div.setStyleSheet("background-color: #B8B8B8; border: none;")
+                self._detail_layout.addWidget(wifi_div)
+                self._row_widgets.append(wifi_div)
 
         adapter_mode = ""
         try:
@@ -649,6 +701,8 @@ class SettingsScreen(QWidget):
         self.detail_scroll.verticalScrollBar().setValue(0)
         self.detail_scroll.refresh_touch_targets()
         self.inputs_rebuilt.emit()
+        if self._selected_category == "user.cloud" and not self._wifi_busy:
+            self.refresh_wifi(scan=True)
 
     def _build_setting_row(
         self,
@@ -886,6 +940,485 @@ class SettingsScreen(QWidget):
             hl.addWidget(btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         return row
+
+    def _dispatch_wifi_task(self, action: str, work_fn: Callable[[], tuple[bool, object, str]]) -> None:
+        if self._system_control is None:
+            return
+        self._wifi_busy = True
+        self._sync_wifi_controls()
+
+        def _worker() -> None:
+            try:
+                ok, payload, msg = work_fn()
+            except Exception as exc:
+                ok, payload, msg = False, None, f"Wi-Fi error: {exc}"
+            if not sip.isdeleted(self):
+                try:
+                    self._wifi_task_finished.emit(action, bool(ok), payload, str(msg))
+                except RuntimeError:
+                    pass
+
+        threading.Thread(
+            target=_worker,
+            name=f"vitalsense5-wifi-{action}",
+            daemon=True,
+        ).start()
+
+    def refresh_wifi(self, *, scan: bool = False) -> None:
+        sc = self._system_control
+        if sc is None or self._wifi_busy:
+            return
+        if self._wifi_status_label is not None and not sip.isdeleted(self._wifi_status_label):
+            if scan:
+                self._wifi_status_label.setText("Scanning Wi-Fi networks...")
+
+        def _work() -> tuple[bool, object, str]:
+            st = sc.get_wifi_status()
+            if scan and st.enabled:
+                ok_s, nets, msg_s = sc.scan_wifi_networks()
+                return ok_s, (st, nets), msg_s
+            return True, (st, None), st.message
+
+        self._dispatch_wifi_task("scan" if scan else "status", _work)
+
+    def _on_wifi_toggle(self, checked: bool) -> None:
+        sc = self._system_control
+        if sc is None or self._wifi_busy:
+            return
+        self._dispatch_wifi_task(
+            "toggle",
+            lambda: (
+                lambda res: (res[0], sc.get_wifi_status(), res[1])
+            )(sc.set_wifi_enabled(bool(checked))),
+        )
+
+    def _on_wifi_network_clicked(self, net: WifiNetworkInfo) -> None:
+        self._wifi_manual_mode = False
+        self._wifi_selected_ssid = net.ssid
+        self._wifi_selected_saved = net.saved
+        self._wifi_selected_security = net.security
+        self._wifi_connect_open = True
+        self._render_wifi_connect_panel()
+
+    def _on_wifi_manual_clicked(self) -> None:
+        self._wifi_manual_mode = True
+        self._wifi_selected_ssid = ""
+        self._wifi_selected_saved = False
+        self._wifi_selected_security = "WPA2"
+        self._wifi_connect_open = True
+        self._render_wifi_connect_panel()
+
+    def _on_wifi_connect_submit(self) -> None:
+        sc = self._system_control
+        if sc is None or self._wifi_busy:
+            return
+        ssid_edit = self._wifi_edits.get("wifi.ssid")
+        pw_edit = self._wifi_edits.get("wifi.password")
+        ssid = (ssid_edit.text() if ssid_edit is not None and not sip.isdeleted(ssid_edit) else self._wifi_selected_ssid).strip()
+        password = pw_edit.text() if pw_edit is not None and not sip.isdeleted(pw_edit) else ""
+        if not ssid:
+            self.wifi_message.emit("SSID cannot be empty", "warning")
+            return
+        hidden = bool(self._wifi_manual_mode)
+        if self._wifi_status_label is not None and not sip.isdeleted(self._wifi_status_label):
+            self._wifi_status_label.setText(f"Connecting to {ssid}...")
+
+        def _work() -> tuple[bool, object, str]:
+            ok_c, msg_c = sc.connect_wifi(ssid, password=password, hidden=hidden)
+            st = sc.get_wifi_status()
+            return ok_c, st, msg_c
+
+        self._dispatch_wifi_task("connect", _work)
+
+    def _on_wifi_disconnect_clicked(self) -> None:
+        sc = self._system_control
+        if sc is None or self._wifi_busy:
+            return
+
+        def _work() -> tuple[bool, object, str]:
+            ok_d, msg_d = sc.disconnect_wifi()
+            st = sc.get_wifi_status()
+            return ok_d, st, msg_d
+
+        self._dispatch_wifi_task("disconnect", _work)
+
+    def _on_wifi_forget_clicked(self) -> None:
+        sc = self._system_control
+        ssid = self._wifi_status.ssid or self._wifi_selected_ssid
+        if sc is None or not ssid or self._wifi_busy:
+            return
+
+        def _work() -> tuple[bool, object, str]:
+            ok_f, msg_f = sc.forget_wifi(ssid)
+            st = sc.get_wifi_status()
+            return ok_f, st, msg_f
+
+        self._dispatch_wifi_task("forget", _work)
+
+    def _on_wifi_task_finished(self, action: str, ok: bool, payload: object, msg: str) -> None:
+        self._wifi_busy = False
+        if action in ("status", "scan") and isinstance(payload, tuple) and len(payload) == 2:
+            st, nets = payload
+            if isinstance(st, WifiStatus):
+                self._wifi_status = st
+            if isinstance(nets, list):
+                self._wifi_networks = list(nets)
+            elif not self._wifi_status.enabled:
+                self._wifi_networks = []
+        elif isinstance(payload, WifiStatus):
+            self._wifi_status = payload
+            if action == "toggle" and not payload.enabled:
+                self._wifi_networks = []
+                self._wifi_connect_open = False
+            elif action == "connect" and ok:
+                self._wifi_connect_open = False
+                pw_edit = self._wifi_edits.get("wifi.password")
+                if pw_edit is not None and not sip.isdeleted(pw_edit):
+                    pw_edit.clear()
+            elif action == "forget" and ok:
+                self._wifi_connect_open = False
+                self._wifi_selected_ssid = ""
+
+        if action in ("toggle", "connect", "disconnect", "forget") and msg:
+            self.wifi_message.emit(msg, "success" if ok else "error")
+        elif action == "scan" and not ok and msg:
+            self.wifi_message.emit(msg, "warning")
+
+        if self._selected_category == "user.cloud":
+            self._sync_wifi_controls()
+            self._render_wifi_network_list()
+            if action in ("toggle", "connect", "disconnect", "forget"):
+                self._render_wifi_connect_panel()
+
+        if action in ("toggle", "connect", "disconnect", "forget") and ok and self._wifi_status.enabled:
+            if self._selected_category == "user.cloud":
+                self.refresh_wifi(scan=True)
+
+    def _format_wifi_status_text(self) -> str:
+        st = self._wifi_status
+        if self._system_control is None:
+            return "Wi-Fi control unavailable"
+        if not st.enabled:
+            return st.message or "Wi-Fi Off"
+        if st.connected and st.ssid:
+            parts = [f"Connected: {st.ssid}"]
+            if st.ip_address:
+                parts.append(st.ip_address)
+            if st.signal is not None:
+                parts.append(f"{st.signal}%")
+            return "  ·  ".join(parts)
+        return st.message or "Disconnected"
+
+    def _sync_wifi_controls(self) -> None:
+        if self._wifi_status_label is not None and not sip.isdeleted(self._wifi_status_label):
+            self._wifi_status_label.setText(self._format_wifi_status_text())
+        if self._wifi_toggle_btn is not None and not sip.isdeleted(self._wifi_toggle_btn):
+            self._wifi_toggle_btn.blockSignals(True)
+            self._wifi_toggle_btn.setChecked(bool(self._wifi_status.enabled))
+            self._wifi_toggle_btn._sync_text(bool(self._wifi_status.enabled))
+            self._wifi_toggle_btn.setEnabled(not self._wifi_busy and self._system_control is not None)
+            self._wifi_toggle_btn.blockSignals(False)
+        if self._wifi_btn_scan is not None and not sip.isdeleted(self._wifi_btn_scan):
+            self._wifi_btn_scan.setEnabled(
+                not self._wifi_busy and self._wifi_status.enabled and self._system_control is not None
+            )
+            self._wifi_btn_scan.setText("Scanning..." if self._wifi_busy else "Scan Networks")
+        if self._wifi_btn_disconnect is not None and not sip.isdeleted(self._wifi_btn_disconnect):
+            can_disc = not self._wifi_busy and self._wifi_status.connected
+            self._wifi_btn_disconnect.setVisible(bool(self._wifi_status.connected))
+            self._wifi_btn_disconnect.setEnabled(can_disc)
+        if self._wifi_btn_forget is not None and not sip.isdeleted(self._wifi_btn_forget):
+            can_forget = not self._wifi_busy and bool(self._wifi_status.ssid)
+            self._wifi_btn_forget.setVisible(bool(self._wifi_status.ssid))
+            self._wifi_btn_forget.setEnabled(can_forget)
+
+    def _build_wifi_section(self) -> None:
+        card = QFrame(self._detail_content)
+        card.setObjectName("settings_wifi_card")
+        card.setStyleSheet(
+            f"#settings_wifi_card {{"
+            f" background-color: {COLORS.SETTINGS_PILL_BG};"
+            f" border-radius: 12px;"
+            f" border: 1px solid #C8C8C8;"
+            f"}}"
+        )
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(10)
+
+        # Header row: title, live status, ON/OFF toggle
+        hdr = QHBoxLayout()
+        hdr.setSpacing(12)
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        lbl_title = QLabel("Wi-Fi Network", card)
+        lbl_title.setObjectName("lbl_wifi_title")
+        lbl_title.setFont(jetbrains_mono_font(size_px=19, weight=600))
+        lbl_title.setStyleSheet(f"color: {COLORS.TEXT_PRIMARY}; background: transparent;")
+        lbl_status = QLabel(self._format_wifi_status_text(), card)
+        lbl_status.setObjectName("lbl_wifi_status")
+        lbl_status.setFont(jetbrains_mono_font(size_px=14, weight=400))
+        lbl_status.setStyleSheet(f"color: {COLORS.TEXT_SECONDARY}; background: transparent;")
+        title_col.addWidget(lbl_title)
+        title_col.addWidget(lbl_status)
+        hdr.addLayout(title_col, 1)
+
+        toggle = _SettingsToggleButton("wifi.enabled", bool(self._wifi_status.enabled), card)
+        toggle.toggled.connect(self._on_wifi_toggle)
+        hdr.addWidget(toggle, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addLayout(hdr)
+
+        # Toolbar row
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
+
+        def _make_btn(obj: str, text: str, bg: str, pressed: str, min_w: int = 136) -> QPushButton:
+            b = QPushButton(text, card)
+            b.setObjectName(obj)
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            b.setFixedHeight(LAYOUT.TOUCH_MIN_TARGET)
+            b.setMinimumWidth(min_w)
+            b.setFont(jetbrains_mono_font(size_px=14, weight=500))
+            b.setStyleSheet(
+                f"#{obj} {{ background-color: {bg}; color: {COLORS.TEXT_PRIMARY};"
+                f" border: 1px solid #B8B8B8; border-radius: 10px; padding: 0 14px; }}"
+                f"#{obj}:pressed {{ background-color: {pressed}; }}"
+            )
+            return b
+
+        btn_scan = _make_btn("wifi_btn_scan", "Scan Networks", "#DCEAF6", "#C3DAEE", 156)
+        btn_scan.clicked.connect(lambda: self.refresh_wifi(scan=True))
+        btn_manual = _make_btn("wifi_btn_manual", "Manual / Hidden SSID", COLORS.SURFACE_CARD, "#E2E8F0", 190)
+        btn_manual.clicked.connect(self._on_wifi_manual_clicked)
+        btn_disc = _make_btn("wifi_btn_disconnect", "Disconnect", COLORS.SURFACE_CARD, "#E2E8F0", 124)
+        btn_disc.clicked.connect(self._on_wifi_disconnect_clicked)
+        btn_forget = _make_btn("wifi_btn_forget", "Forget", COLORS.BTN_DANGER_BG, COLORS.BTN_DANGER_PRESSED_BG, 100)
+        btn_forget.clicked.connect(self._on_wifi_forget_clicked)
+
+        bar.addWidget(btn_scan)
+        bar.addWidget(btn_manual)
+        bar.addStretch(1)
+        bar.addWidget(btn_disc)
+        bar.addWidget(btn_forget)
+        layout.addLayout(bar)
+
+        # Inline connect panel (shown when a network or Manual is selected)
+        conn_panel = QFrame(card)
+        conn_panel.setObjectName("wifi_connect_panel")
+        conn_panel.setStyleSheet(
+            f"#wifi_connect_panel {{ background-color: {COLORS.SURFACE_CARD};"
+            f" border: 1px solid {COLORS.BRAND_BLUE}; border-radius: 10px; }}"
+        )
+        layout.addWidget(conn_panel)
+
+        # Scanned networks list container
+        list_container = QWidget(card)
+        list_container.setObjectName("wifi_network_list")
+        list_container.setStyleSheet("#wifi_network_list { background: transparent; border: none; }")
+        list_layout = QVBoxLayout(list_container)
+        list_layout.setContentsMargins(0, 2, 0, 0)
+        list_layout.setSpacing(6)
+        layout.addWidget(list_container)
+
+        self._wifi_status_label = lbl_status
+        self._wifi_toggle_btn = toggle
+        self._wifi_btn_scan = btn_scan
+        self._wifi_btn_disconnect = btn_disc
+        self._wifi_btn_forget = btn_forget
+        self._wifi_connect_panel = conn_panel
+        self._wifi_list_container = list_container
+        self._wifi_list_layout = list_layout
+
+        self._sync_wifi_controls()
+        self._render_wifi_connect_panel()
+        self._render_wifi_network_list()
+
+        self._detail_layout.addWidget(card)
+        self._row_widgets.append(card)
+
+    def _clear_layout_widgets(self, layout: QVBoxLayout | QHBoxLayout) -> None:
+        while layout.count():
+            item = layout.takeAt(0)
+            if item is None:
+                continue
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+            elif item.layout() is not None:
+                self._clear_layout_widgets(item.layout())  # type: ignore[arg-type]
+
+    def _render_wifi_network_list(self) -> None:
+        container = self._wifi_list_container
+        layout = self._wifi_list_layout
+        if container is None or layout is None or sip.isdeleted(container):
+            return
+        self._clear_layout_widgets(layout)
+
+        if not self._wifi_status.enabled:
+            lbl = QLabel("Turn Wi-Fi ON to scan and connect to nearby networks.", container)
+            lbl.setFont(jetbrains_mono_font(size_px=14, weight=400))
+            lbl.setStyleSheet(f"color: {COLORS.TEXT_SECONDARY}; background: transparent; padding: 6px 2px;")
+            layout.addWidget(lbl)
+            return
+
+        if not self._wifi_networks:
+            lbl = QLabel("No networks listed yet. Tap Scan Networks.", container)
+            lbl.setFont(jetbrains_mono_font(size_px=14, weight=400))
+            lbl.setStyleSheet(f"color: {COLORS.TEXT_SECONDARY}; background: transparent; padding: 6px 2px;")
+            layout.addWidget(lbl)
+            return
+
+        for net in self._wifi_networks:
+            obj = f"wifi_net_{_safe_obj_key(net.ssid)}"
+            btn = QPushButton(container)
+            btn.setObjectName(obj)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.setFixedHeight(48)
+            sec_txt = net.security if net.security else "Open"
+            badges = [sec_txt, f"{net.signal}%"]
+            if net.in_use:
+                badges.insert(0, "Connected")
+            elif net.saved:
+                badges.insert(0, "Saved")
+            btn.setText(f"{net.ssid}    [{' · '.join(badges)}]")
+            btn.setFont(jetbrains_mono_font(size_px=15, weight=600 if net.in_use else 400))
+            bg = "#DCEAF6" if net.in_use else COLORS.SURFACE_CARD
+            border = f"2px solid {COLORS.BRAND_BLUE}" if net.in_use else "1px solid #C2C2C2"
+            btn.setStyleSheet(
+                f"#{obj} {{ background-color: {bg}; color: {COLORS.TEXT_PRIMARY};"
+                f" border: {border}; border-radius: 10px; text-align: left; padding: 0 14px; }}"
+                f"#{obj}:pressed {{ background-color: #C9DEF2; }}"
+            )
+            btn.clicked.connect(lambda _=False, n=net: self._on_wifi_network_clicked(n))
+            layout.addWidget(btn)
+
+    def _render_wifi_connect_panel(self) -> None:
+        panel = self._wifi_connect_panel
+        if panel is None or sip.isdeleted(panel):
+            return
+        self._wifi_edits.clear()
+        old_layout = panel.layout()
+        if old_layout is not None:
+            self._clear_layout_widgets(old_layout)  # type: ignore[arg-type]
+        if not self._wifi_connect_open:
+            panel.hide()
+            self.inputs_rebuilt.emit()
+            return
+
+        panel.show()
+        if old_layout is None:
+            vbox = QVBoxLayout(panel)
+            vbox.setContentsMargins(12, 10, 12, 10)
+            vbox.setSpacing(8)
+        else:
+            vbox = old_layout  # type: ignore[assignment]
+
+        header_text = (
+            "Connect to hidden / manual network"
+            if self._wifi_manual_mode
+            else f"Connect to {self._wifi_selected_ssid}"
+        )
+        lbl_hdr = QLabel(header_text, panel)
+        lbl_hdr.setFont(jetbrains_mono_font(size_px=15, weight=600))
+        lbl_hdr.setStyleSheet(f"color: {COLORS.TEXT_PRIMARY}; background: transparent;")
+        vbox.addWidget(lbl_hdr)
+
+        ssid_row = QHBoxLayout()
+        ssid_lbl = QLabel("SSID:", panel)
+        ssid_lbl.setFixedWidth(96)
+        ssid_lbl.setFont(jetbrains_mono_font(size_px=14, weight=500))
+        ssid_lbl.setStyleSheet(f"color: {COLORS.TEXT_PRIMARY}; background: transparent;")
+        ssid_edit = QLineEdit(self._wifi_selected_ssid, panel)
+        ssid_edit.setObjectName("wifi_input_ssid")
+        ssid_edit.setFixedHeight(LAYOUT.TOUCH_MIN_TARGET)
+        ssid_edit.setReadOnly(not self._wifi_manual_mode)
+        ssid_edit.setPlaceholderText("Enter network name (SSID)")
+        ssid_edit.setFont(jetbrains_mono_font(size_px=15, weight=400))
+        ssid_edit.setStyleSheet(input_pill_qss(height_px=LAYOUT.TOUCH_MIN_TARGET, invalid=False))
+        apply_input_placeholder_palette(ssid_edit)
+        ssid_row.addWidget(ssid_lbl)
+        ssid_row.addWidget(ssid_edit, 1)
+        vbox.addLayout(ssid_row)
+        self._wifi_edits["wifi.ssid"] = ssid_edit
+
+        pw_row = QHBoxLayout()
+        pw_lbl = QLabel("Password:", panel)
+        pw_lbl.setFixedWidth(96)
+        pw_lbl.setFont(jetbrains_mono_font(size_px=14, weight=500))
+        pw_lbl.setStyleSheet(f"color: {COLORS.TEXT_PRIMARY}; background: transparent;")
+        pw_edit = QLineEdit("", panel)
+        pw_edit.setObjectName("wifi_input_password")
+        pw_edit.setFixedHeight(LAYOUT.TOUCH_MIN_TARGET)
+        pw_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        if self._wifi_selected_saved and not self._wifi_manual_mode:
+            pw_edit.setPlaceholderText("Saved — leave blank to reconnect")
+        elif not self._wifi_selected_security and not self._wifi_manual_mode:
+            pw_edit.setPlaceholderText("Open network (no password required)")
+        else:
+            pw_edit.setPlaceholderText("Enter Wi-Fi password")
+        pw_edit.setFont(jetbrains_mono_font(size_px=15, weight=400))
+        pw_edit.setStyleSheet(input_pill_qss(height_px=LAYOUT.TOUCH_MIN_TARGET, invalid=False))
+        apply_input_placeholder_palette(pw_edit)
+
+        btn_show = QPushButton("Show", panel)
+        btn_show.setObjectName("wifi_btn_show_pw")
+        btn_show.setCheckable(True)
+        btn_show.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn_show.setFixedSize(78, LAYOUT.TOUCH_MIN_TARGET)
+        btn_show.setFont(jetbrains_mono_font(size_px=14, weight=500))
+        btn_show.setStyleSheet(
+            f"#wifi_btn_show_pw {{ background-color: {COLORS.SETTINGS_PILL_BG};"
+            f" color: {COLORS.TEXT_PRIMARY}; border: 1px solid #C2C2C2; border-radius: 10px; }}"
+        )
+
+        def _toggle_pw(checked: bool, edit: QLineEdit = pw_edit, b: QPushButton = btn_show) -> None:
+            edit.setEchoMode(QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password)
+            b.setText("Hide" if checked else "Show")
+
+        btn_show.toggled.connect(_toggle_pw)
+        pw_row.addWidget(pw_lbl)
+        pw_row.addWidget(pw_edit, 1)
+        pw_row.addWidget(btn_show)
+        vbox.addLayout(pw_row)
+        self._wifi_edits["wifi.password"] = pw_edit
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        btn_row.addStretch(1)
+        btn_cancel = QPushButton("Cancel", panel)
+        btn_cancel.setObjectName("wifi_btn_cancel")
+        btn_cancel.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn_cancel.setFixedSize(110, LAYOUT.TOUCH_MIN_TARGET)
+        btn_cancel.setFont(jetbrains_mono_font(size_px=15, weight=500))
+        btn_cancel.setStyleSheet(
+            f"#wifi_btn_cancel {{ background-color: {COLORS.SETTINGS_PILL_BG};"
+            f" color: {COLORS.TEXT_PRIMARY}; border: 1px solid #C2C2C2; border-radius: 10px; }}"
+        )
+
+        def _cancel() -> None:
+            self._wifi_connect_open = False
+            self._render_wifi_connect_panel()
+
+        btn_cancel.clicked.connect(_cancel)
+
+        btn_connect = QPushButton("Connect", panel)
+        btn_connect.setObjectName("wifi_btn_connect")
+        btn_connect.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn_connect.setFixedSize(130, LAYOUT.TOUCH_MIN_TARGET)
+        btn_connect.setFont(jetbrains_mono_font(size_px=15, weight=600))
+        btn_connect.setStyleSheet(
+            f"#wifi_btn_connect {{ background-color: {COLORS.BTN_SUCCESS_BG};"
+            f" color: {COLORS.TEXT_PRIMARY}; border: none; border-radius: 10px; }}"
+            f"#wifi_btn_connect:pressed {{ background-color: {COLORS.BTN_SUCCESS_PRESSED_BG}; }}"
+        )
+        btn_connect.clicked.connect(self._on_wifi_connect_submit)
+
+        btn_row.addWidget(btn_cancel)
+        btn_row.addWidget(btn_connect)
+        vbox.addLayout(btn_row)
+
+        self.inputs_rebuilt.emit()
 
     def _build_account_category(self) -> None:
         """Render current Account/Logout card and Admin-only User Management list."""

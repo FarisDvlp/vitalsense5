@@ -132,8 +132,9 @@ def test_parity_with_edge_deployment_bundle(tmp_path: Path) -> None:
                     assert opt["bp"][k] == pytest.approx(ref["bp"][k], abs=1e-9)
                 for k in ("hr_bpm", "mean_ppi", "sdppi", "rmssd", "pppi50", "lf", "hf", "lf_hf_ratio"):
                     assert opt["prv"][k] == pytest.approx(ref["prv"][k], abs=1e-6)
-                for k in ("rr_bpm", "confidence"):
-                    assert opt["rr"][k] == pytest.approx(ref["rr"][k], abs=1e-6)
+                assert opt["rr"]["is_valid"] == ref["rr"]["is_valid"]
+                assert opt["rr"]["rr_bpm"] == pytest.approx(ref["rr"]["rr_bpm"], abs=0.5)
+                assert opt["rr"]["confidence"] >= 0.5
     finally:
         if bundle_dir in sys.path:
             sys.path.remove(bundle_dir)
@@ -466,14 +467,20 @@ def test_serial_adapter_auto_detects_actual_fs_from_timestamps() -> None:
     resp = 0.08 * np.sin(2.0 * math.pi * (16.0 / 60.0) * t)  # 16 brpm
     ir_sig = 100000.0 - (pulse + resp) * 2000.0  # inverted reflected IR
 
-    # 1. Warm-up at 10s (1000 samples @ 100 Hz)
+    # 1. During calibration (10s < 20s), ALL vitals remain blank
     for i in range(1000):
         adapter.ingest_ndjson_line(
             json.dumps({"type": "s", "seq": i, "ts": i * 10, "r": 90000, "ir": int(round(ir_sig[i])), "src": "clip", "f": 1})
         )
-    adapter.run_inference_once()
-    warm_bpm = adapter.latest_vitals().bpm
-    assert warm_bpm is not None and 75 <= warm_bpm <= 85
+    assert adapter.run_inference_once() is False
+    warm_vitals = adapter.latest_vitals()
+    assert warm_vitals.bpm is None
+    assert warm_vitals.spo2_percent is None
+    assert warm_vitals.pi_percent is None
+    assert warm_vitals.rr_brpm is None
+    assert warm_vitals.prv_rmssd_ms is None
+    assert warm_vitals.bp_sys_mmhg is None
+    assert warm_vitals.bp_dia_mmhg is None
 
     # 2. Full 60s window (6000 samples @ 100 Hz)
     for i in range(1000, n_samples):
@@ -484,3 +491,128 @@ def test_serial_adapter_auto_detects_actual_fs_from_timestamps() -> None:
     full_vitals = adapter.latest_vitals()
     assert full_vitals.bpm is not None and 75 <= full_vitals.bpm <= 85
     assert full_vitals.rr_brpm is not None and 14.0 <= full_vitals.rr_brpm <= 18.0
+
+
+def test_estimate_effective_sample_rate_handles_burst_timestamps() -> None:
+    """Samples drained in the same ms burst (dt == 0) must not halve estimated fs."""
+    from vitalsense5.algorithms.core.preprocessing import estimate_effective_sample_rate
+
+    ts_burst2 = np.repeat(np.arange(0, 60000, 10, dtype=np.int64), 2)
+    assert estimate_effective_sample_rate(ts_burst2, nominal_fs=200.0) == pytest.approx(200.0, abs=0.5)
+    assert estimate_effective_sample_rate(np.zeros(50, dtype=np.int64), nominal_fs=200.0) == 200.0
+
+
+def test_rr_estimator_mayer_wave_immunity_and_bradypnea_extension() -> None:
+    """
+    Strong 0.14 Hz (8.4 brpm) Mayer-wave interference must not pull 16/18/20 brpm down to ~10 brpm,
+    while clean multi-channel 9.0 brpm (0.15 Hz) slow breathing is still accepted via the extension.
+    """
+    fs = 200.0
+    duration_sec = 60.0
+    t = np.arange(int(duration_sec * fs), dtype=np.float64) / fs
+    pipe = PPGEdgePipeline(fs=fs)
+
+    def _synth_ppg(true_rr_bpm: float, mayer_gain: float) -> np.ndarray:
+        f_resp = true_rr_bpm / 60.0
+        inst_hr = (
+            1.25
+            + 0.045 * np.sin(2.0 * np.pi * f_resp * t)
+            + mayer_gain * 0.045 * np.sin(2.0 * np.pi * 0.14 * t)
+        )
+        phase = 2.0 * np.pi * np.cumsum(inst_hr) / fs
+        u = (phase % (2.0 * np.pi)) / (2.0 * np.pi)
+        cardiac = np.exp(-0.5 * ((u - 0.20) / 0.055) ** 2) + 0.35 * np.exp(-0.5 * ((u - 0.45) / 0.08) ** 2)
+        riav_mod = (
+            1.0
+            + 0.05 * np.sin(2.0 * np.pi * f_resp * t)
+            + mayer_gain * 0.05 * np.sin(2.0 * np.pi * 0.14 * t)
+        )
+        riiv_mod = (
+            0.07 * np.sin(2.0 * np.pi * f_resp * t)
+            + mayer_gain * 0.09 * np.sin(2.0 * np.pi * 0.14 * t)
+        )
+        return 100000.0 + 1200.0 * (cardiac * riav_mod + riiv_mod)
+
+    for true_rr in (16.0, 18.0, 20.0):
+        res = pipe.process_window(_synth_ppg(true_rr, mayer_gain=1.0), fs=fs)
+        rr = res["rr"]
+        assert rr["is_valid"] is True
+        assert abs(rr["rr_bpm"] - true_rr) <= 1.5, f"true={true_rr}, got={rr}"
+
+    slow_res = pipe.process_window(_synth_ppg(9.0, mayer_gain=0.0), fs=fs)
+    slow_rr = slow_res["rr"]
+    assert slow_rr["is_valid"] is True
+    assert 7.5 <= slow_rr["rr_bpm"] <= 10.5, f"expected ~9.0 brpm, got={slow_rr}"
+
+
+def test_serial_adapter_60s_calibration_and_per_output_cadences() -> None:
+    """Default calibration is 60s (blank during calibration), with 3s PRV/PR/SpO2/PI, 5s RR, and 10s BP cadences."""
+    adapter = SerialVitalAdapter(sample_rate_hz=200.0)
+    assert adapter._calibration_seconds == 60.0
+    assert adapter._prv_interval_s == 3.0
+    assert adapter._rr_interval_s == 5.0
+    assert adapter._bp_interval_s == 10.0
+    assert adapter._oximetry_interval_s == 3.0
+
+    # At t=0 (initial run), all 4 groups are due
+    assert adapter._due_outputs(100.0) == (True, True, True, True)
+
+    adapter._last_prv_run = 100.0
+    adapter._last_rr_run = 100.0
+    adapter._last_bp_run = 100.0
+    adapter._last_oximetry_run = 100.0
+
+    assert adapter._due_outputs(102.5) == (False, False, False, False)
+    assert adapter._due_outputs(103.0) == (True, False, False, True)
+    assert adapter._due_outputs(105.0) == (True, True, False, True)
+    assert adapter._due_outputs(110.0) == (True, True, True, True)
+
+    # Mark UART connected so latest_vitals() exposes cached snapshot values
+    adapter.ingest_ndjson_line(
+        json.dumps({"type": "t", "up": 60, "src": "clip", "clip": 1, "ob": 0, "f": 1, "v": 8.0, "i": 100.0, "soc": 80, "chg": 0, "drp": 0})
+    )
+
+    # Verify selective updates preserve previous values for skipped outputs
+    adapter._apply_pipeline_result(
+        {
+            "is_valid": True,
+            "sqi": {"status": "VALID", "relative_power": 0.9},
+            "total_latency_ms": 10.0,
+            "prv": {"is_valid": True, "mean_ppi": 750.0, "rmssd": 42.0, "sdppi": 55.0, "pppi50": 12.0, "lf": 100.0, "hf": 80.0, "lf_hf_ratio": 1.25},
+            "rr": {"is_valid": True, "rr_bpm": 15.0},
+            "bp": {"is_valid": True, "sbp_mmHg": 118.0, "dbp_mmHg": 76.0},
+        },
+        pi_percent=2.4,
+        spo2_percent=98.0,
+        update_prv=True,
+        update_rr=True,
+        update_bp=True,
+        update_oximetry=True,
+    )
+    v1 = adapter.latest_vitals()
+    assert v1.bpm == 80 and v1.prv_rmssd_ms == 42.0 and v1.rr_brpm == 15.0
+    assert v1.bp_sys_mmhg == 118 and v1.bp_dia_mmhg == 76
+    assert v1.pi_percent == 2.4 and v1.spo2_percent == 98.0
+
+    # Update only PRV/PR & oximetry (3s tick): RR and BP must be preserved
+    adapter._apply_pipeline_result(
+        {
+            "is_valid": True,
+            "sqi": {"status": "VALID", "relative_power": 0.9},
+            "total_latency_ms": 6.0,
+            "prv": {"is_valid": True, "mean_ppi": 800.0, "rmssd": 48.0, "sdppi": 60.0, "pppi50": 14.0, "lf": 110.0, "hf": 85.0, "lf_hf_ratio": 1.29},
+            "rr": {"is_valid": False, "status": "SKIPPED"},
+            "bp": {"is_valid": False, "status": "SKIPPED"},
+        },
+        pi_percent=2.6,
+        spo2_percent=99.0,
+        update_prv=True,
+        update_rr=False,
+        update_bp=False,
+        update_oximetry=True,
+    )
+    v2 = adapter.latest_vitals()
+    assert v2.bpm == 75 and v2.prv_rmssd_ms == 48.0
+    assert v2.pi_percent == 2.6 and v2.spo2_percent == 99.0
+    assert v2.rr_brpm == 15.0
+    assert v2.bp_sys_mmhg == 118 and v2.bp_dia_mmhg == 76

@@ -24,6 +24,8 @@ from .models import (
     UserRecord,
     VitalSnapshot,
     WaveformBatch,
+    WifiNetworkInfo,
+    WifiStatus,
     thresholds_from_settings,
 )
 from .ports import (
@@ -71,5 +73,7 @@ __all__ = [
     "VitalDataPort",
     "VitalSnapshot",
     "WaveformBatch",
+    "WifiNetworkInfo",
+    "WifiStatus",
     "thresholds_from_settings",
 ]

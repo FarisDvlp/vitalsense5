@@ -182,8 +182,12 @@ class SerialVitalAdapter:
         baudrate: int = 460800,
         sample_rate_hz: float = 200.0,
         window_seconds: float = 60.0,
-        calibration_seconds: float = 20.0,
+        calibration_seconds: float = 60.0,
         inference_interval_s: float = 5.0,
+        prv_interval_s: float = 3.0,
+        rr_interval_s: float = 5.0,
+        bp_interval_s: float = 10.0,
+        oximetry_interval_s: float = 3.0,
         heartbeat_timeout_s: float = 2.0,
         startup_grace_s: float = 5.0,
         patient_store: PatientStorePort | None = None,
@@ -208,6 +212,14 @@ class SerialVitalAdapter:
             min(self._window_samples, int(round(self._sample_rate_hz * float(calibration_seconds)))),
         )
         self._inference_interval_s = max(0.5, float(inference_interval_s))
+        self._prv_interval_s = max(0.5, float(prv_interval_s))
+        self._rr_interval_s = max(0.5, float(rr_interval_s))
+        self._bp_interval_s = max(0.5, float(bp_interval_s))
+        self._oximetry_interval_s = max(0.5, float(oximetry_interval_s))
+        self._last_prv_run: float = 0.0
+        self._last_rr_run: float = 0.0
+        self._last_bp_run: float = 0.0
+        self._last_oximetry_run: float = 0.0
         self._heartbeat_timeout_s = max(0.5, float(heartbeat_timeout_s))
         self._startup_grace_s = max(0.5, float(startup_grace_s))
         self._patient_store = patient_store
@@ -216,7 +228,11 @@ class SerialVitalAdapter:
         self._pipeline = (
             pipeline
             if pipeline is not None
-            else PPGEdgePipeline(fs=self._sample_rate_hz, use_pure_python=use_pure_python)
+            else PPGEdgePipeline(
+                fs=self._sample_rate_hz,
+                rr_enable_smoothing=True,
+                use_pure_python=use_pure_python,
+            )
         )
 
         self._lock = threading.Lock()
@@ -410,6 +426,7 @@ class SerialVitalAdapter:
                     self._red_buffer.clear()
                     self._ts_buffer.clear()
                     self._pipeline.reset()
+                    self._reset_cadence_timers()
                     self._latest_vitals = self._empty_vitals()
                 if conn is not None:
                     try:
@@ -418,46 +435,60 @@ class SerialVitalAdapter:
                         pass
                 time.sleep(0.5)
 
+    def _reset_cadence_timers(self) -> None:
+        self._last_prv_run = 0.0
+        self._last_rr_run = 0.0
+        self._last_bp_run = 0.0
+        self._last_oximetry_run = 0.0
+
+    def _due_outputs(self, now: float) -> tuple[bool, bool, bool, bool]:
+        due_prv = (self._last_prv_run == 0.0) or (now - self._last_prv_run >= self._prv_interval_s)
+        due_rr = (self._last_rr_run == 0.0) or (now - self._last_rr_run >= self._rr_interval_s)
+        due_bp = (self._last_bp_run == 0.0) or (now - self._last_bp_run >= self._bp_interval_s)
+        due_ox = (self._last_oximetry_run == 0.0) or (now - self._last_oximetry_run >= self._oximetry_interval_s)
+        return due_prv, due_rr, due_bp, due_ox
+
     def _inference_loop(self) -> None:
         try:
             self._pipeline.warmup()
         except Exception as exc:
             logger.warning("PPGEdgePipeline warmup failed: %s", exc)
 
-        last_full_run = 0.0
-        last_warmup_run = 0.0
-        warmup_interval_s = 2.0
         while self._running:
             now = time.monotonic()
             with self._lock:
                 buf_len = len(self._ir_buffer)
                 cal_samples = self._calibration_samples
-                fast_samples = self._fast_bpm_samples
-                full_interval = self._inference_interval_s
                 elapsed_s = (
                     (self._ts_buffer[-1] - self._ts_buffer[0]) / 1000.0
                     if len(self._ts_buffer) >= 2 and self._ts_buffer[-1] > self._ts_buffer[0]
                     else 0.0
                 )
+                due_prv, due_rr, due_bp, due_ox = self._due_outputs(now)
 
             if buf_len >= cal_samples or (elapsed_s >= self._calibration_seconds and buf_len >= 100):
-                if now - last_full_run >= full_interval:
+                if due_prv or due_rr or due_bp or due_ox:
                     try:
-                        self.run_inference_once()
+                        self.run_inference_once(
+                            run_prv=due_prv,
+                            run_rr=due_rr,
+                            run_bp=due_bp,
+                            run_oximetry=due_ox,
+                        )
                     except Exception as exc:
                         logger.warning("SerialVitalAdapter inference error: %s", exc)
-                    last_full_run = time.monotonic()
-            elif buf_len >= fast_samples or (elapsed_s >= 5.0 and buf_len >= 100):
-                if now - last_warmup_run >= warmup_interval_s:
-                    try:
-                        self.run_inference_once()
-                    except Exception as exc:
-                        logger.warning("SerialVitalAdapter warm-up inference error: %s", exc)
-                    last_warmup_run = time.monotonic()
             time.sleep(0.25)
 
-    def run_inference_once(self) -> bool:
-        """Execute one PPGEdgePipeline + Oximetry cycle (or fast warm-up HR/PI/SpO2)."""
+    def run_inference_once(
+        self,
+        *,
+        run_prv: bool = True,
+        run_rr: bool = True,
+        run_bp: bool = True,
+        run_oximetry: bool = True,
+    ) -> bool:
+        """Execute one scheduled PPGEdgePipeline + Oximetry cycle after full calibration."""
+        now_mono = time.monotonic()
         with self._lock:
             if self._sensor_state == SensorState.FINGER_OFF:
                 return False
@@ -473,36 +504,34 @@ class SerialVitalAdapter:
                 if ts_arr.size >= 2 and ts_arr[-1] > ts_arr[0]
                 else (buf_len / actual_fs)
             )
-            min_fast = max(100, int(round(actual_fs * 5.0)))
-            if buf_len < min_fast and elapsed_s < 5.0:
-                return False
             cal_target_s = min(self._window_seconds, self._calibration_seconds)
             is_calibrated = (
                 buf_len >= self._calibration_samples
                 or (elapsed_s >= cal_target_s and buf_len >= int(round(cal_target_s * actual_fs * 0.90)))
             )
             if not is_calibrated:
-                window_drops = 0
-            else:
-                cutoff_sample = self._sample_rx_count - min(buf_len, self._window_samples)
-                while self._drop_events and self._drop_events[0][0] <= cutoff_sample:
-                    self._drop_events.popleft()
-                window_drops = sum(missed for _, missed in self._drop_events)
+                # Hold ALL vitals blank in CALIBRATING state until the full buffer is ready.
+                return False
+            cutoff_sample = self._sample_rx_count - min(buf_len, self._window_samples)
+            while self._drop_events and self._drop_events[0][0] <= cutoff_sample:
+                self._drop_events.popleft()
+            window_drops = sum(missed for _, missed in self._drop_events)
+
+        if run_prv:
+            self._last_prv_run = now_mono
+        if run_rr:
+            self._last_rr_run = now_mono
+        if run_bp:
+            self._last_bp_run = now_mono
+        if run_oximetry:
+            self._last_oximetry_run = now_mono
 
         pi_pct: float | None = None
         spo2_pct: float | None = None
-        ox_min_samples = max(1, int(round(actual_fs * 10.0)))
-        if buf_len >= ox_min_samples and red_arr.size == ir_arr.size:
-            pi_pct, spo2_pct = self._oximetry.estimate_window(ir_arr, red_arr, ts_arr, fs=actual_fs)
-
-        if not is_calibrated:
-            self._run_fast_warmup_vitals(
-                ir_arr,
-                fs=actual_fs,
-                pi_percent=pi_pct,
-                spo2_percent=spo2_pct,
-            )
-            return False
+        if run_oximetry:
+            ox_min_samples = max(1, int(round(actual_fs * 10.0)))
+            if buf_len >= ox_min_samples and red_arr.size == ir_arr.size:
+                pi_pct, spo2_pct = self._oximetry.estimate_window(ir_arr, red_arr, ts_arr, fs=actual_fs)
 
         # Guard against excessive UART packet discontinuities in the active window (>5% missing)
         max_allowed_drops = max(10, int(round(min(buf_len, self._window_samples) * 0.05)))
@@ -518,13 +547,48 @@ class SerialVitalAdapter:
                     self._sensor_state = SensorState.POOR_SIGNAL
             return True
 
-        demographics = self._read_active_demographics()
-        result = self._pipeline.process_window(
-            ir_arr,
-            fs=actual_fs,
-            demographics=demographics,
+        if run_prv or run_rr or run_bp:
+            demographics = self._read_active_demographics()
+            if run_prv and run_rr and run_bp:
+                result = self._pipeline.process_window(
+                    ir_arr,
+                    fs=actual_fs,
+                    demographics=demographics,
+                )
+            else:
+                result = self._pipeline.process_window(
+                    ir_arr,
+                    fs=actual_fs,
+                    demographics=demographics,
+                    run_bp=run_bp,
+                    run_prv=run_prv,
+                    run_rr=run_rr,
+                )
+            if run_rr:
+                rr_info = result.get("rr", {})
+                if isinstance(rr_info, dict):
+                    logger.info(
+                        "RR diag: fs=%.2fHz n=%d rr=%.2f conf=%.3f geo=%s rivs=%s status=%s",
+                        actual_fs,
+                        buf_len,
+                        float(rr_info.get("rr_bpm", 0.0) or 0.0),
+                        float(rr_info.get("confidence", 0.0) or 0.0),
+                        rr_info.get("f_geo_bpm"),
+                        rr_info.get("riv_estimates_bpm"),
+                        rr_info.get("status", "--"),
+                    )
+        else:
+            result = {"is_valid": False, "sqi": {}, "rr": {}, "prv": {}, "bp": {}}
+
+        self._apply_pipeline_result(
+            result,
+            pi_percent=pi_pct,
+            spo2_percent=spo2_pct,
+            update_prv=run_prv,
+            update_rr=run_rr,
+            update_bp=run_bp,
+            update_oximetry=run_oximetry,
         )
-        self._apply_pipeline_result(result, pi_percent=pi_pct, spo2_percent=spo2_pct)
         return True
 
     def _run_fast_warmup_vitals(
@@ -593,25 +657,31 @@ class SerialVitalAdapter:
         *,
         pi_percent: float | None = None,
         spo2_percent: float | None = None,
+        update_prv: bool = True,
+        update_rr: bool = True,
+        update_bp: bool = True,
+        update_oximetry: bool = True,
     ) -> None:
         with self._lock:
-            sqi_dict = result.get("sqi", {})
-            if isinstance(sqi_dict, dict):
-                self._sqi_status = str(sqi_dict.get("status", "--"))
-                rel_pow = float(sqi_dict.get("relative_power", 0.0))
-                self._sqi_score = rel_pow if math.isfinite(rel_pow) else 0.0
-            lat_ms = float(result.get("total_latency_ms", 0.0))
-            if math.isfinite(lat_ms):
-                self._last_inference_ms = lat_ms
+            if update_prv or update_rr or update_bp:
+                sqi_dict = result.get("sqi", {})
+                if isinstance(sqi_dict, dict) and sqi_dict:
+                    self._sqi_status = str(sqi_dict.get("status", "--"))
+                    rel_pow = float(sqi_dict.get("relative_power", 0.0))
+                    self._sqi_score = rel_pow if math.isfinite(rel_pow) else 0.0
+                lat_ms = float(result.get("total_latency_ms", 0.0))
+                if math.isfinite(lat_ms):
+                    self._last_inference_ms = lat_ms
 
             if self._sensor_state == SensorState.FINGER_OFF:
                 return
 
             status = str(result.get("status", ""))
-            if "SQI_REJECTED" in status:
+            if (update_prv or update_rr or update_bp) and "SQI_REJECTED" in status:
                 self._sensor_state = SensorState.POOR_SIGNAL
                 return
 
+            prev = self._latest_vitals
             rr_dict = result.get("rr", {})
             prv_dict = result.get("prv", {})
             bp_dict = result.get("bp", {})
@@ -625,34 +695,56 @@ class SerialVitalAdapter:
                 val = float(raw_v)
                 return round(val, digits) if math.isfinite(val) else None
 
-            prv_rmssd = _prv_float("rmssd", 1)
-            prv_mean = _prv_float("mean_ppi", 1)
-            prv_sdnn = _prv_float("sdppi", 1)
-            prv_pnn50 = _prv_float("pppi50", 1)
-            prv_lf = _prv_float("lf", 1)
-            prv_hf = _prv_float("hf", 1)
-            prv_lf_hf = _prv_float("lf_hf_ratio", 2)
-            rr_brpm = (
-                round(float(rr_dict["rr_bpm"]), 1)
-                if rr_dict.get("is_valid") and math.isfinite(float(rr_dict.get("rr_bpm", 0.0)))
-                else None
-            )
-            bp_sys = (
-                int(round(float(bp_dict["sbp_mmHg"])))
-                if bp_dict.get("is_valid") and math.isfinite(float(bp_dict.get("sbp_mmHg", 0.0)))
-                else None
-            )
-            bp_dia = (
-                int(round(float(bp_dict["dbp_mmHg"])))
-                if bp_dict.get("is_valid") and math.isfinite(float(bp_dict.get("dbp_mmHg", 0.0)))
-                else None
-            )
-            mean_ppi = float(prv_dict.get("mean_ppi", 0.0)) if prv_dict.get("is_valid") else 0.0
-            bpm = int(round(60000.0 / mean_ppi)) if mean_ppi > 0.0 and math.isfinite(mean_ppi) else None
+            if update_prv:
+                prv_rmssd = _prv_float("rmssd", 1)
+                prv_mean = _prv_float("mean_ppi", 1)
+                prv_sdnn = _prv_float("sdppi", 1)
+                prv_pnn50 = _prv_float("pppi50", 1)
+                prv_lf = _prv_float("lf", 1)
+                prv_hf = _prv_float("hf", 1)
+                prv_lf_hf = _prv_float("lf_hf_ratio", 2)
+                mean_ppi = float(prv_dict.get("mean_ppi", 0.0)) if prv_dict.get("is_valid") else 0.0
+                bpm = int(round(60000.0 / mean_ppi)) if mean_ppi > 0.0 and math.isfinite(mean_ppi) else None
+            else:
+                prv_rmssd = prev.prv_rmssd_ms
+                prv_mean = prev.prv_mean_ms
+                prv_sdnn = prev.prv_sdnn_ms
+                prv_pnn50 = prev.prv_pnn50_pct
+                prv_lf = prev.prv_lf_ms2
+                prv_hf = prev.prv_hf_ms2
+                prv_lf_hf = prev.prv_lf_hf_ratio
+                bpm = prev.bpm
+
+            if update_rr:
+                rr_brpm = (
+                    round(float(rr_dict["rr_bpm"]), 1)
+                    if rr_dict.get("is_valid") and math.isfinite(float(rr_dict.get("rr_bpm", 0.0)))
+                    else None
+                )
+            else:
+                rr_brpm = prev.rr_brpm
+
+            if update_bp:
+                bp_sys = (
+                    int(round(float(bp_dict["sbp_mmHg"])))
+                    if bp_dict.get("is_valid") and math.isfinite(float(bp_dict.get("sbp_mmHg", 0.0)))
+                    else None
+                )
+                bp_dia = (
+                    int(round(float(bp_dict["dbp_mmHg"])))
+                    if bp_dict.get("is_valid") and math.isfinite(float(bp_dict.get("dbp_mmHg", 0.0)))
+                    else None
+                )
+            else:
+                bp_sys = prev.bp_sys_mmhg
+                bp_dia = prev.bp_dia_mmhg
+
+            next_pi = pi_percent if update_oximetry else prev.pi_percent
+            next_spo2 = spo2_percent if update_oximetry else prev.spo2_percent
 
             any_valid = any(
                 v is not None
-                for v in (prv_rmssd, rr_brpm, pi_percent, spo2_percent, bp_sys, bp_dia, bpm)
+                for v in (prv_rmssd, rr_brpm, next_pi, next_spo2, bp_sys, bp_dia, bpm)
             )
             if not any_valid and not result.get("is_valid", False):
                 return
@@ -662,8 +754,8 @@ class SerialVitalAdapter:
             alarms = compute_vital_alarms(
                 prv_rmssd_ms=prv_rmssd,
                 rr_brpm=rr_brpm,
-                pi_percent=pi_percent,
-                spo2_percent=spo2_percent,
+                pi_percent=next_pi,
+                spo2_percent=next_spo2,
                 bp_sys_mmhg=bp_sys,
                 bp_dia_mmhg=bp_dia,
                 thresholds=self._alarm_thresholds,
@@ -677,8 +769,8 @@ class SerialVitalAdapter:
                 prv_hf_ms2=prv_hf,
                 prv_lf_hf_ratio=prv_lf_hf,
                 rr_brpm=rr_brpm,
-                pi_percent=pi_percent,
-                spo2_percent=spo2_percent,
+                pi_percent=next_pi,
+                spo2_percent=next_spo2,
                 bp_sys_mmhg=bp_sys,
                 bp_dia_mmhg=bp_dia,
                 bpm=bpm,

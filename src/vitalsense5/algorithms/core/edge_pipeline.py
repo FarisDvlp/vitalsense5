@@ -152,6 +152,10 @@ class PPGEdgePipeline:
         ppg_buffer: Union[Sequence[float], np.ndarray, Deque[float], None],
         fs: Optional[float] = None,
         demographics: Optional[Dict[str, Any]] = None,
+        *,
+        run_bp: bool = True,
+        run_prv: bool = True,
+        run_rr: bool = True,
     ) -> Dict[str, Any]:
         """
         Process a single PPG window buffer (typically 60s @ 200 Hz) with zero
@@ -319,30 +323,66 @@ class PPGEdgePipeline:
 
         # 5. Dispatch to BP, PRV, and RR estimators reusing shared intermediates
         is_200hz = abs(fs_val - 200.0) <= 1e-6
-        res_bp = self.bp_estimator.estimate(
-            prep.bandpass,
-            is_filtered=True,
-            fs=fs_val,
-            demographics=demographics,
-            precomputed_z_sig=prep.z_norm if is_200hz else None,
-            precomputed_fiducials=shared_fids if is_200hz else None,
-            precomputed_template_sqi=shared_tpl if is_200hz else None,
-        )
-        res_prv = self.prv_estimator.estimate(
-            prep.bandpass,
-            is_filtered=True,
-            fs=fs_val,
-            precomputed_fiducials=shared_fids,
-            precomputed_template_sqi=shared_tpl,
-        )
-        res_rr = self.rr_estimator.estimate(
-            prep.bandpass,
-            is_filtered=True,
-            fs=fs_val,
-            resp_signal=prep.resp_preserved,
-            precomputed_fiducials=shared_fids,
-            precomputed_template_sqi=shared_tpl,
-        )
+        if run_bp:
+            res_bp = self.bp_estimator.estimate(
+                prep.bandpass,
+                is_filtered=True,
+                fs=fs_val,
+                demographics=demographics,
+                precomputed_z_sig=prep.z_norm if is_200hz else None,
+                precomputed_fiducials=shared_fids if is_200hz else None,
+                precomputed_template_sqi=shared_tpl if is_200hz else None,
+            )
+        else:
+            res_bp = {
+                "sbp_mmHg": 0.0,
+                "dbp_mmHg": 0.0,
+                "map_mmHg": 0.0,
+                "pp_mmHg": 0.0,
+                "is_valid": False,
+                "algorithm": self.bp_algorithm,
+                "latency_ms": 0.0,
+                "status": "SKIPPED",
+            }
+        if run_prv:
+            res_prv = self.prv_estimator.estimate(
+                prep.bandpass,
+                is_filtered=True,
+                fs=fs_val,
+                precomputed_fiducials=shared_fids,
+                precomputed_template_sqi=shared_tpl,
+            )
+        else:
+            res_prv = {
+                "hr_bpm": 0.0,
+                "mean_ppi": 0.0,
+                "sdppi": 0.0,
+                "rmssd": 0.0,
+                "pppi50": 0.0,
+                "lf": 0.0,
+                "hf": 0.0,
+                "lf_hf_ratio": 0.0,
+                "is_valid": False,
+                "latency_ms": 0.0,
+                "status": "SKIPPED",
+            }
+        if run_rr:
+            res_rr = self.rr_estimator.estimate(
+                prep.bandpass,
+                is_filtered=True,
+                fs=fs_val,
+                resp_signal=prep.resp_preserved,
+                precomputed_fiducials=shared_fids,
+                precomputed_template_sqi=shared_tpl,
+            )
+        else:
+            res_rr = {
+                "rr_bpm": 0.0,
+                "confidence": 0.0,
+                "is_valid": False,
+                "latency_ms": 0.0,
+                "status": "SKIPPED",
+            }
 
         total_latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 

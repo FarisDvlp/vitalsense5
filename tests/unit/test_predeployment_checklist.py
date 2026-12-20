@@ -352,11 +352,10 @@ def test_4_3_1_decoupled_per_vital_validity_and_fast_warmup_bpm() -> None:
         adapter.ingest_ndjson_line(
             json.dumps({"type": "s", "seq": idx, "ts": idx * 5, "r": 90000, "ir": int(round(ir_val)), "src": "clip", "f": 1})
         )
-    assert "Calibrating: 8s / 20s" in adapter.device_status().status_message
-    adapter.run_inference_once()
+    assert "Calibrating: 8s / 60s" in adapter.device_status().status_message
+    assert adapter.run_inference_once() is False
     fast_vitals = adapter.latest_vitals()
-    assert fast_vitals.bpm is not None
-    assert 65 <= fast_vitals.bpm <= 85
+    assert fast_vitals.bpm is None
 
     # Partial pipeline result: RR invalid must NOT blank out valid PRV/BP/BPM
     adapter._apply_pipeline_result(  # noqa: SLF001
@@ -545,10 +544,9 @@ def test_4_3_1_fast_warmup_bpm_tracks_tachycardia_on_inverted_ppg() -> None:
         adapter.ingest_ndjson_line(
             json.dumps({"type": "s", "seq": idx, "ts": idx * 5, "r": 90000, "ir": int(round(ir_val)), "src": "clip", "f": 1})
         )
-    adapter.run_inference_once()
+    assert adapter.run_inference_once() is False
     snap = adapter.latest_vitals()
-    assert snap.bpm is not None
-    assert 150 <= snap.bpm <= 170
+    assert snap.bpm is None
 
 
 def test_3_4_1_and_4_2_4_systemd_unit_does_not_override_persisted_port_or_baud() -> None:

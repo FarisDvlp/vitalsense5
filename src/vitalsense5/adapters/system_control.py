@@ -17,7 +17,7 @@ import sys
 import time
 import zlib
 
-from vitalsense5.contracts import AlarmLevel, SystemControlPort
+from vitalsense5.contracts import AlarmLevel, SystemControlPort, WifiNetworkInfo, WifiStatus
 
 logger = logging.getLogger(__name__)
 
@@ -97,6 +97,52 @@ def _find_esptool_cmd() -> list[str] | None:
     except Exception:
         pass
     return None
+
+
+def _split_nmcli_terse(line: str) -> list[str]:
+    """Split an `nmcli -t` line on unescaped ':' and unescape '\\:' and '\\\\'."""
+    fields: list[str] = []
+    buf: list[str] = []
+    escaped = False
+    for ch in line:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == ":":
+            fields.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if escaped:
+        buf.append("\\")
+    fields.append("".join(buf))
+    return fields
+
+
+def _find_nmcli_bin() -> str | None:
+    nmcli = shutil.which("nmcli")
+    if nmcli:
+        return nmcli
+    if Path("/usr/bin/nmcli").is_file():
+        return "/usr/bin/nmcli"
+    return None
+
+
+def _is_nmcli_permission_error(stderr: str) -> bool:
+    low = (stderr or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "not authorized",
+            "permission",
+            "privileges",
+            "sudo",
+            "polkit",
+            "insufficient",
+        )
+    )
 
 
 def _discover_serial_ports() -> list[str]:
@@ -450,6 +496,209 @@ class LinuxRPiSystemControl:
             return False, f"App updated, but {msg}"
         return True, f"App updated & {msg} — restarting..."
 
+    @staticmethod
+    def _run_nmcli(args: list[str], *, timeout: float = 15.0) -> tuple[bool, str, str]:
+        nmcli_bin = _find_nmcli_bin()
+        if not nmcli_bin:
+            return False, "", "nmcli not installed"
+        try:
+            proc = subprocess.run(
+                [nmcli_bin, *args],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True, proc.stdout or "", proc.stderr or ""
+            err = proc.stderr or ""
+            if _is_nmcli_permission_error(err):
+                sudo_bin = shutil.which("sudo")
+                if sudo_bin:
+                    proc_sudo = subprocess.run(
+                        [sudo_bin, "-n", nmcli_bin, *args],
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout,
+                        check=False,
+                    )
+                    return proc_sudo.returncode == 0, proc_sudo.stdout or "", proc_sudo.stderr or ""
+            return False, proc.stdout or "", err
+        except subprocess.TimeoutExpired:
+            return False, "", "Wi-Fi command timed out"
+        except Exception as exc:
+            return False, "", str(exc)
+
+    def _get_wifi_device_name(self) -> str:
+        ok, stdout, _ = self._run_nmcli(["-t", "-f", "DEVICE,TYPE,STATE", "dev", "status"], timeout=8.0)
+        if ok:
+            for line in stdout.splitlines():
+                parts = _split_nmcli_terse(line)
+                if len(parts) >= 2 and parts[1].strip() == "wifi" and parts[0].strip():
+                    return parts[0].strip()
+        return "wlan0"
+
+    def _list_saved_wifi_names(self) -> set[str]:
+        ok, stdout, _ = self._run_nmcli(["-t", "-f", "NAME,TYPE", "connection", "show"], timeout=8.0)
+        saved: set[str] = set()
+        if ok:
+            for line in stdout.splitlines():
+                parts = _split_nmcli_terse(line)
+                if len(parts) >= 2 and parts[1].strip() == "802-11-wireless" and parts[0].strip():
+                    saved.add(parts[0].strip())
+        return saved
+
+    @staticmethod
+    def _short_err(stderr: str, stdout: str, fallback: str) -> str:
+        lines = [ln.strip() for ln in (stderr or stdout or "").splitlines() if ln.strip()]
+        return lines[-1] if lines else fallback
+
+    def get_wifi_status(self) -> WifiStatus:
+        ok_r, out_r, err_r = self._run_nmcli(["radio", "wifi"], timeout=8.0)
+        if not ok_r:
+            msg = self._short_err(err_r, out_r, "Wi-Fi unavailable")
+            return WifiStatus(enabled=False, connected=False, message=msg)
+        enabled = out_r.strip().lower() == "enabled"
+        if not enabled:
+            return WifiStatus(enabled=False, connected=False, message="Wi-Fi Off")
+
+        ssid: str | None = None
+        signal: int | None = None
+        ok_w, out_w, _ = self._run_nmcli(
+            ["-t", "-f", "ACTIVE,SSID,SIGNAL", "dev", "wifi", "list", "--rescan", "no"],
+            timeout=8.0,
+        )
+        if ok_w:
+            for line in out_w.splitlines():
+                parts = _split_nmcli_terse(line)
+                if len(parts) >= 3 and parts[0].strip().lower() == "yes":
+                    cand_ssid = parts[1].strip()
+                    if cand_ssid:
+                        ssid = cand_ssid
+                        try:
+                            signal = int(parts[2].strip())
+                        except ValueError:
+                            signal = None
+                        break
+
+        ip_addr: str | None = None
+        if ssid:
+            dev = self._get_wifi_device_name()
+            ok_ip, out_ip, _ = self._run_nmcli(
+                ["-t", "-f", "IP4.ADDRESS", "dev", "show", dev],
+                timeout=8.0,
+            )
+            if ok_ip:
+                for line in out_ip.splitlines():
+                    parts = _split_nmcli_terse(line)
+                    if len(parts) >= 2 and parts[1].strip():
+                        ip_addr = parts[1].strip().split("/", 1)[0]
+                        break
+            return WifiStatus(
+                enabled=True,
+                connected=True,
+                ssid=ssid,
+                ip_address=ip_addr,
+                signal=signal,
+                message=f"Connected: {ssid}",
+            )
+        return WifiStatus(enabled=True, connected=False, message="Disconnected")
+
+    def set_wifi_enabled(self, enabled: bool) -> tuple[bool, str]:
+        state = "on" if enabled else "off"
+        ok, stdout, stderr = self._run_nmcli(["radio", "wifi", state], timeout=12.0)
+        if ok:
+            return True, f"Wi-Fi turned {'ON' if enabled else 'OFF'}"
+        return False, self._short_err(stderr, stdout, f"Failed to turn Wi-Fi {state.upper()}")
+
+    def scan_wifi_networks(self) -> tuple[bool, list[WifiNetworkInfo], str]:
+        saved_names = self._list_saved_wifi_names()
+        ok, stdout, stderr = self._run_nmcli(
+            ["-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "yes"],
+            timeout=20.0,
+        )
+        if not ok:
+            return False, [], self._short_err(stderr, stdout, "Wi-Fi scan failed")
+
+        by_ssid: dict[str, WifiNetworkInfo] = {}
+        for line in stdout.splitlines():
+            parts = _split_nmcli_terse(line)
+            if len(parts) < 4:
+                continue
+            in_use = parts[0].strip() == "*"
+            ssid = parts[1].strip()
+            if not ssid:
+                continue
+            try:
+                sig = max(0, min(100, int(parts[2].strip())))
+            except ValueError:
+                sig = 0
+            security = parts[3].strip()
+            saved = ssid in saved_names
+            existing = by_ssid.get(ssid)
+            if existing is None:
+                by_ssid[ssid] = WifiNetworkInfo(
+                    ssid=ssid,
+                    signal=sig,
+                    security=security,
+                    in_use=in_use,
+                    saved=saved,
+                )
+            elif (in_use and not existing.in_use) or (in_use == existing.in_use and sig > existing.signal):
+                by_ssid[ssid] = WifiNetworkInfo(
+                    ssid=ssid,
+                    signal=max(sig, existing.signal) if (in_use and existing.in_use) else sig,
+                    security=security or existing.security,
+                    in_use=in_use or existing.in_use,
+                    saved=saved or existing.saved,
+                )
+
+        networks = sorted(
+            by_ssid.values(),
+            key=lambda n: (not n.in_use, -n.signal, n.ssid.lower()),
+        )
+        return True, networks, f"Found {len(networks)} networks"
+
+    def connect_wifi(
+        self, ssid: str, password: str = "", *, hidden: bool = False
+    ) -> tuple[bool, str]:
+        target = str(ssid).strip()
+        if not target:
+            return False, "SSID cannot be empty"
+        pw = str(password)
+
+        if not pw and not hidden and target in self._list_saved_wifi_names():
+            ok_up, out_up, err_up = self._run_nmcli(["connection", "up", "id", target], timeout=25.0)
+            if ok_up:
+                return True, f"Connected to {target}"
+            return False, self._short_err(err_up, out_up, f"Failed to connect to {target}")
+
+        cmd = ["dev", "wifi", "connect", target]
+        if pw:
+            cmd.extend(["password", pw])
+        if hidden:
+            cmd.extend(["hidden", "yes"])
+        ok, stdout, stderr = self._run_nmcli(cmd, timeout=25.0)
+        if ok:
+            return True, f"Connected to {target}"
+        return False, self._short_err(stderr, stdout, f"Failed to connect to {target}")
+
+    def disconnect_wifi(self) -> tuple[bool, str]:
+        dev = self._get_wifi_device_name()
+        ok, stdout, stderr = self._run_nmcli(["dev", "disconnect", dev], timeout=12.0)
+        if ok:
+            return True, f"Disconnected Wi-Fi ({dev})"
+        return False, self._short_err(stderr, stdout, "Failed to disconnect Wi-Fi")
+
+    def forget_wifi(self, ssid: str) -> tuple[bool, str]:
+        target = str(ssid).strip()
+        if not target:
+            return False, "SSID cannot be empty"
+        ok, stdout, stderr = self._run_nmcli(["connection", "delete", "id", target], timeout=12.0)
+        if ok:
+            return True, f"Forgot network {target}"
+        return False, self._short_err(stderr, stdout, f"Failed to forget {target}")
+
 
 class DesktopMockSystemControl:
     """Safe desktop / test SystemControlPort that simulates OS power & lifecycle actions."""
@@ -457,6 +706,15 @@ class DesktopMockSystemControl:
     def __init__(self) -> None:
         self.last_brightness_pct: int = 100
         self.actions_triggered: list[str] = []
+        self._wifi_enabled: bool = True
+        self._wifi_connected_ssid: str | None = "VitalSense-Lab"
+        self._wifi_ip: str | None = "192.168.1.42"
+        self._wifi_saved: set[str] = {"VitalSense-Lab"}
+        self._wifi_networks: list[tuple[str, int, str]] = [
+            ("VitalSense-Lab", 88, "WPA2"),
+            ("Hospital-Guest", 72, ""),
+            ("Phone-Hotspot", 61, "WPA2"),
+        ]
 
     def set_brightness(self, percent: int) -> tuple[bool, str]:
         pct = max(20, min(100, int(percent)))
@@ -490,6 +748,77 @@ class DesktopMockSystemControl:
     def update_app_and_flash_esp32(self, *, port: str | None = None) -> tuple[bool, str]:
         self.actions_triggered.append("update_and_flash_esp32")
         return True, "Simulated update & ESP32-S3 flash (desktop mode)"
+
+    def get_wifi_status(self) -> WifiStatus:
+        if not self._wifi_enabled:
+            return WifiStatus(enabled=False, connected=False, message="Wi-Fi Off")
+        if self._wifi_connected_ssid:
+            sig = next(
+                (s for name, s, _ in self._wifi_networks if name == self._wifi_connected_ssid),
+                80,
+            )
+            return WifiStatus(
+                enabled=True,
+                connected=True,
+                ssid=self._wifi_connected_ssid,
+                ip_address=self._wifi_ip,
+                signal=sig,
+                message=f"Connected: {self._wifi_connected_ssid}",
+            )
+        return WifiStatus(enabled=True, connected=False, message="Disconnected")
+
+    def set_wifi_enabled(self, enabled: bool) -> tuple[bool, str]:
+        self._wifi_enabled = bool(enabled)
+        if not self._wifi_enabled:
+            self._wifi_connected_ssid = None
+            self._wifi_ip = None
+        return True, f"Wi-Fi turned {'ON' if self._wifi_enabled else 'OFF'}"
+
+    def scan_wifi_networks(self) -> tuple[bool, list[WifiNetworkInfo], str]:
+        if not self._wifi_enabled:
+            return False, [], "Wi-Fi is turned off"
+        nets = [
+            WifiNetworkInfo(
+                ssid=name,
+                signal=sig,
+                security=sec,
+                in_use=(name == self._wifi_connected_ssid),
+                saved=(name in self._wifi_saved),
+            )
+            for name, sig, sec in self._wifi_networks
+        ]
+        nets.sort(key=lambda n: (not n.in_use, -n.signal, n.ssid.lower()))
+        return True, nets, f"Found {len(nets)} networks"
+
+    def connect_wifi(
+        self, ssid: str, password: str = "", *, hidden: bool = False
+    ) -> tuple[bool, str]:
+        target = str(ssid).strip()
+        if not target:
+            return False, "SSID cannot be empty"
+        if not self._wifi_enabled:
+            self._wifi_enabled = True
+        self._wifi_connected_ssid = target
+        self._wifi_ip = "192.168.1.42"
+        self._wifi_saved.add(target)
+        if all(name != target for name, _, _ in self._wifi_networks):
+            self._wifi_networks.append((target, 75, "WPA2" if password else ""))
+        return True, f"Connected to {target}"
+
+    def disconnect_wifi(self) -> tuple[bool, str]:
+        self._wifi_connected_ssid = None
+        self._wifi_ip = None
+        return True, "Disconnected Wi-Fi (mock)"
+
+    def forget_wifi(self, ssid: str) -> tuple[bool, str]:
+        target = str(ssid).strip()
+        if not target:
+            return False, "SSID cannot be empty"
+        self._wifi_saved.discard(target)
+        if self._wifi_connected_ssid == target:
+            self._wifi_connected_ssid = None
+            self._wifi_ip = None
+        return True, f"Forgot network {target}"
 
 
 class NoOpAlarmAudio:
