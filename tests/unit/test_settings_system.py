@@ -2946,7 +2946,7 @@ def test_settings_screen_mnemonic_escaping_and_untruncated_action_buttons(
         action_defs = [
             d for d in store.list_settings() if d.control_type == SettingControlType.ACTION
         ]
-        assert len(action_defs) == 10
+        assert len(action_defs) == 11
         categories_with_actions = sorted({d.category for d in action_defs})
         checked_keys: set[str] = set()
         for cat_id in categories_with_actions:

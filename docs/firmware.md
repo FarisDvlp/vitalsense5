@@ -299,7 +299,7 @@ Formatted on Core 0 using stack-allocated `snprintf()` (zero heap allocation, `<
 Emitted once every `1000 ms` on Core 0 (even if both PPG sensors are faulted, serving as the ESP32-S3 liveness heartbeat for [`GAP-11`](deprecated/DESIGN_GAP_REPORT.md)):
 
 ```json
-{"type":"t","up":342,"src":"clip","clip":1,"ob":1,"f":1,"v":8.18,"i":412.5,"soc":89,"chg":0,"drp":0}
+{"type":"t","up":342,"src":"clip","clip":1,"ob":1,"f":1,"v":8.18,"i":412.5,"soc":89,"chg":0,"drp":0,"ina":1,"i2c0e":0,"i2c1e":0,"i2c0r":0,"i2c1r":0,"ovf":0,"brn":0,"heap":245760}
 ```
 
 | Field | Type | Maps to `DeviceStatus` ([`models.py`](../src/vitalsense5/contracts/models.py)) | Description |
@@ -315,6 +315,14 @@ Emitted once every `1000 ms` on Core 0 (even if both PPG sensors are faulted, se
 | `soc` | `int` | `battery_percent` | Computed 2S2P battery percentage (`0..100`). |
 | `chg` | `int` | `is_charging` (`bool(chg)`) | `1` if battery is actively charging via TP5100, `0` if discharging/idle. |
 | `drp` | `uint32` | — | Cumulative count of dropped queue samples (diagnostic health counter; `0` under normal operation). |
+| `ina` | `int` | `DiagnosticsSnapshot.ina219_ok` | `1` if INA219 (`0x40` on Bus 0) is healthy and responding, else `0`. |
+| `i2c0e` | `uint32` | `DiagnosticsSnapshot.i2c0_errors` | Cumulative I2C Bus 0 error count (On-Board MAX30102 + INA219). |
+| `i2c1e` | `uint32` | `DiagnosticsSnapshot.i2c1_errors` | Cumulative I2C Bus 1 error count (Finger Clip MAX30102). |
+| `i2c0r` | `uint32` | `DiagnosticsSnapshot.i2c0_recoveries` | Cumulative post-boot 9-clock I2C recovery cycles on Bus 0. |
+| `i2c1r` | `uint32` | `DiagnosticsSnapshot.i2c1_recoveries` | Cumulative post-boot 9-clock I2C recovery cycles on Bus 1. |
+| `ovf` | `uint32` | `DiagnosticsSnapshot.fifo_overflows` | Cumulative MAX30102 hardware FIFO overflow sample count. |
+| `brn` | `uint32` | `DiagnosticsSnapshot.brownout_resets` | Cumulative MAX30102 `PWR_RDY` brownout re-initialization count. |
+| `heap` | `uint32` | `DiagnosticsSnapshot.esp32_free_heap_bytes` | ESP32-S3 free heap memory in bytes. |
 
 #### 3. Command Acknowledgement / Error Frame (`"type": "ack"` / `"err"`, On-Demand)
 

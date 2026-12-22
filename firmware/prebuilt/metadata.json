@@ -7,8 +7,8 @@
   "fifo_config": "0x3F",
   "spo2_config": "0x6F",
   "uart_ota": true,
-  "size_bytes": 333648,
-  "md5": "85b312eaf302a64794720ef538f9ffb1",
-  "sha256": "499c655cf59eb842b91a14d6b49d1af65fc2d1a28ed62b9cac4d756efad54535",
-  "built_at_utc": "2026-12-20T10:05:29.043159+00:00"
+  "size_bytes": 334064,
+  "md5": "dd7e9472457d36630ffff431ad475c09",
+  "sha256": "4d228c4531bcfb8c4fa9d619c1856d57102be6ce9cf3e72abc869d73121ebd0b",
+  "built_at_utc": "2026-12-22T15:19:35.994702+00:00"
 }

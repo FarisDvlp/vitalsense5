@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import signal
 import sys
 
 from collections.abc import Callable
 
+from PyQt6.QtCore import QTimer
 from PyQt6.QtWidgets import QApplication
 
 from vitalsense5.adapters import (
@@ -173,6 +175,7 @@ def create_app(
     use_serial: bool | None = None,
     serial_port: str | None = None,
     baudrate: int | None = None,
+    endurance_log: bool = False,
 ) -> MainWindow:
     """Create and wire the MainWindow with injected or default/serial adapters."""
     global _APP_INSTANCE
@@ -288,6 +291,8 @@ def create_app(
     if cloud_sync_worker is not None:
         window.set_cloud_sync_worker(cloud_sync_worker)
     window.cloud_sync_worker = cloud_sync_worker  # type: ignore[attr-defined]
+    if endurance_log:
+        window.start_endurance_test(show_toast=False)
     return window
 
 
@@ -341,6 +346,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=16,
         help="UI polling interval in milliseconds (default: 16)",
     )
+    parser.add_argument(
+        "--endurance-log",
+        action="store_true",
+        help="Start/arm overnight idle battery endurance & integrity logger at launch",
+    )
     return parser
 
 
@@ -361,6 +371,13 @@ def main(argv: list[str] | None = None) -> int:
         use_serial = False
 
     dev_mode: bool | None = True if (args.dev or args.mock) else None
+    env_endurance = os.environ.get("VITALSENSE5_ENDURANCE_LOG", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    endurance_log = bool(args.endurance_log or env_endurance)
 
     db = SQLiteDatabase()
     auth_store = SQLiteAuthStore(db)
@@ -408,14 +425,47 @@ def main(argv: list[str] | None = None) -> int:
             use_serial=use_serial,
             serial_port=args.serial_port,
             baudrate=args.baudrate,
+            endurance_log=endurance_log,
         )
         window_holder.append(window)
+
+        # Install clean POSIX signal handlers so SIGTERM/SIGINT finalize active endurance logs
+        sig_flag: list[str] = []
+
+        def _handle_posix_signal(signum: int, _frame: object) -> None:
+            sig_flag.append(signal.Signals(signum).name.lower())
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                signal.signal(sig, _handle_posix_signal)
+            except (OSError, ValueError):
+                pass
+
+        sig_timer = QTimer()
+        sig_timer.setInterval(250)
+
+        def _poll_signals() -> None:
+            if sig_flag:
+                reason = sig_flag[0]
+                sig_timer.stop()
+                if window.is_endurance_running():
+                    window.stop_endurance_test(reason=reason, show_toast=False)
+                app.quit()
+
+        sig_timer.timeout.connect(_poll_signals)
+        sig_timer.start()
+
         cloud_worker.start()
         if not args.kiosk:
             window.show()
 
         return int(app.exec())
     finally:
+        if window_holder and window_holder[0].is_endurance_running():
+            try:
+                window_holder[0].stop_endurance_test(reason="app_exit", show_toast=False)
+            except Exception:
+                pass
         cloud_worker.stop()
         db.flush_and_close()
 

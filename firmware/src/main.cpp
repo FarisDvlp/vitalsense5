@@ -136,6 +136,8 @@ static void taskSensorAcquisitionEntry(void* pvParameters) {
             next_state.queue_drops = cumulative_drops;
             s_powerMonitor.populateTelemetry(&next_state);
             s_sensorManager.populateTelemetry(&next_state);
+            next_state.i2c0_errors += s_powerMonitor.errorCount();
+            next_state.free_heap_bytes = ESP.getFreeHeap();
 
             if (g_powerHealthMutex != nullptr &&
                 xSemaphoreTake(g_powerHealthMutex, pdMS_TO_TICKS(2)) == pdTRUE) {

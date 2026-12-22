@@ -290,6 +290,24 @@ class SerialVitalAdapter:
         self._queue_drops: int = 0
         self._uart_packet_drops: int = 0
         self._sample_rx_count: int = 0
+        self._telemetry_rx_count: int = 0
+        self._malformed_json_count: int = 0
+        self._uart_reconnect_count: int = 0
+        self._esp32_reboot_count: int = 0
+        self._last_reboot_detected_mono: float = -10.0
+        self._sensor_switch_count: int = 0
+        self._last_valid_source: str = ""
+        self._ina219_ok: bool | None = None
+        self._i2c0_errors: int = 0
+        self._i2c1_errors: int = 0
+        self._i2c0_recoveries: int = 0
+        self._i2c1_recoveries: int = 0
+        self._fifo_overflows: int = 0
+        self._brownout_resets: int = 0
+        self._esp32_free_heap_bytes: int = 0
+        self._max_packet_gap_ms: float = 0.0
+        self._prev_sample_mono: float | None = None
+        self._recent_sample_times: deque[float] = deque(maxlen=400)
         self._drop_events: deque[tuple[int, int]] = deque()
         self._last_sample_seq: int | None = None
         self._last_sample_ts_ms: int | None = None
@@ -302,6 +320,7 @@ class SerialVitalAdapter:
         self._sqi_status: str = "--"
         self._sqi_score: float = 0.0
         self._last_inference_ms: float = 0.0
+        self._reset_interval_accum_locked()
 
         self._started_at: float | None = None
         self._last_packet_time: float | None = None
@@ -419,6 +438,7 @@ class SerialVitalAdapter:
                 logger.warning("SerialVitalAdapter read error on %s: %s", self._port, exc)
                 with self._lock:
                     self._serial_conn = None
+                    self._uart_reconnect_count += 1
                     self._uart_state = ConnectionState.RECONNECTING
                     self._esp32_state = ConnectionState.RECONNECTING
                     self._status_message = f"UART reconnecting ({self._port})"
@@ -783,8 +803,14 @@ class SerialVitalAdapter:
         try:
             msg = json.loads(line)
         except (json.JSONDecodeError, TypeError, ValueError):
+            with self._lock:
+                self._malformed_json_count += 1
+                self._win_malformed_json += 1
             return
         if not isinstance(msg, dict):
+            with self._lock:
+                self._malformed_json_count += 1
+                self._win_malformed_json += 1
             return
 
         pkt_type = msg.get("type")
@@ -837,6 +863,34 @@ class SerialVitalAdapter:
             self._ack_response = (ok, summary)
             self._ack_event.set()
 
+    def _reset_interval_accum_locked(self) -> None:
+        self._win_sample_count: int = 0
+        self._win_red_sum: float = 0.0
+        self._win_red_sum_sq: float = 0.0
+        self._win_red_min: float | None = None
+        self._win_red_max: float | None = None
+        self._win_ir_sum: float = 0.0
+        self._win_ir_sum_sq: float = 0.0
+        self._win_ir_min: float | None = None
+        self._win_ir_max: float | None = None
+        self._win_finger_on_count: int = 0
+        self._win_saturated_count: int = 0
+        self._win_zero_count: int = 0
+        self._win_malformed_json: int = 0
+        self._win_uart_drops: int = 0
+        self._win_max_gap_ms: float = 0.0
+        self._win_first_mono: float | None = None
+        self._win_last_mono: float | None = None
+        self._win_first_ts_ms: int | None = None
+        self._win_last_ts_ms: int | None = None
+
+    def _record_source_transition_locked(self, src: str) -> None:
+        if not src or src == "none":
+            return
+        if self._last_valid_source and self._last_valid_source != src:
+            self._sensor_switch_count += 1
+        self._last_valid_source = src
+
     def _handle_sample_packet(self, msg: dict[str, Any], *, now: float | None = None) -> None:
         try:
             raw_r = float(msg["r"])
@@ -846,24 +900,42 @@ class SerialVitalAdapter:
         if not (math.isfinite(raw_r) and math.isfinite(raw_ir)):
             return
 
-        self._last_sample_packet_time = time.monotonic() if now is None else now
+        now_mono = time.monotonic() if now is None else now
+        if self._prev_sample_mono is not None:
+            gap_ms = max(0.0, (now_mono - self._prev_sample_mono) * 1000.0)
+            if gap_ms > self._max_packet_gap_ms:
+                self._max_packet_gap_ms = gap_ms
+            if gap_ms > self._win_max_gap_ms:
+                self._win_max_gap_ms = gap_ms
+        self._prev_sample_mono = now_mono
+        self._recent_sample_times.append(now_mono)
+        self._last_sample_packet_time = now_mono
         self._raw_red = int(round(raw_r))
         self._raw_ir = int(round(raw_ir))
 
         self._sample_rx_count += 1
-        # Monitor seq & ts for dropped UART sample packets
+        # Monitor seq & ts for dropped UART sample packets and MCU reboot
         if "seq" in msg:
             try:
                 seq = int(msg["seq"]) & 0xFFFFFFFF
                 if self._last_sample_seq is not None:
-                    delta = (seq - self._last_sample_seq) & 0xFFFFFFFF
-                    if 1 < delta < 0x80000000:
-                        missed = delta - 1
-                        self._uart_packet_drops += missed
-                        self._drop_events.append((self._sample_rx_count, missed))
-                        cutoff = self._sample_rx_count - self._window_samples
-                        while self._drop_events and self._drop_events[0][0] <= cutoff:
-                            self._drop_events.popleft()
+                    if (
+                        self._last_sample_seq > 100
+                        and seq < 50
+                        and (now_mono - self._last_reboot_detected_mono) > 2.0
+                    ):
+                        self._esp32_reboot_count += 1
+                        self._last_reboot_detected_mono = now_mono
+                    else:
+                        delta = (seq - self._last_sample_seq) & 0xFFFFFFFF
+                        if 1 < delta < 0x80000000:
+                            missed = delta - 1
+                            self._uart_packet_drops += missed
+                            self._win_uart_drops += missed
+                            self._drop_events.append((self._sample_rx_count, missed))
+                            cutoff = self._sample_rx_count - self._window_samples
+                            while self._drop_events and self._drop_events[0][0] <= cutoff:
+                                self._drop_events.popleft()
                 self._last_sample_seq = seq
             except (TypeError, ValueError):
                 pass
@@ -875,8 +947,33 @@ class SerialVitalAdapter:
             except (TypeError, ValueError):
                 pass
 
+        # Accumulate per-interval raw sensor integrity stats
+        self._win_sample_count += 1
+        self._win_red_sum += raw_r
+        self._win_red_sum_sq += raw_r * raw_r
+        if self._win_red_min is None or raw_r < self._win_red_min:
+            self._win_red_min = raw_r
+        if self._win_red_max is None or raw_r > self._win_red_max:
+            self._win_red_max = raw_r
+        self._win_ir_sum += raw_ir
+        self._win_ir_sum_sq += raw_ir * raw_ir
+        if self._win_ir_min is None or raw_ir < self._win_ir_min:
+            self._win_ir_min = raw_ir
+        if self._win_ir_max is None or raw_ir > self._win_ir_max:
+            self._win_ir_max = raw_ir
+        if raw_r >= 260000.0 or raw_ir >= 260000.0:
+            self._win_saturated_count += 1
+        if raw_r <= 0.0 or raw_ir <= 0.0:
+            self._win_zero_count += 1
+        if self._win_first_mono is None:
+            self._win_first_mono = now_mono
+            self._win_first_ts_ms = ts_val
+        self._win_last_mono = now_mono
+        self._win_last_ts_ms = ts_val
+
         src = msg.get("src")
         if isinstance(src, str) and src:
+            self._record_source_transition_locked(src)
             self._active_source = src
             self._status_message = f"Connected ({src})"
 
@@ -885,6 +982,8 @@ class SerialVitalAdapter:
             finger = 1 if finger_raw is None else int(finger_raw)
         except (TypeError, ValueError):
             finger = 1
+        if finger != 0:
+            self._win_finger_on_count += 1
         if finger == 0:
             self._finger_off_streak += 1
             if self._finger_off_streak >= self._finger_off_threshold:
@@ -907,6 +1006,8 @@ class SerialVitalAdapter:
             self._waveform_queue.append(self._red_normalizer.push(raw_r))
 
     def _handle_telemetry_packet(self, msg: dict[str, Any], *, now: float | None = None) -> None:
+        self._telemetry_rx_count += 1
+        cur_mono = time.monotonic() if now is None else now
         if "v" in msg:
             try:
                 v = float(msg["v"])
@@ -923,12 +1024,60 @@ class SerialVitalAdapter:
                 pass
         if "up" in msg:
             try:
-                self._esp32_uptime_s = max(0, int(msg["up"]))
+                new_up = max(0, int(msg["up"]))
+                if (
+                    self._esp32_uptime_s > 5
+                    and new_up < self._esp32_uptime_s
+                    and (cur_mono - self._last_reboot_detected_mono) > 2.0
+                ):
+                    self._esp32_reboot_count += 1
+                    self._last_reboot_detected_mono = cur_mono
+                self._esp32_uptime_s = new_up
             except (TypeError, ValueError):
                 pass
         if "drp" in msg:
             try:
                 self._queue_drops = max(0, int(msg["drp"]))
+            except (TypeError, ValueError):
+                pass
+        if "ina" in msg:
+            try:
+                self._ina219_ok = bool(int(msg["ina"]))
+            except (TypeError, ValueError):
+                pass
+        if "i2c0e" in msg:
+            try:
+                self._i2c0_errors = max(0, int(msg["i2c0e"]))
+            except (TypeError, ValueError):
+                pass
+        if "i2c1e" in msg:
+            try:
+                self._i2c1_errors = max(0, int(msg["i2c1e"]))
+            except (TypeError, ValueError):
+                pass
+        if "i2c0r" in msg:
+            try:
+                self._i2c0_recoveries = max(0, int(msg["i2c0r"]))
+            except (TypeError, ValueError):
+                pass
+        if "i2c1r" in msg:
+            try:
+                self._i2c1_recoveries = max(0, int(msg["i2c1r"]))
+            except (TypeError, ValueError):
+                pass
+        if "ovf" in msg:
+            try:
+                self._fifo_overflows = max(0, int(msg["ovf"]))
+            except (TypeError, ValueError):
+                pass
+        if "brn" in msg:
+            try:
+                self._brownout_resets = max(0, int(msg["brn"]))
+            except (TypeError, ValueError):
+                pass
+        if "heap" in msg:
+            try:
+                self._esp32_free_heap_bytes = max(0, int(msg["heap"]))
             except (TypeError, ValueError):
                 pass
         if "clip" in msg:
@@ -953,6 +1102,7 @@ class SerialVitalAdapter:
                 pass
         src = msg.get("src")
         if isinstance(src, str) and src:
+            self._record_source_transition_locked(src)
             self._active_source = src
             self._status_message = "No active sensor" if src == "none" else f"Connected ({src})"
 
@@ -1237,6 +1387,69 @@ class SerialVitalAdapter:
     # DiagnosticsPort
     # ------------------------------------------------------------------
 
+    def pop_interval_metrics(self) -> dict[str, Any]:
+        """Return and reset per-interval raw PPG, ADC, gap, drop, and malformed-JSON stats."""
+        with self._lock:
+            n = self._win_sample_count
+            if n > 0:
+                red_mean = self._win_red_sum / n
+                red_var = max(0.0, (self._win_red_sum_sq / n) - (red_mean * red_mean))
+                red_std = math.sqrt(red_var)
+                ir_mean = self._win_ir_sum / n
+                ir_var = max(0.0, (self._win_ir_sum_sq / n) - (ir_mean * ir_mean))
+                ir_std = math.sqrt(ir_var)
+            else:
+                red_mean = 0.0
+                red_std = 0.0
+                ir_mean = 0.0
+                ir_std = 0.0
+
+            eff_hz = 0.0
+            if (
+                n >= 2
+                and self._win_first_ts_ms is not None
+                and self._win_last_ts_ms is not None
+                and self._win_last_ts_ms > self._win_first_ts_ms
+            ):
+                eff_hz = ((n - 1) * 1000.0) / float(self._win_last_ts_ms - self._win_first_ts_ms)
+            elif (
+                n >= 2
+                and self._win_first_mono is not None
+                and self._win_last_mono is not None
+                and self._win_last_mono > self._win_first_mono
+            ):
+                eff_hz = (n - 1) / (self._win_last_mono - self._win_first_mono)
+
+            metrics: dict[str, Any] = {
+                "sample_count": n,
+                "red_mean": red_mean,
+                "red_std": red_std,
+                "red_min": self._win_red_min if self._win_red_min is not None else 0.0,
+                "red_max": self._win_red_max if self._win_red_max is not None else 0.0,
+                "ir_mean": ir_mean,
+                "ir_std": ir_std,
+                "ir_min": self._win_ir_min if self._win_ir_min is not None else 0.0,
+                "ir_max": self._win_ir_max if self._win_ir_max is not None else 0.0,
+                "finger_on_count": self._win_finger_on_count,
+                "saturated_count": self._win_saturated_count,
+                "zero_count": self._win_zero_count,
+                "malformed_json": self._win_malformed_json,
+                "uart_drops": self._win_uart_drops,
+                "max_gap_ms": self._win_max_gap_ms,
+                "effective_sample_rate_hz": eff_hz,
+            }
+            self._reset_interval_accum_locked()
+            return metrics
+
+    def _compute_effective_hz_locked(self) -> float:
+        times = self._recent_sample_times
+        if len(times) < 2:
+            return 0.0
+        span = times[-1] - times[0]
+        if span <= 1e-4:
+            return 0.0
+        return (len(times) - 1) / span
+
     def diagnostics_snapshot(self) -> DiagnosticsSnapshot:
         with self._lock:
             timed_out = self._is_heartbeat_timed_out_locked()
@@ -1267,6 +1480,22 @@ class SerialVitalAdapter:
                 sqi_score=self._sqi_score,
                 last_inference_ms=self._last_inference_ms,
                 ui_fps=0.0,
+                sample_rx_count=self._sample_rx_count,
+                telemetry_rx_count=self._telemetry_rx_count,
+                malformed_json_count=self._malformed_json_count,
+                uart_reconnect_count=self._uart_reconnect_count,
+                esp32_reboot_count=self._esp32_reboot_count,
+                effective_sample_rate_hz=0.0 if timed_out else self._compute_effective_hz_locked(),
+                max_packet_gap_ms=self._max_packet_gap_ms,
+                ina219_ok=None if timed_out else self._ina219_ok,
+                i2c0_errors=self._i2c0_errors,
+                i2c1_errors=self._i2c1_errors,
+                i2c0_recoveries=self._i2c0_recoveries,
+                i2c1_recoveries=self._i2c1_recoveries,
+                fifo_overflows=self._fifo_overflows,
+                brownout_resets=self._brownout_resets,
+                esp32_free_heap_bytes=0 if timed_out else self._esp32_free_heap_bytes,
+                sensor_switch_count=self._sensor_switch_count,
             )
 
 

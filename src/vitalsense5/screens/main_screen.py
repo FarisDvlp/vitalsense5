@@ -189,7 +189,7 @@ class MainScreen(QWidget):
         self.lbl_debug_hud = QLabel("", self)
         self.lbl_debug_hud.setObjectName("lbl_debug_hud")
         self.lbl_debug_hud.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.lbl_debug_hud.setGeometry(LAYOUT.PPG_X + 10, LAYOUT.PPG_Y + 10, 740, 26)
+        self.lbl_debug_hud.setGeometry(LAYOUT.PPG_X + 10, LAYOUT.PPG_Y + 10, 1104, 26)
         self.lbl_debug_hud.setFont(jetbrains_mono_font(size_px=12, weight=500))
         self.lbl_debug_hud.setStyleSheet(
             "#lbl_debug_hud {"
@@ -310,7 +310,12 @@ class MainScreen(QWidget):
         if enabled:
             self.lbl_debug_hud.raise_()
 
-    def update_debug_hud(self, diag: DiagnosticsSnapshot) -> None:
+    def update_debug_hud(
+        self,
+        diag: DiagnosticsSnapshot,
+        *,
+        endurance_text: str | None = None,
+    ) -> None:
         if not self.lbl_debug_hud.isVisible():
             return
         ir_k = f"{diag.raw_ir / 1000.0:.1f}k" if diag.raw_ir >= 1000 else str(diag.raw_ir)
@@ -318,6 +323,8 @@ class MainScreen(QWidget):
             f"IR:{ir_k} | SQI:{diag.sqi_status} | Inf:{diag.last_inference_ms:.0f}ms "
             f"| Drop:{diag.queue_drops} | {diag.battery_voltage_v:.2f}V {diag.battery_current_ma:.0f}mA"
         )
+        if endurance_text:
+            text = f"{text} | {endurance_text}"
         self.lbl_debug_hud.setText(text)
 
     def refresh_clock(self, now: datetime | None = None) -> None:

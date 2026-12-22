@@ -216,6 +216,22 @@ class DiagnosticsSnapshot:
     sqi_score: float = 0.0
     last_inference_ms: float = 0.0
     ui_fps: float = 0.0
+    sample_rx_count: int = 0
+    telemetry_rx_count: int = 0
+    malformed_json_count: int = 0
+    uart_reconnect_count: int = 0
+    esp32_reboot_count: int = 0
+    effective_sample_rate_hz: float = 0.0
+    max_packet_gap_ms: float = 0.0
+    ina219_ok: bool | None = None
+    i2c0_errors: int = 0
+    i2c1_errors: int = 0
+    i2c0_recoveries: int = 0
+    i2c1_recoveries: int = 0
+    fifo_overflows: int = 0
+    brownout_resets: int = 0
+    esp32_free_heap_bytes: int = 0
+    sensor_switch_count: int = 0
 
 
 # Ordered (category_id, display_label, scope)

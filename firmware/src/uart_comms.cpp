@@ -234,7 +234,7 @@ static void emitTelemetryPacketNow() {
         xSemaphoreGive(g_powerHealthMutex);
     }
 
-    char line_buf[192];
+    char line_buf[256];
     const int len = formatTelemetryNdjson(line_buf, sizeof(line_buf), snapshot);
     if (len > 0) {
         Serial1.write(reinterpret_cast<const uint8_t*>(line_buf), static_cast<size_t>(len));

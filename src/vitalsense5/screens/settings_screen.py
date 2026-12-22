@@ -2384,6 +2384,11 @@ class SettingsCoordinator(QObject):
 
         low_batt = int(round(float(self._safe_get("power.low_battery_warn_pct", 20))))
         self._apply_low_battery_threshold(low_batt)
+        crit_batt = int(round(float(self._safe_get("power.critical_shutdown_pct", 10))))
+        self._window.set_battery_safety_thresholds(
+            low_warn_pct=low_batt,
+            critical_shutdown_pct=crit_batt,
+        )
 
         hud_on = bool(self._safe_get("diag.hud_overlay_enabled", False))
         self._window.main_screen.set_debug_hud_enabled(hud_on)
@@ -2522,7 +2527,14 @@ class SettingsCoordinator(QObject):
             return
 
         if key == "power.low_battery_warn_pct":
-            self._apply_low_battery_threshold(int(round(float(value))))  # type: ignore[arg-type]
+            val = int(round(float(value)))  # type: ignore[arg-type]
+            self._apply_low_battery_threshold(val)
+            self._window.set_battery_safety_thresholds(low_warn_pct=val)
+            return
+
+        if key == "power.critical_shutdown_pct":
+            val = int(round(float(value)))  # type: ignore[arg-type]
+            self._window.set_battery_safety_thresholds(critical_shutdown_pct=val)
             return
 
         if key in ("hw.led_red_pa", "hw.led_ir_pa"):
@@ -2671,6 +2683,10 @@ class SettingsCoordinator(QObject):
             )
             return
 
+        if key == "diag.endurance_toggle":
+            self._window.toggle_endurance_test()
+            return
+
         if key == "dev.lock_now":
             self._window.lock_developer_mode()
             return
@@ -2777,7 +2793,13 @@ class SettingsCoordinator(QObject):
         self._window._show_toast(f"Data source: {mode}", level="success")
 
     @staticmethod
-    def format_diagnostics(snap: DiagnosticsSnapshot, ui_fps: float) -> dict[str, str]:
+    def format_diagnostics(
+        snap: DiagnosticsSnapshot,
+        ui_fps: float,
+        *,
+        endurance_status: str = "Idle",
+        endurance_last_run: str = "None",
+    ) -> dict[str, str]:
         buf_pct = (
             int(round((snap.ir_buffer_len / snap.ir_buffer_capacity) * 100.0))
             if snap.ir_buffer_capacity > 0
@@ -2793,10 +2815,19 @@ class SettingsCoordinator(QObject):
             f"OnBoard: {int(snap.onboard_present)} | Finger: {int(snap.finger_detected)} | "
             f"Red: {snap.raw_red}  IR: {snap.raw_ir}"
         )
+        if snap.i2c0_errors or snap.i2c1_errors or snap.i2c0_recoveries or snap.i2c1_recoveries or snap.fifo_overflows or snap.brownout_resets:
+            sensors_txt += (
+                f" | I2C err:{snap.i2c0_errors}/{snap.i2c1_errors}"
+                f" rec:{snap.i2c0_recoveries}/{snap.i2c1_recoveries}"
+                f" ovf:{snap.fifo_overflows} brn:{snap.brownout_resets}"
+            )
         chg_txt = "Charging" if snap.is_charging else "Discharging"
+        ina_txt = ""
+        if snap.ina219_ok is not None:
+            ina_txt = " | INA219: OK" if snap.ina219_ok else " | INA219: FAULT"
         power_txt = (
             f"{snap.battery_voltage_v:.2f} V | {snap.battery_current_ma:.0f} mA | "
-            f"SoC: {snap.battery_percent}% ({chg_txt})"
+            f"SoC: {snap.battery_percent}% ({chg_txt}){ina_txt}"
         )
         pipe_txt = (
             f"IR Buffer: {snap.ir_buffer_len}/{snap.ir_buffer_capacity} ({buf_pct}%) | "
@@ -2808,6 +2839,8 @@ class SettingsCoordinator(QObject):
             "diag.sensors": sensors_txt,
             "diag.power": power_txt,
             "diag.pipeline": pipe_txt,
+            "diag.endurance_status": endurance_status,
+            "diag.endurance_last_run": endurance_last_run,
         }
 
 

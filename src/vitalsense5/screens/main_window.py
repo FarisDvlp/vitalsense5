@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import datetime
 import logging
 import math
+from pathlib import Path
 import subprocess
 import sys
 import time
@@ -27,6 +28,11 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from vitalsense5.backend.endurance_logger import (
+    EnduranceSessionLogger,
+    format_summary_brief,
+    load_latest_endurance_summary,
+)
 from vitalsense5.contracts.models import verify_pin
 
 from vitalsense5.contracts import (
@@ -37,6 +43,7 @@ from vitalsense5.contracts import (
     DeviceStatus,
     DiagnosticsPort,
     DiagnosticsSnapshot,
+    HardwareCommandPort,
     PatientRecord,
     PatientStorePort,
     SessionCommandPort,
@@ -143,12 +150,24 @@ class MainWindow(QMainWindow):
         self._dimmer_percent: int = 100
         self._cursor_hidden: bool = False
 
-        # Critical low-battery auto-shutdown state (4.1.1)
+        # Critical low-battery auto-shutdown state (configurable SoC% sustained 30s + 15s countdown; hard floor 6.2V)
+        self._low_batt_warn_pct: float = 20.0
+        self._critical_batt_pct: float = 10.0
+        self._critical_batt_sustain_s: float = 30.0
+        self._critical_batt_sustain_since: float | None = None
         self._low_batt_warn_last_ts: float = 0.0
         self._critical_batt_deadline: float | None = None
         self._critical_batt_countdown_s: float = 15.0
         self._critical_batt_last_announced_s: int | None = None
         self._critical_batt_shutdown_triggered: bool = False
+        self._critical_batt_trigger_reason: str = "safety_shutdown_10pct"
+
+        # Overnight idle endurance & integrity logger state
+        self._endurance_logger: EnduranceSessionLogger | None = None
+        self._endurance_base_dir: Path | None = None
+        self._last_endurance_summary_text: str = format_summary_brief(
+            load_latest_endurance_summary()
+        )
 
         # Central host + 1280x720 stage
         self._central_host = QWidget(self)
@@ -1096,13 +1115,116 @@ class MainWindow(QMainWindow):
         self._on_poll_tick()
         self.refresh_diagnostics_now()
 
+    def is_endurance_running(self) -> bool:
+        return self._endurance_logger is not None and self._endurance_logger.is_active
+
+    def set_battery_safety_thresholds(
+        self,
+        *,
+        low_warn_pct: int | float | None = None,
+        critical_shutdown_pct: int | float | None = None,
+    ) -> None:
+        if low_warn_pct is not None:
+            self._low_batt_warn_pct = max(5.0, min(50.0, float(low_warn_pct)))
+        if critical_shutdown_pct is not None:
+            self._critical_batt_pct = max(1.0, min(50.0, float(critical_shutdown_pct)))
+
+    def _collect_endurance_config_metadata(self) -> dict[str, Any]:
+        meta: dict[str, Any] = {
+            "kiosk": self._kiosk,
+            "critical_shutdown_pct": int(round(self._critical_batt_pct)),
+            "critical_sustain_s": self._critical_batt_sustain_s,
+            "critical_countdown_s": self._critical_batt_countdown_s,
+        }
+        for key in (
+            "device_id",
+            "display.brightness_pct",
+            "sensor.mode",
+            "source.adapter_mode",
+            "source.serial_port",
+            "source.baudrate",
+            "hw.led_red_pa",
+            "hw.led_ir_pa",
+            "pipeline.inference_interval_s",
+            "pipeline.bp_algorithm",
+        ):
+            try:
+                meta[key] = self._settings_store.get_value(key)
+            except Exception:
+                pass
+        return meta
+
+    def start_endurance_test(
+        self,
+        *,
+        base_dir: Path | None = None,
+        show_toast: bool = True,
+    ) -> Path:
+        if self._endurance_logger is not None and self._endurance_logger.is_active:
+            assert self._endurance_logger.session_dir is not None
+            return self._endurance_logger.session_dir
+        target_base = base_dir if base_dir is not None else self._endurance_base_dir
+        ping_fn = (
+            self._vital_port.request_status
+            if isinstance(self._vital_port, HardwareCommandPort)
+            else None
+        )
+        endurance = EnduranceSessionLogger(
+            base_dir=target_base,
+            critical_shutdown_pct=int(round(self._critical_batt_pct)),
+            config_metadata=self._collect_endurance_config_metadata(),
+            ping_fn=ping_fn,
+        )
+        session_dir = endurance.start()
+        self._endurance_logger = endurance
+        if show_toast:
+            self._show_toast(
+                f"Endurance test armed ({session_dir.name})",
+                level="success",
+                duration_ms=3500,
+            )
+        self.refresh_diagnostics_now()
+        return session_dir
+
+    def stop_endurance_test(
+        self,
+        *,
+        reason: str = "manual_stop",
+        show_toast: bool = True,
+    ) -> dict[str, Any] | None:
+        endurance = self._endurance_logger
+        if endurance is None:
+            return None
+        self._endurance_logger = None
+        summary = endurance.finalize(reason=reason)
+        if summary:
+            self._last_endurance_summary_text = format_summary_brief(summary)
+        if show_toast:
+            verdict = summary.get("verdict", "--") if summary else "--"
+            hrs = float(summary.get("power", {}).get("discharge_hours", 0.0) or 0.0) if summary else 0.0
+            self._show_toast(
+                f"Endurance stopped: {verdict} ({hrs:.2f}h) — report saved",
+                level="info",
+                duration_ms=4000,
+            )
+        self.refresh_diagnostics_now()
+        return summary
+
+    def toggle_endurance_test(self) -> None:
+        if self.is_endurance_running():
+            self.stop_endurance_test(reason="manual_stop", show_toast=True)
+        else:
+            self.start_endurance_test(show_toast=True)
+
     def refresh_diagnostics_now(self) -> None:
         on_diag_tab = (
             self.screen_stack.currentWidget() is self.settings_screen
             and self.settings_screen.selected_category == "dev.diagnostics"
         )
         hud_visible = self.main_screen.lbl_debug_hud.isVisible()
-        if not on_diag_tab and not hud_visible:
+        endurance = self._endurance_logger
+        endurance_active = endurance is not None and endurance.is_active
+        if not on_diag_tab and not hud_visible and not endurance_active:
             return
 
         if isinstance(self._vital_port, DiagnosticsPort):
@@ -1113,11 +1235,35 @@ class MainWindow(QMainWindow):
         else:
             snap = DiagnosticsSnapshot()
 
+        if endurance_active and endurance is not None:
+            interval_stats: dict[str, Any] | None = None
+            if hasattr(self._vital_port, "pop_interval_metrics"):
+                try:
+                    interval_stats = self._vital_port.pop_interval_metrics()  # type: ignore[attr-defined]
+                except Exception:
+                    interval_stats = None
+            try:
+                endurance.record_tick(
+                    self._last_status,
+                    snap,
+                    interval_stats=interval_stats,
+                    ui_fps=self._ui_fps,
+                )
+            except Exception as exc:
+                logger.warning("Endurance logger tick failed: %s", exc)
+
         if on_diag_tab:
-            formatted = SettingsCoordinator.format_diagnostics(snap, self._ui_fps)
+            end_status = endurance.live_status_text() if (endurance_active and endurance is not None) else "Idle"
+            formatted = SettingsCoordinator.format_diagnostics(
+                snap,
+                self._ui_fps,
+                endurance_status=end_status,
+                endurance_last_run=self._last_endurance_summary_text,
+            )
             self.settings_screen.update_readonly_values(formatted)
         if hud_visible:
-            self.main_screen.update_debug_hud(snap)
+            hud_end_txt = endurance.live_hud_text() if (endurance_active and endurance is not None) else None
+            self.main_screen.update_debug_hud(snap, endurance_text=hud_end_txt)
 
     # ------------------------------------------------------------------
     # Patient & Recording Handlers
@@ -1345,7 +1491,7 @@ class MainWindow(QMainWindow):
         self._toast_timer.start(duration_ms)
 
     def _handle_battery_safety(self, status: DeviceStatus, now: float) -> None:
-        """Monitor 2S2P Li-ion pack telemetry for <=10% warning & <=5%/<=6.2V auto-shutdown."""
+        """Monitor 2S2P pack telemetry for low-battery warning & sustained critical auto-shutdown."""
         if self._critical_batt_shutdown_triggered:
             return
 
@@ -1361,17 +1507,74 @@ class MainWindow(QMainWindow):
             return
 
         if status.is_charging:
+            self._critical_batt_sustain_since = None
             if self._critical_batt_deadline is not None:
                 self._critical_batt_deadline = None
                 self._critical_batt_last_announced_s = None
+                if self._endurance_logger is not None:
+                    self._endurance_logger.log_event(
+                        "shutdown_cancelled_charging",
+                        {"battery_v": round(batt_v, 3), "soc_pct": int(round(batt_pct))},
+                    )
                 self._show_toast("Charger connected — shutdown cancelled", level="success")
             return
 
-        is_critical = (batt_pct <= 5.0) or (0.5 < batt_v <= 6.2)
-        if is_critical:
+        hard_floor = 0.5 < batt_v <= 6.2
+        soc_critical = batt_pct <= self._critical_batt_pct
+
+        if hard_floor:
+            # Hard Li-Ion voltage floor bypasses the 30s SoC sustain window
+            self._critical_batt_sustain_since = None
             if self._critical_batt_deadline is None:
+                self._critical_batt_trigger_reason = "voltage_floor_shutdown"
                 self._critical_batt_deadline = now + self._critical_batt_countdown_s
                 self._critical_batt_last_announced_s = None
+                if self._endurance_logger is not None:
+                    self._endurance_logger.log_event(
+                        "critical_shutdown_triggered",
+                        {
+                            "reason": self._critical_batt_trigger_reason,
+                            "battery_v": round(batt_v, 3),
+                            "soc_pct": int(round(batt_pct)),
+                        },
+                    )
+        elif soc_critical:
+            if self._critical_batt_deadline is None:
+                if self._critical_batt_sustain_since is None:
+                    self._critical_batt_sustain_since = now
+                    if self._endurance_logger is not None:
+                        self._endurance_logger.log_event(
+                            "low_battery_sustain_started",
+                            {
+                                "threshold_pct": self._critical_batt_pct,
+                                "sustain_s": self._critical_batt_sustain_s,
+                                "battery_v": round(batt_v, 3),
+                                "soc_pct": int(round(batt_pct)),
+                            },
+                        )
+                elif (now - self._critical_batt_sustain_since) >= self._critical_batt_sustain_s:
+                    self._critical_batt_trigger_reason = (
+                        f"safety_shutdown_{int(round(self._critical_batt_pct))}pct"
+                    )
+                    self._critical_batt_deadline = now + self._critical_batt_countdown_s
+                    self._critical_batt_last_announced_s = None
+                    if self._endurance_logger is not None:
+                        self._endurance_logger.log_event(
+                            "critical_shutdown_triggered",
+                            {
+                                "reason": self._critical_batt_trigger_reason,
+                                "battery_v": round(batt_v, 3),
+                                "soc_pct": int(round(batt_pct)),
+                            },
+                        )
+        else:
+            # Recovered above both critical thresholds
+            self._critical_batt_sustain_since = None
+            if self._critical_batt_deadline is not None:
+                self._critical_batt_deadline = None
+                self._critical_batt_last_announced_s = None
+
+        if self._critical_batt_deadline is not None:
             remaining = max(0, int(math.ceil(self._critical_batt_deadline - now)))
             if remaining != self._critical_batt_last_announced_s:
                 self._critical_batt_last_announced_s = remaining
@@ -1384,13 +1587,13 @@ class MainWindow(QMainWindow):
                 self._execute_critical_battery_shutdown()
             return
 
-        # Recovered above critical threshold
-        if self._critical_batt_deadline is not None:
-            self._critical_batt_deadline = None
-            self._critical_batt_last_announced_s = None
-
-        if batt_pct <= 10.0 and (now - self._low_batt_warn_last_ts) >= 30.0:
+        if batt_pct <= self._low_batt_warn_pct and (now - self._low_batt_warn_last_ts) >= 30.0:
             self._low_batt_warn_last_ts = now
+            if self._endurance_logger is not None:
+                self._endurance_logger.log_event(
+                    "low_battery_warning",
+                    {"battery_v": round(batt_v, 3), "soc_pct": int(round(batt_pct))},
+                )
             self._show_toast(
                 f"Low Battery ({int(round(batt_pct))}%) — Connect charger soon",
                 level="warning",
@@ -1399,7 +1602,7 @@ class MainWindow(QMainWindow):
 
     def _execute_critical_battery_shutdown(self) -> None:
         self._critical_batt_shutdown_triggered = True
-        logger.critical("Critical battery threshold reached; flushing recording and powering off.")
+        logger.critical("Critical battery threshold reached; flushing recording/endurance log and powering off.")
         if self._recording_active:
             active = self._safe_get_active_patient()
             try:
@@ -1410,6 +1613,14 @@ class MainWindow(QMainWindow):
             self._recording_started_at = None
             self.main_screen.set_recording_active(False, 0)
             self.settings_screen.set_recording_locked(False)
+        if self._endurance_logger is not None:
+            try:
+                self.stop_endurance_test(
+                    reason=self._critical_batt_trigger_reason,
+                    show_toast=False,
+                )
+            except Exception as exc:
+                logger.error("Failed to finalize endurance log on critical battery: %s", exc)
         try:
             self._vital_port.stop()
         except Exception as exc:
@@ -1578,6 +1789,11 @@ class MainWindow(QMainWindow):
         self._diag_timer.stop()
         self._toast_timer.stop()
         self._hide_keyboard()
+        if self._endurance_logger is not None:
+            try:
+                self.stop_endurance_test(reason="app_exit", show_toast=False)
+            except Exception as exc:
+                logger.warning("Failed to finalize endurance log on close: %s", exc)
         if self._cursor_hidden and QApplication.instance() is not None:
             QApplication.restoreOverrideCursor()
             self._cursor_hidden = False

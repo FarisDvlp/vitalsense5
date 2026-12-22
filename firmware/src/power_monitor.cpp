@@ -15,7 +15,8 @@ PowerMonitor::PowerMonitor()
     : wire_(&Wire),
       ina219_(config::INA219_I2C_ADDR),
       filter_(),
-      ina219_ok_(false) {}
+      ina219_ok_(false),
+      ina219_errors_(0) {}
 
 bool PowerMonitor::probeIna219_() const {
     if (wire_ == nullptr) {
@@ -78,12 +79,14 @@ bool PowerMonitor::begin(TwoWire* wire) {
 bool PowerMonitor::pollSample() {
     if (!probeIna219_()) {
         ina219_ok_ = false;
+        ++ina219_errors_;
         return false;
     }
 
     // Re-initialize calibration if INA219 was hot-reconnected
     if (!ina219_ok_) {
         if (!ina219_.begin(wire_) || !configureIna219_16V_320mV_()) {
+            ++ina219_errors_;
             return false;
         }
         ina219_ok_ = true;
@@ -92,22 +95,26 @@ bool PowerMonitor::pollSample() {
     const float bus_v      = ina219_.getBusVoltage_V();
     if (!ina219_.success()) {
         ina219_ok_ = false;
+        ++ina219_errors_;
         return false;
     }
     const float shunt_mv   = ina219_.getShuntVoltage_mV();
     if (!ina219_.success()) {
         ina219_ok_ = false;
+        ++ina219_errors_;
         return false;
     }
     const float current_ma = ina219_.getCurrent_mA();
     if (!ina219_.success()) {
         ina219_ok_ = false;
+        ++ina219_errors_;
         return false;
     }
 
     // Load/pack voltage = bus voltage + shunt drop
     const float pack_v = bus_v + (shunt_mv / 1000.0f);
     if (!isfinite(pack_v) || pack_v < 0.0f || pack_v > 16.0f) {
+        ++ina219_errors_;
         return false;
     }
 

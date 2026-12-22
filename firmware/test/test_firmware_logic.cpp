@@ -274,15 +274,25 @@ static void test_ndjson_sample_and_telemetry_formatting() {
     telem.battery_percent = 89;
     telem.is_charging = false;
     telem.queue_drops = 0;
+    telem.ina219_ok = true;
+    telem.i2c0_errors = 0;
+    telem.i2c1_errors = 1;
+    telem.i2c0_recoveries = 0;
+    telem.i2c1_recoveries = 0;
+    telem.fifo_overflows = 2;
+    telem.brownout_resets = 0;
+    telem.free_heap_bytes = 245760;
 
-    char t_buf[192];
+    char t_buf[256];
     const int t_len = formatTelemetryNdjson(t_buf, sizeof(t_buf), telem);
     assert(t_len > 0);
     assert(t_buf[t_len - 1] == '\n');
 
     const char* expected_t =
         "{\"type\":\"t\",\"up\":342,\"src\":\"clip\",\"clip\":1,\"ob\":1,\"f\":1,"
-        "\"v\":8.18,\"i\":412.5,\"soc\":89,\"chg\":0,\"drp\":0}\n";
+        "\"v\":8.18,\"i\":412.5,\"soc\":89,\"chg\":0,\"drp\":0,"
+        "\"ina\":1,\"i2c0e\":0,\"i2c1e\":1,\"i2c0r\":0,\"i2c1r\":0,"
+        "\"ovf\":2,\"brn\":0,\"heap\":245760}\n";
     assert(strcmp(t_buf, expected_t) == 0);
 }
 
