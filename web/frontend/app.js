@@ -1,15 +1,24 @@
-/* VitalSense5 Web Dashboard SPA Controller */
+/* VitalSense 5 Clinical Web Dashboard SPA Controller */
 
 (function (global) {
   "use strict";
 
-  const WEEKDAYS_ID = ["Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"];
+  const SIDEBAR_PREF_KEY = "vs5_sidebar_collapsed_v2";
+  const VIEW_TITLES = {
+    monitor: "Live Monitor",
+    patients: "Patients",
+    history: "History",
+    devices: "Devices",
+    settings: "Settings",
+  };
 
   const state = {
     user: null,
+    activeView: "monitor",
     devices: [],
     selectedDeviceId: "",
     patients: [],
+    patientSearch: "",
     activePatientId: "",
     latestVitals: {},
     latestStatus: null,
@@ -19,7 +28,6 @@
     recordingFrozenMs: null,
     historyRows: [],
     socket: null,
-    clockTimer: null,
     recTimer: null,
     toastTimer: null,
     renderer: null,
@@ -29,13 +37,16 @@
     return document.getElementById(id);
   }
 
-  function formatIdClock(date) {
-    const dd = String(date.getDate()).padStart(2, "0");
-    const mm = String(date.getMonth() + 1).padStart(2, "0");
-    const day = WEEKDAYS_ID[date.getDay()];
-    const hh = String(date.getHours()).padStart(2, "0");
-    const min = String(date.getMinutes()).padStart(2, "0");
-    return `${dd}/${mm} ${day} ${hh}:${min}`;
+  function isMobileViewport() {
+    return global.innerWidth < 1024;
+  }
+
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
   }
 
   function formatMsTimer(totalMs) {
@@ -58,6 +69,25 @@
     return `${hrs}:${min}:${sec}`;
   }
 
+  function formatDisplayTimestamp(isoStr) {
+    if (!isoStr) return "--";
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return String(isoStr);
+    return d.toLocaleString("id-ID", {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  }
+
+  function formatNum(val, decimals = 0) {
+    if (val === null || val === undefined || !Number.isFinite(Number(val))) return "--";
+    return decimals > 0 ? Number(val).toFixed(decimals) : String(Math.round(Number(val)));
+  }
+
   function showToast(msg, level = "info", durationMs = 2800) {
     const el = $("toast_banner");
     el.textContent = msg;
@@ -69,18 +99,110 @@
     }, durationMs);
   }
 
-  function openModal(modalId) {
-    $("modal_scrim").classList.remove("hidden");
-    ["save_measurement_modal", "patient_modal", "history_modal", "settings_modal"].forEach((id) => {
-      $(id).classList.toggle("hidden", id !== modalId);
-    });
+  // ---------------- Sidebar & Profile Menu ----------------
+
+  function getUserInitials(user) {
+    const src = (user && (user.full_name || user.username)) || "OP";
+    const parts = String(src).trim().split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+    return String(parts[0]).slice(0, 2).toUpperCase();
   }
 
-  function closeModals() {
-    $("modal_scrim").classList.add("hidden");
-    ["save_measurement_modal", "patient_modal", "history_modal", "settings_modal"].forEach((id) => {
-      $(id).classList.add("hidden");
+  function applyStoredSidebarPref() {
+    if (isMobileViewport()) {
+      $("dashboard_screen").classList.remove("is-collapsed");
+      return;
+    }
+    try {
+      const collapsed = sessionStorage.getItem(SIDEBAR_PREF_KEY) === "1";
+      $("dashboard_screen").classList.toggle("is-collapsed", collapsed);
+    } catch (_e) {
+      $("dashboard_screen").classList.remove("is-collapsed");
+    }
+  }
+
+  function closeMobileDrawer() {
+    $("dashboard_screen").classList.remove("is-drawer-open");
+    $("sidebar_scrim").classList.add("hidden");
+  }
+
+  function toggleSidebar() {
+    const shell = $("dashboard_screen");
+    if (isMobileViewport()) {
+      const willOpen = !shell.classList.contains("is-drawer-open");
+      shell.classList.toggle("is-drawer-open", willOpen);
+      $("sidebar_scrim").classList.toggle("hidden", !willOpen);
+      return;
+    }
+
+    const willCollapse = !shell.classList.contains("is-collapsed");
+    shell.classList.toggle("is-collapsed", willCollapse);
+    try {
+      sessionStorage.setItem(SIDEBAR_PREF_KEY, willCollapse ? "1" : "0");
+    } catch (_e) {
+      // ignore
+    }
+    if (state.activeView === "monitor" && state.renderer) {
+      global.requestAnimationFrame(() => state.renderer.resize());
+    }
+  }
+
+  function toggleProfileDropdown(forceOpen) {
+    const menu = $("profile_dropdown");
+    const btn = $("btn_profile_menu");
+    const open = typeof forceOpen === "boolean" ? forceOpen : menu.classList.contains("hidden");
+    menu.classList.toggle("hidden", !open);
+    btn.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+
+  // ---------------- Navigation ----------------
+
+  function switchView(viewName) {
+    const target = VIEW_TITLES[viewName] ? viewName : "monitor";
+    state.activeView = target;
+    $("lbl_page_title").textContent = VIEW_TITLES[target];
+
+    Object.keys(VIEW_TITLES).forEach((name) => {
+      const sec = $("view_" + name);
+      if (sec) sec.classList.toggle("hidden", name !== target);
     });
+
+    document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.view === target);
+    });
+
+    const contentEl = document.querySelector(".workspace-content");
+    if (contentEl) {
+      contentEl.classList.toggle("is-monitor-view", target === "monitor");
+    }
+
+    closeMobileDrawer();
+    toggleProfileDropdown(false);
+
+    if (target === "monitor" && state.renderer) {
+      global.requestAnimationFrame(() => state.renderer.resize());
+    } else if (target === "patients") {
+      refreshPatients();
+    } else if (target === "history") {
+      loadHistoryView();
+    } else if (target === "devices") {
+      refreshDevices();
+    } else if (target === "settings") {
+      openSettingsView();
+    }
+  }
+
+  // ---------------- Modal Controls ----------------
+
+  function openSaveModal() {
+    $("modal_scrim").classList.remove("hidden");
+    $("save_measurement_modal").classList.remove("hidden");
+    $("input_measurement_notes").focus();
+  }
+
+  function closeSaveModal() {
+    $("modal_scrim").classList.add("hidden");
+    $("save_measurement_modal").classList.add("hidden");
   }
 
   // ---------------- Screen Switching & Boot ----------------
@@ -91,7 +213,13 @@
       state.socket = null;
     }
     if (state.renderer) state.renderer.stop();
-    closeModals();
+    stopRecordingTimer();
+    state.recordingActive = false;
+    state.recordingSessionId = null;
+    state.recordingFrozenMs = null;
+    closeSaveModal();
+    closeMobileDrawer();
+    toggleProfileDropdown(false);
     $("dashboard_screen").classList.add("hidden");
     $("login_screen").classList.remove("hidden");
     $("login_password").value = "";
@@ -100,6 +228,17 @@
 
   async function enterDashboard(user) {
     state.user = user;
+    const roleLabel = user && user.role ? user.role.toUpperCase() : "OPERATOR";
+    $("lbl_user_role").textContent = roleLabel;
+    $("lbl_user_initials").textContent = getUserInitials(user);
+    $("menu_user_name").textContent = user ? user.full_name : "--";
+    $("menu_user_meta").textContent = user ? `@${user.username} · ${roleLabel}` : "--";
+
+    const isAdmin = Boolean(user && user.role === "admin");
+    $("tab_btn_users").classList.toggle("hidden", !isAdmin);
+    $("tab_btn_weblab").classList.toggle("hidden", !isAdmin);
+
+    applyStoredSidebarPref();
     $("login_screen").classList.add("hidden");
     $("dashboard_screen").classList.remove("hidden");
 
@@ -109,16 +248,8 @@
     state.renderer.resize();
     state.renderer.start();
 
-    updateClock();
-    if (!state.clockTimer) {
-      state.clockTimer = global.setInterval(updateClock, 1000);
-    }
-
+    switchView("monitor");
     await Promise.all([refreshDevices(), refreshPatients()]);
-  }
-
-  function updateClock() {
-    $("lbl_datetime").textContent = formatIdClock(new Date());
   }
 
   // ---------------- Devices & Live WebSocket ----------------
@@ -128,6 +259,7 @@
       const devices = await global.VS5Api.listDevices();
       state.devices = Array.isArray(devices) ? devices : [];
       renderDeviceSelector();
+      renderDevicesTable();
     } catch (_err) {
       // handled gracefully
     }
@@ -152,8 +284,7 @@
     state.devices.forEach((d) => {
       const opt = document.createElement("option");
       opt.value = d.device_id;
-      const stateTxt = d.is_online ? "ONLINE" : "OFFLINE";
-      opt.textContent = `${d.device_id} (${d.device_type}) - ${stateTxt}`;
+      opt.textContent = d.device_id;
       sel.appendChild(opt);
     });
 
@@ -170,28 +301,94 @@
     connectSelectedDeviceSocket();
   }
 
+  function renderDevicesTable() {
+    const countEl = $("lbl_devices_count");
+    const tbody = $("devices_table_body");
+    countEl.textContent = `${state.devices.length} ${state.devices.length === 1 ? "device" : "devices"}`;
+    tbody.innerHTML = "";
+
+    if (state.devices.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="7" class="cell-empty">No devices registered yet.</td></tr>';
+      return;
+    }
+
+    state.devices.forEach((d) => {
+      const isSelected = d.device_id === state.selectedDeviceId;
+      const live = isSelected && state.latestStatus ? state.latestStatus : null;
+      const isOnline = live ? Boolean(live.is_online !== false) : Boolean(d.is_online);
+      const uartOk = live ? Boolean(live.uart_connected) : Boolean(d.uart_connected);
+      const espOk = live ? Boolean(live.esp32_connected) : Boolean(d.esp32_connected);
+      const batt = live && Number.isFinite(live.battery_pct)
+        ? live.battery_pct
+        : (Number.isFinite(d.battery_pct) ? d.battery_pct : null);
+      const lastSeen = d.last_seen_at || d.updated_at || "";
+
+      const tr = document.createElement("tr");
+      tr.innerHTML = `
+        <td class="num">${escapeHtml(d.device_id)}${d.label ? ` <span class="field-hint">(${escapeHtml(d.label)})</span>` : ""}</td>
+        <td class="num">${escapeHtml(d.device_type)}</td>
+        <td>
+          <span class="badge ${isOnline ? "badge--success" : "badge--neutral"}">
+            <span class="badge-dot" aria-hidden="true"></span>
+            ${isOnline ? "Online" : "Offline"}
+          </span>
+        </td>
+        <td class="num">UART: ${uartOk ? "OK" : "Off"} · ESP32: ${espOk ? "OK" : "Off"}</td>
+        <td class="num">${batt !== null ? `${batt}%` : "--%"}</td>
+        <td class="num">${escapeHtml(formatDisplayTimestamp(lastSeen))}</td>
+        <td>
+          <button type="button" class="btn btn--secondary btn--sm">
+            ${isSelected ? "Active" : "Monitor"}
+          </button>
+        </td>
+      `;
+      const btn = tr.querySelector("button");
+      btn.addEventListener("click", () => {
+        state.selectedDeviceId = d.device_id;
+        $("device_selector").value = d.device_id;
+        updateDeviceOfflineUI(Boolean(d.is_online), d);
+        connectSelectedDeviceSocket();
+        switchView("monitor");
+      });
+      tbody.appendChild(tr);
+    });
+  }
+
   function connectSelectedDeviceSocket() {
     if (state.socket) {
       state.socket.close();
       state.socket = null;
     }
     if (state.renderer) state.renderer.clear();
+    state.latestStatus = null;
     resetVitalsDisplay();
 
     if (!state.selectedDeviceId) return;
 
     state.socket = new global.VS5DashboardSocket(state.selectedDeviceId, {
       onStateChange: (wsState) => {
-        const badge = $("cloud_indicator");
-        const txt = $("lbl_cloud_status");
+        const cloudEl = $("cloud_indicator");
+        const cloudTxt = $("lbl_cloud_status");
+        const sysDot = $("sidebar_sys_dot");
+        const sysTxt = $("lbl_sidebar_sys_status");
         if (wsState === "open") {
-          badge.classList.remove("offline");
-          badge.classList.add("online");
-          txt.textContent = "Online";
+          cloudEl.className = "cloud-icon-btn online";
+          cloudEl.title = "Server WebSocket: Connected";
+          cloudTxt.textContent = "Online";
+          sysDot.className = "sidebar-sys-dot online";
+          sysTxt.textContent = "Systems operational";
+        } else if (wsState === "connecting") {
+          cloudEl.className = "cloud-icon-btn connecting";
+          cloudEl.title = "Server WebSocket: Connecting";
+          cloudTxt.textContent = "Connecting";
+          sysDot.className = "sidebar-sys-dot connecting";
+          sysTxt.textContent = "Connecting...";
         } else {
-          badge.classList.remove("online");
-          badge.classList.add("offline");
-          txt.textContent = wsState === "connecting" ? "Connecting..." : "Offline";
+          cloudEl.className = "cloud-icon-btn offline";
+          cloudEl.title = "Server WebSocket: Offline";
+          cloudTxt.textContent = "Offline";
+          sysDot.className = "sidebar-sys-dot neutral";
+          sysTxt.textContent = "Disconnected";
         }
       },
       onMessage: handleWebSocketMessage,
@@ -202,8 +399,10 @@
   function handleWebSocketMessage(msg) {
     if (!msg) return;
     if (msg.type === "device_offline") {
+      state.latestStatus = { is_online: false };
       updateDeviceOfflineUI(false, null);
       resetVitalsDisplay();
+      if (state.activeView === "devices") renderDevicesTable();
       return;
     }
     if (msg.type === "dashboard_update") {
@@ -216,52 +415,79 @@
       if (Array.isArray(msg.waveform) && msg.waveform.length > 0 && state.renderer) {
         state.renderer.appendSamples(msg.waveform);
       }
+      if (state.activeView === "devices") renderDevicesTable();
     }
   }
 
   function updateDeviceOfflineUI(isOnline, statusObj) {
-    const pill = $("lbl_device_badge");
+    const devBadge = $("lbl_device_badge");
+    const devBadgeText = $("lbl_device_badge_text");
+    const acqBadge = $("lbl_acq_status");
+    const acqText = $("lbl_acq_status_text");
     const overlay = $("ppg_offline_overlay");
-    const hwEl = $("lbl_hw_status");
+    const uartBadge = $("lbl_uart_badge");
     const battEl = $("lbl_battery_pct");
+    const srcEl = $("lbl_source_status");
+    const fingerEl = $("lbl_finger_status");
 
     if (isOnline) {
-      pill.textContent = "ONLINE";
-      pill.className = "device-status-pill online";
+      devBadge.className = "device-inline-status online";
+      devBadgeText.textContent = "Online";
+      acqBadge.className = "badge badge--success";
+      acqText.textContent = "Acquiring live";
       overlay.classList.add("hidden");
     } else {
-      pill.textContent = "OFFLINE";
-      pill.className = "device-status-pill offline";
+      devBadge.className = "device-inline-status offline";
+      devBadgeText.textContent = "Offline";
+      acqBadge.className = "badge badge--neutral";
+      acqText.textContent = "Device offline";
       overlay.classList.remove("hidden");
     }
 
     if (!statusObj || !isOnline) {
-      hwEl.textContent = "Disconnected:  UART\nDisconnected: ESP32";
-      hwEl.classList.add("disconnected");
+      uartBadge.textContent = "UART: Off";
+      uartBadge.className = "device-inline-uart";
       battEl.textContent = statusObj && Number.isFinite(statusObj.battery_pct)
         ? `${statusObj.battery_pct}%`
         : "--%";
-      $("lbl_source_status").textContent = "Source: --";
-      $("lbl_finger_status").textContent = "Finger: --";
+      srcEl.textContent = "Source: --";
+      srcEl.className = "badge badge--neutral";
+      fingerEl.textContent = "Finger: --";
+      fingerEl.className = "badge badge--neutral";
       return;
     }
 
-    const uartLine = statusObj.uart_connected ? "Connected:  UART" : "Disconnected:  UART";
-    const espLine = statusObj.esp32_connected ? "Connected: ESP32" : "Disconnected: ESP32";
-    hwEl.textContent = `${uartLine}\n${espLine}`;
-    hwEl.classList.toggle("disconnected", !statusObj.esp32_connected);
+    if (statusObj.uart_connected) {
+      uartBadge.textContent = "UART: OK";
+      uartBadge.className = "device-inline-uart ok";
+    } else if (statusObj.esp32_connected) {
+      uartBadge.textContent = "UART: Off";
+      uartBadge.className = "device-inline-uart warn";
+    } else {
+      uartBadge.textContent = "UART: Off";
+      uartBadge.className = "device-inline-uart err";
+    }
 
     battEl.textContent = Number.isFinite(statusObj.battery_pct) ? `${statusObj.battery_pct}%` : "--%";
 
     const src = (statusObj.sensor_source || "").toLowerCase();
-    const srcLabel = src === "clip" ? "Finger Clip" : src === "onboard" ? "On-Board" : (statusObj.sensor_source || "--");
-    $("lbl_source_status").textContent = `Source: ${srcLabel}`;
-    if (statusObj.finger_detected === false) {
-      $("lbl_finger_status").textContent = "Finger: Off";
-    } else if (statusObj.finger_detected === true) {
-      $("lbl_finger_status").textContent = "Finger: On";
+    const srcLabel = src === "clip"
+      ? "Clip"
+      : src === "onboard"
+        ? "On-Board"
+        : (statusObj.sensor_source || "--");
+    srcEl.textContent = `Source: ${srcLabel}`;
+    srcEl.className = srcLabel !== "--" ? "badge badge--brand" : "badge badge--neutral";
+
+    if (statusObj.finger_detected === true) {
+      fingerEl.textContent = "Finger: Detected";
+      fingerEl.className = "badge badge--success";
+    } else if (statusObj.finger_detected === false) {
+      fingerEl.textContent = "Finger: Not Detected";
+      fingerEl.className = "badge badge--neutral";
     } else {
-      $("lbl_finger_status").textContent = "Finger: --";
+      fingerEl.textContent = "Finger: --";
+      fingerEl.className = "badge badge--neutral";
     }
   }
 
@@ -272,11 +498,6 @@
         $(id).textContent = "--";
       }
     );
-  }
-
-  function formatNum(val, decimals = 0) {
-    if (val === null || val === undefined || !Number.isFinite(Number(val))) return "--";
-    return decimals > 0 ? Number(val).toFixed(decimals) : String(Math.round(Number(val)));
   }
 
   function updateVitalsDisplay(vitals) {
@@ -312,32 +533,52 @@
         state.activePatientId = state.patients[0].id;
       }
       syncActivePatientUI();
-      renderPatientModalList();
+      renderPatientList();
     } catch (_err) {
       // handled
     }
   }
 
-  function renderPatientModalList() {
+  function renderPatientList() {
     const container = $("patient_list");
+    const countEl = $("lbl_patients_count");
+    const q = state.patientSearch.trim().toLowerCase();
+
+    const filtered = state.patients.filter((p) => {
+      if (!q) return true;
+      return (
+        String(p.name || "").toLowerCase().includes(q) ||
+        String(p.gender || "").toLowerCase().includes(q) ||
+        String(p.age || "").includes(q)
+      );
+    });
+
+    countEl.textContent = `${filtered.length} ${filtered.length === 1 ? "patient" : "patients"}`;
     container.innerHTML = "";
-    if (state.patients.length === 0) {
-      container.innerHTML = '<div class="patient-item__meta">No patients stored yet.</div>';
+
+    if (filtered.length === 0) {
+      container.innerHTML = `<div class="empty-state">${q ? "No matching patients found." : "No patients stored yet. Add one using the form."}</div>`;
       return;
     }
 
-    state.patients.forEach((p) => {
+    filtered.forEach((p) => {
+      const isSelected = p.id === state.activePatientId;
       const row = document.createElement("div");
-      row.className = "patient-item" + (p.id === state.activePatientId ? " selected" : "");
+      row.className = "patient-row" + (isSelected ? " selected" : "");
       row.innerHTML = `
-        <div>
-          <div class="patient-item__name">${escapeHtml(p.name)}</div>
-          <div class="patient-item__meta">${escapeHtml(p.gender)} · ${p.age} yr · ${p.height_cm} cm · ${p.weight_kg} kg</div>
+        <div class="patient-row__main">
+          <div class="patient-row__name-wrap">
+            <span class="patient-row__name">${escapeHtml(p.name)}</span>
+            ${isSelected ? '<span class="badge badge--brand">Active</span>' : ""}
+          </div>
+          <div class="patient-row__meta">${escapeHtml(p.gender)} · ${p.age} yr · ${p.height_cm} cm · ${p.weight_kg} kg</div>
         </div>
-        <button type="button" class="action-btn action-btn--sm">EDIT</button>
+        <div class="patient-row__actions">
+          <button type="button" class="btn btn--secondary btn--sm" data-action="edit">Edit</button>
+        </div>
       `;
       row.addEventListener("click", (evt) => {
-        if (evt.target.tagName === "BUTTON") {
+        if (evt.target.closest('button[data-action="edit"]')) {
           populatePatientForm(p);
           return;
         }
@@ -347,7 +588,7 @@
         }
         state.activePatientId = p.id;
         syncActivePatientUI();
-        renderPatientModalList();
+        renderPatientList();
         showToast(`Active patient: ${p.name}`, "info");
       });
       container.appendChild(row);
@@ -377,30 +618,32 @@
     $("pat_form_error").textContent = "";
   }
 
-  // ---------------- Recording & Save Notes Flow ----------------
+  // ---------------- Recording & Complete Recording Modal ----------------
 
-  function setRecordingFooterUI(active) {
+  function setRecordingUI(active) {
     state.recordingActive = active;
     const btnRecord = $("btn_record");
     const btnCancel = $("btn_cancel");
-    const btnHistory = $("btn_history");
+    const badge = $("lbl_rec_badge");
+    const badgeText = $("lbl_rec_badge_text");
     const timerEl = $("lbl_recording_timer");
 
     if (active) {
-      btnHistory.classList.add("hidden");
+      const p = getActivePatient();
+      badge.className = "badge badge--danger";
+      badgeText.textContent = p ? `Recording: ${p.name}` : "Recording";
       btnCancel.classList.remove("hidden");
-      timerEl.classList.remove("hidden");
-      btnRecord.textContent = "RECORDING...";
-      btnRecord.classList.remove("action-btn--danger");
-      btnRecord.classList.add("action-btn--success");
+      btnRecord.textContent = "STOP & SAVE";
+      btnRecord.classList.remove("btn--destructive");
+      btnRecord.classList.add("btn--primary");
     } else {
+      badge.className = "badge badge--neutral";
+      badgeText.textContent = "Idle";
       btnCancel.classList.add("hidden");
-      btnHistory.classList.remove("hidden");
-      timerEl.classList.add("hidden");
       timerEl.textContent = "00:00:00.000";
       btnRecord.textContent = "RECORD";
-      btnRecord.classList.remove("action-btn--success");
-      btnRecord.classList.add("action-btn--danger");
+      btnRecord.classList.remove("btn--primary");
+      btnRecord.classList.add("btn--destructive");
     }
   }
 
@@ -426,17 +669,17 @@
     if (!state.recordingActive) {
       const activePatient = getActivePatient();
       if (!activePatient) {
-        showToast("No active patient selected", "warning");
+        showToast("Select an active patient before recording", "warning");
         return;
       }
       if (!state.selectedDeviceId) {
-        showToast("No device selected", "warning");
+        showToast("Select a device before recording", "warning");
         return;
       }
       try {
         const sess = await global.VS5Api.startSession(state.selectedDeviceId, activePatient.id);
         state.recordingSessionId = sess.id;
-        setRecordingFooterUI(true);
+        setRecordingUI(true);
         startRecordingTimer();
         showToast(`Recording started for ${activePatient.name}`, "info");
       } catch (err) {
@@ -445,7 +688,7 @@
       return;
     }
 
-    // Freeze timer immediately and open Notes dialog
+    // Freeze timer and open Complete Recording modal
     const frozenMs = Math.max(0, Date.now() - state.recordingStartedAtMs);
     state.recordingFrozenMs = frozenMs;
     $("lbl_recording_timer").textContent = formatMsTimer(frozenMs);
@@ -454,8 +697,20 @@
     const pName = activePatient ? activePatient.name : "Active Patient";
     $("lbl_save_summary").textContent =
       `Patient: ${pName}  |  Device: ${state.selectedDeviceId}  |  Duration: ${formatDurationHMS(frozenMs)}`;
+
+    const v = state.latestVitals || {};
+    $("modal_snap_prv").textContent = v.prv_ms != null ? `${formatNum(v.prv_ms, 0)} ms` : "--";
+    $("modal_snap_rr").textContent = v.rr_brpm != null ? `${formatNum(v.rr_brpm, 0)} brpm` : "--";
+    $("modal_snap_pi").textContent = v.pi_percent != null ? `${formatNum(v.pi_percent, 2)}%` : "--";
+    $("modal_snap_spo2").textContent = v.spo2_percent != null ? `${formatNum(v.spo2_percent, 0)}%` : "--";
+    $("modal_snap_bp").textContent =
+      v.bp_sys_mmhg != null && v.bp_dia_mmhg != null
+        ? `${formatNum(v.bp_sys_mmhg, 0)}/${formatNum(v.bp_dia_mmhg, 0)}`
+        : "--";
+    $("modal_snap_pr").textContent = v.bpm != null ? `${formatNum(v.bpm, 0)} bpm` : "--";
+
     $("input_measurement_notes").value = "";
-    openModal("save_measurement_modal");
+    openSaveModal();
   }
 
   async function onCancelRecording() {
@@ -470,12 +725,12 @@
     stopRecordingTimer();
     state.recordingSessionId = null;
     state.recordingFrozenMs = null;
-    setRecordingFooterUI(false);
+    setRecordingUI(false);
     showToast("Recording cancelled", "info");
   }
 
   async function onDiscardMeasurement() {
-    closeModals();
+    closeSaveModal();
     try {
       if (state.recordingSessionId) {
         await global.VS5Api.cancelSession(state.recordingSessionId);
@@ -486,7 +741,7 @@
     stopRecordingTimer();
     state.recordingSessionId = null;
     state.recordingFrozenMs = null;
-    setRecordingFooterUI(false);
+    setRecordingUI(false);
     showToast("Recording discarded", "info");
   }
 
@@ -494,12 +749,14 @@
     const notes = $("input_measurement_notes").value.trim();
     const sessId = state.recordingSessionId;
     if (!sessId) {
-      closeModals();
-      setRecordingFooterUI(false);
+      closeSaveModal();
+      setRecordingUI(false);
       return;
     }
     const v = state.latestVitals || {};
     const waveformSamples = state.renderer ? state.renderer.getRecentSamples(1000) : [];
+    const btn = $("btn_measurement_save");
+    btn.disabled = true;
     try {
       await global.VS5Api.saveSessionSnapshot(sessId, {
         prv_ms: v.prv_ms ?? null,
@@ -513,22 +770,25 @@
         notes,
       });
       await global.VS5Api.finishSession(sessId, notes);
-      closeModals();
+      closeSaveModal();
       stopRecordingTimer();
       state.recordingSessionId = null;
       state.recordingFrozenMs = null;
-      setRecordingFooterUI(false);
+      setRecordingUI(false);
       showToast("Measurement saved", "success");
     } catch (err) {
       showToast(err.message || "Failed to save measurement", "error");
+    } finally {
+      btn.disabled = false;
     }
   }
 
   // ---------------- History & CSV Export ----------------
 
-  async function openHistoryModal() {
+  async function loadHistoryView() {
     await Promise.all([refreshPatients(), refreshDevices()]);
     const patSel = $("hist_filter_patient");
+    const prevPat = patSel.value;
     patSel.innerHTML = '<option value="">All Patients</option>';
     state.patients.forEach((p) => {
       const opt = document.createElement("option");
@@ -536,8 +796,12 @@
       opt.textContent = p.name;
       patSel.appendChild(opt);
     });
+    if (prevPat && state.patients.some((p) => p.id === prevPat)) {
+      patSel.value = prevPat;
+    }
 
     const devSel = $("hist_filter_device");
+    const prevDev = devSel.value;
     devSel.innerHTML = '<option value="">All Devices</option>';
     state.devices.forEach((d) => {
       const opt = document.createElement("option");
@@ -545,14 +809,16 @@
       opt.textContent = `${d.device_id} (${d.device_type})`;
       devSel.appendChild(opt);
     });
+    if (prevDev && state.devices.some((d) => d.device_id === prevDev)) {
+      devSel.value = prevDev;
+    }
 
-    openModal("history_modal");
     await loadHistoryRows();
   }
 
   async function loadHistoryRows() {
     const tbody = $("history_table_body");
-    tbody.innerHTML = '<tr><td colspan="10">Loading...</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="10" class="cell-empty">Loading records...</td></tr>';
     try {
       const sessions = await global.VS5Api.listSessions({
         patient_id: $("hist_filter_patient").value,
@@ -606,7 +872,7 @@
       state.historyRows = rows;
       renderHistoryTable(rows);
     } catch (err) {
-      tbody.innerHTML = `<tr><td colspan="10">${escapeHtml(err.message)}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="10" class="cell-empty">${escapeHtml(err.message)}</td></tr>`;
     }
   }
 
@@ -614,7 +880,7 @@
     const tbody = $("history_table_body");
     tbody.innerHTML = "";
     if (!rows.length) {
-      tbody.innerHTML = '<tr><td colspan="10">No measurement records found.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="10" class="cell-empty">No measurement records found.</td></tr>';
       return;
     }
     rows.forEach((r) => {
@@ -622,15 +888,15 @@
       const bpStr =
         r.sbp_mmhg !== null && r.dbp_mmhg !== null ? `${r.sbp_mmhg}/${r.dbp_mmhg}` : "--";
       tr.innerHTML = `
-        <td>${escapeHtml(formatDisplayTimestamp(r.recorded_at))}</td>
+        <td class="num">${escapeHtml(formatDisplayTimestamp(r.recorded_at))}</td>
         <td>${escapeHtml(r.patient_name)}</td>
-        <td>${escapeHtml(r.device_id)}</td>
-        <td>${formatNum(r.prv_ms, 1)}</td>
-        <td>${formatNum(r.rr_brpm, 1)}</td>
-        <td>${formatNum(r.pi_percent, 2)}</td>
-        <td>${formatNum(r.spo2_percent, 1)}</td>
-        <td>${escapeHtml(bpStr)}</td>
-        <td>${formatNum(r.bpm, 0)}</td>
+        <td class="num">${escapeHtml(r.device_id)}</td>
+        <td class="num">${formatNum(r.prv_ms, 1)}</td>
+        <td class="num">${formatNum(r.rr_brpm, 1)}</td>
+        <td class="num">${formatNum(r.pi_percent, 2)}</td>
+        <td class="num">${formatNum(r.spo2_percent, 1)}</td>
+        <td class="num">${escapeHtml(bpStr)}</td>
+        <td class="num">${formatNum(r.bpm, 0)}</td>
         <td class="notes-cell">${escapeHtml(r.notes || "")}</td>
       `;
       tbody.appendChild(tr);
@@ -692,18 +958,22 @@
     URL.revokeObjectURL(url);
   }
 
-  // ---------------- Settings (Account, Admin Users, Web Lab) ----------------
+  // ---------------- Settings (Account, Admin Users, Web Lab Sync) ----------------
 
   function selectSettingsTab(tabName) {
     ["account", "users", "weblab"].forEach((t) => {
-      $("tab_btn_" + t).classList.toggle("active", t === tabName);
-      $("tab_panel_" + t).classList.toggle("hidden", t !== tabName);
+      const btn = $("tab_btn_" + t);
+      const panel = $("tab_panel_" + t);
+      const active = t === tabName;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+      panel.classList.toggle("hidden", !active);
     });
     if (tabName === "users") loadAdminUsers();
     if (tabName === "weblab") loadWebLabPanel();
   }
 
-  function openSettingsModal() {
+  function openSettingsView(initialTab = "account") {
     const u = state.user;
     $("acc_full_name").textContent = u ? u.full_name : "--";
     $("acc_meta").textContent = u ? `@${u.username}  ·  Role: ${u.role.toUpperCase()}` : "--";
@@ -712,42 +982,56 @@
     $("tab_btn_users").classList.toggle("hidden", !isAdmin);
     $("tab_btn_weblab").classList.toggle("hidden", !isAdmin);
 
-    selectSettingsTab("account");
-    openModal("settings_modal");
+    const nextTab = !isAdmin && initialTab !== "account" ? "account" : initialTab;
+    selectSettingsTab(nextTab);
   }
 
   async function loadAdminUsers() {
     const listEl = $("admin_users_list");
-    listEl.innerHTML = '<div class="patient-item__meta">Loading users...</div>';
+    listEl.innerHTML = '<div class="empty-state">Loading users...</div>';
     try {
       const users = await global.VS5Api.listUsers();
       listEl.innerHTML = "";
+      if (!users || users.length === 0) {
+        listEl.innerHTML = '<div class="empty-state">No users found.</div>';
+        return;
+      }
       users.forEach((u) => {
         const isSelf = state.user && u.id === state.user.id;
         const row = document.createElement("div");
-        row.className = "patient-item";
+        row.className = "user-row";
         row.innerHTML = `
           <div>
-            <div class="patient-item__name">${escapeHtml(u.full_name)}</div>
-            <div class="patient-item__meta">@${escapeHtml(u.username)} · ${u.role.toUpperCase()} · ${u.is_active ? "Active" : "Inactive"}</div>
+            <div class="patient-row__name-wrap">
+              <span class="patient-row__name">${escapeHtml(u.full_name)}</span>
+              <span class="badge ${u.is_active ? "badge--success" : "badge--neutral"}">${u.is_active ? "Active" : "Inactive"}</span>
+            </div>
+            <div class="patient-row__meta">@${escapeHtml(u.username)} · ${u.role.toUpperCase()}</div>
           </div>
           <button
             type="button"
-            class="action-btn action-btn--sm ${u.is_active ? "action-btn--danger" : "action-btn--success"}"
+            class="btn btn--sm ${u.is_active ? "btn--destructive" : "btn--secondary"}"
             ${isSelf ? "disabled" : ""}
           >${u.is_active ? "Deactivate" : "Activate"}</button>
         `;
         const btn = row.querySelector("button");
         if (btn && !isSelf) {
           btn.addEventListener("click", async () => {
-            await global.VS5Api.setUserActive(u.id, !u.is_active);
-            await loadAdminUsers();
+            btn.disabled = true;
+            try {
+              await global.VS5Api.setUserActive(u.id, !u.is_active);
+              await loadAdminUsers();
+              showToast(`Updated ${u.username}`, "success");
+            } catch (err) {
+              showToast(err.message || "Failed to update user", "error");
+              btn.disabled = false;
+            }
           });
         }
         listEl.appendChild(row);
       });
     } catch (err) {
-      listEl.innerHTML = `<div class="error-msg">${escapeHtml(err.message)}</div>`;
+      listEl.innerHTML = `<div class="field-error">${escapeHtml(err.message)}</div>`;
     }
   }
 
@@ -771,100 +1055,139 @@
     const tbody = $("weblab_logs_body");
     tbody.innerHTML = "";
     if (!logs || logs.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="7">No forwarding logs yet.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="7" class="cell-empty">No forwarding logs yet.</td></tr>';
       return;
     }
     logs.forEach((log) => {
       const tr = document.createElement("tr");
       const ok = log.status === "sent";
+      const label = ok ? "Sent" : (log.status === "failed" ? "Failed" : String(log.status || "--"));
       tr.innerHTML = `
-        <td>${escapeHtml(formatDisplayTimestamp(log.created_at))}</td>
-        <td>${escapeHtml((log.session_id || "").slice(0, 8))}</td>
-        <td>${escapeHtml(log.target_url || "")}</td>
-        <td><span class="badge ${ok ? "badge--ok" : "badge--fail"}">${escapeHtml(log.status)}</span></td>
-        <td>${log.http_status ?? "--"}</td>
-        <td>${log.attempt_count ?? 1}</td>
-        <td>${!ok ? '<button type="button" class="action-btn action-btn--sm">RETRY</button>' : ""}</td>
+        <td class="num">${escapeHtml(formatDisplayTimestamp(log.created_at))}</td>
+        <td class="num">${escapeHtml((log.session_id || "").slice(0, 8))}</td>
+        <td class="url-cell" title="${escapeHtml(log.target_url || "")}">${escapeHtml(log.target_url || "")}</td>
+        <td>
+          <span class="badge ${ok ? "badge--success" : "badge--danger"}">${escapeHtml(label)}</span>
+        </td>
+        <td class="num">${log.http_status ?? "--"}</td>
+        <td class="num">${log.attempt_count ?? 1}</td>
+        <td>${!ok ? '<button type="button" class="btn btn--secondary btn--sm">Retry</button>' : ""}</td>
       `;
       const retryBtn = tr.querySelector("button");
       if (retryBtn) {
         retryBtn.addEventListener("click", async () => {
           retryBtn.disabled = true;
-          await global.VS5Api.retryWebLabLog(log.id);
-          await loadWebLabPanel();
+          try {
+            await global.VS5Api.retryWebLabLog(log.id);
+            await loadWebLabPanel();
+            showToast("Retry dispatched", "info");
+          } catch (err) {
+            showToast(err.message || "Retry failed", "error");
+            retryBtn.disabled = false;
+          }
         });
       }
       tbody.appendChild(tr);
     });
   }
 
-  // ---------------- Utilities & Event Binding ----------------
-
-  function escapeHtml(str) {
-    return String(str || "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+  async function handleLogout() {
+    if (state.recordingActive) {
+      showToast("Stop recording before logging out", "warning");
+      return;
+    }
+    await global.VS5Api.logout();
+    global.VS5Api.clearStoredToken();
+    showLoginScreen();
   }
 
-  function formatDisplayTimestamp(isoStr) {
-    if (!isoStr) return "--";
-    const d = new Date(isoStr);
-    if (Number.isNaN(d.getTime())) return String(isoStr);
-    return d.toLocaleString("id-ID", {
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    });
-  }
+  // ---------------- Event Binding ----------------
 
   function bindEvents() {
     global.VS5Api.setUnauthorizedHandler(() => {
       showLoginScreen();
     });
 
+    // Login Password Visibility Toggle
     $("btn_toggle_pw").addEventListener("click", () => {
       const pw = $("login_password");
       const btn = $("btn_toggle_pw");
       const show = pw.type === "password";
       pw.type = show ? "text" : "password";
-      btn.textContent = show ? "HIDE" : "SHOW";
-      btn.classList.toggle("active", show);
+      $("icon_pw_show").classList.toggle("hidden", show);
+      $("icon_pw_hide").classList.toggle("hidden", !show);
+      btn.setAttribute("aria-label", show ? "Hide password" : "Show password");
+      btn.setAttribute("title", show ? "Hide password" : "Show password");
     });
 
+    // Login Submit
     $("login_form").addEventListener("submit", async (evt) => {
       evt.preventDefault();
       $("login_error").textContent = "";
       const username = $("login_username").value.trim();
       const password = $("login_password").value;
       const remember = $("chk_remember_me").checked;
+      const btn = $("btn_login");
+      btn.disabled = true;
       try {
         const res = await global.VS5Api.login(username, password);
         global.VS5Api.setStoredToken(res.access_token, remember);
         await enterDashboard(res.user);
       } catch (err) {
         $("login_error").textContent = err.message || "Login failed";
+      } finally {
+        btn.disabled = false;
       }
     });
 
+    // Sidebar & Navigation
+    $("btn_sidebar_toggle").addEventListener("click", toggleSidebar);
+    $("sidebar_scrim").addEventListener("click", closeMobileDrawer);
+    document.querySelectorAll(".nav-item[data-view]").forEach((btn) => {
+      btn.addEventListener("click", () => switchView(btn.dataset.view));
+    });
+
+    // Topbar Quick Controls & Profile Dropdown
+    $("btn_quick_patient").addEventListener("click", () => switchView("patients"));
+    $("btn_profile_menu").addEventListener("click", (evt) => {
+      evt.stopPropagation();
+      toggleProfileDropdown();
+    });
+    $("btn_menu_account").addEventListener("click", () => {
+      switchView("settings");
+      selectSettingsTab("account");
+    });
+    $("btn_top_logout").addEventListener("click", handleLogout);
+
+    document.addEventListener("click", (evt) => {
+      if (!evt.target.closest(".profile-menu-wrap")) {
+        toggleProfileDropdown(false);
+      }
+    });
+
+    document.addEventListener("keydown", (evt) => {
+      if (evt.key === "Escape") {
+        toggleProfileDropdown(false);
+        closeMobileDrawer();
+      }
+    });
+
+    // Device Picker & Refresh
     $("device_selector").addEventListener("change", () => {
       state.selectedDeviceId = $("device_selector").value;
       const chosen = state.devices.find((d) => d.device_id === state.selectedDeviceId) || null;
       updateDeviceOfflineUI(Boolean(chosen && chosen.is_online), chosen);
       connectSelectedDeviceSocket();
+      if (state.activeView === "devices") renderDevicesTable();
     });
     $("btn_refresh_devices").addEventListener("click", refreshDevices);
+    $("btn_devices_view_refresh").addEventListener("click", refreshDevices);
 
-    $("btn_patient").addEventListener("click", async () => {
-      await refreshPatients();
-      populatePatientForm(null);
-      openModal("patient_modal");
+    // Patients View
+    $("patient_search").addEventListener("input", () => {
+      state.patientSearch = $("patient_search").value;
+      renderPatientList();
     });
-    $("btn_close_patient_modal").addEventListener("click", closeModals);
     $("btn_pat_reset").addEventListener("click", () => populatePatientForm(null));
     $("btn_pat_delete").addEventListener("click", async () => {
       const id = $("pat_edit_id").value;
@@ -873,10 +1196,14 @@
         showToast("Cannot delete patient while recording", "warning");
         return;
       }
-      await global.VS5Api.deletePatient(id);
-      populatePatientForm(null);
-      await refreshPatients();
-      showToast("Patient deleted", "info");
+      try {
+        await global.VS5Api.deletePatient(id);
+        populatePatientForm(null);
+        await refreshPatients();
+        showToast("Patient deleted", "info");
+      } catch (err) {
+        showToast(err.message || "Failed to delete patient", "error");
+      }
     });
     $("patient_form").addEventListener("submit", async (evt) => {
       evt.preventDefault();
@@ -902,32 +1229,24 @@
       }
     });
 
+    // Recording & Complete Recording Modal
     $("btn_record").addEventListener("click", onRecordButtonClick);
     $("btn_cancel").addEventListener("click", onCancelRecording);
+    $("btn_close_save_modal").addEventListener("click", closeSaveModal);
     $("btn_measurement_discard").addEventListener("click", onDiscardMeasurement);
     $("btn_measurement_save").addEventListener("click", onSaveMeasurement);
 
-    $("btn_history").addEventListener("click", openHistoryModal);
-    $("btn_close_history_modal").addEventListener("click", closeModals);
+    // History View
     $("hist_filter_patient").addEventListener("change", loadHistoryRows);
     $("hist_filter_device").addEventListener("change", loadHistoryRows);
+    $("btn_refresh_history").addEventListener("click", loadHistoryRows);
     $("btn_export_csv").addEventListener("click", exportHistoryCsv);
 
-    $("btn_settings").addEventListener("click", openSettingsModal);
-    $("btn_close_settings_modal").addEventListener("click", closeModals);
+    // Settings View
     ["account", "users", "weblab"].forEach((t) => {
       $("tab_btn_" + t).addEventListener("click", () => selectSettingsTab(t));
     });
-
-    $("btn_logout").addEventListener("click", async () => {
-      if (state.recordingActive) {
-        showToast("Stop recording before logging out", "warning");
-        return;
-      }
-      await global.VS5Api.logout();
-      global.VS5Api.clearStoredToken();
-      showLoginScreen();
-    });
+    $("btn_logout").addEventListener("click", handleLogout);
 
     $("add_user_form").addEventListener("submit", async (evt) => {
       evt.preventDefault();
@@ -960,6 +1279,10 @@
       } catch (err) {
         $("weblab_status_msg").textContent = err.message;
       }
+    });
+
+    global.addEventListener("resize", () => {
+      if (!isMobileViewport()) closeMobileDrawer();
     });
   }
 

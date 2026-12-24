@@ -1,0 +1,213 @@
+/* ==========================================================================
+   VitalSense 5 — Clinical Design Tokens (Light Clinical Mode)
+   Zero-build Vanilla CSS3 foundation for FastAPI / Uvicorn (Laptop & RPi 5)
+   ========================================================================== */
+
+/* ---------- Self-Hosted Monospace Font (JetBrains Mono) ---------- */
+@font-face {
+  font-family: "JetBrains Mono";
+  src:
+    url("/assets/fonts/JetBrainsMono-Light.ttf") format("truetype"),
+    url("../../assets/fonts/JetBrainsMono-Light.ttf") format("truetype");
+  font-weight: 300;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src:
+    url("/assets/fonts/JetBrainsMono-Regular.ttf") format("truetype"),
+    url("../../assets/fonts/JetBrainsMono-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src:
+    url("/assets/fonts/JetBrainsMono-Medium.ttf") format("truetype"),
+    url("../../assets/fonts/JetBrainsMono-Medium.ttf") format("truetype");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src:
+    url("/assets/fonts/JetBrainsMono-SemiBold.ttf") format("truetype"),
+    url("../../assets/fonts/JetBrainsMono-SemiBold.ttf") format("truetype");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src:
+    url("/assets/fonts/JetBrainsMono-Bold.ttf") format("truetype"),
+    url("../../assets/fonts/JetBrainsMono-Bold.ttf") format("truetype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: light;
+
+  /* ---------- Brand Colors ---------- */
+  --color-brand-blue: #1B75BC;
+  --color-brand-blue-hover: #155E99;
+  --color-brand-blue-active: #104B7A;
+  --color-brand-blue-text: #155E99;
+  --color-brand-cyan: #27AAE1;
+  --color-brand-cyan-hover: #1C93C7;
+  --color-brand-tint: #EBF5FC;
+  --color-brand-border: #B8DCF2;
+
+  /* ---------- Surfaces & Borders (Light Clinical Mode) ---------- */
+  --color-canvas: #F5F7FA;
+  --color-surface: #FFFFFF;
+  --color-surface-subtle: #F8FAFC;
+  --color-surface-muted: #EEF2F6;
+  --color-border: #E2E8F0;
+  --color-border-strong: #CBD5E1;
+  --color-ppg-grid: #E4E4E4;
+  --color-ppg-grid-line: #C9C9C9;
+  --color-ppg-trace: #313131;
+  --color-ppg-overlay: rgba(245, 247, 250, 0.92);
+  --color-scrim: rgba(15, 23, 42, 0.45);
+
+  /* ---------- Text Hierarchy (WCAG AA+) ---------- */
+  --color-text-primary: #0F172A;
+  --color-text-secondary: #475569;
+  --color-text-muted: #64748B;
+  --color-text-inverse: #FFFFFF;
+
+  /* ---------- 5 Clinical Metric Accents (4px Left Accent Bar) ---------- */
+  --color-metric-prv: #CD5656;
+  --color-metric-pr: #CD5656;
+  --color-metric-rr: #E98D62;
+  --color-metric-pi: #B369D3;
+  --color-metric-spo2: #64C25E;
+  --color-metric-bp: #4E54A7;
+
+  /* ---------- Semantic Status Colors ---------- */
+  /* Success: Online, Finger: Detected, Sent */
+  --color-success-bg: #ECFDF5;
+  --color-success-text: #065F46;
+  --color-success-border: #A7F3D0;
+  --color-success-dot: #16A34A;
+
+  /* Danger: Recording, Failed, Destructive Actions */
+  --color-danger: #DC2626;
+  --color-danger-hover: #B91C1C;
+  --color-danger-active: #991B1B;
+  --color-danger-bg: #FEF2F2;
+  --color-danger-text: #991B1B;
+  --color-danger-border: #FECACA;
+
+  /* Warning: Weak Signal, Low Battery, Pending */
+  --color-warning-bg: #FFFBEB;
+  --color-warning-text: #92400E;
+  --color-warning-border: #FDE68A;
+  --color-warning-dot: #D97706;
+
+  /* Neutral: Offline, Idle, Disconnected */
+  --color-neutral-bg: #F1F5F9;
+  --color-neutral-text: #475569;
+  --color-neutral-border: #CBD5E1;
+  --color-neutral-dot: #64748B;
+
+  /* ---------- Typography ---------- */
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Fixed rem scale for consistent clinical DPI rendering */
+  --text-xs: 0.75rem;         /* 12px */
+  --text-sm: 0.875rem;        /* 14px */
+  --text-base: 0.9375rem;     /* 15px */
+  --text-md: 1rem;            /* 16px */
+  --text-lg: 1.125rem;        /* 18px */
+  --text-xl: 1.25rem;         /* 20px */
+  --text-2xl: 1.5rem;         /* 24px */
+  --text-metric-sm: 1.75rem;  /* 28px */
+  --text-metric-md: 2.25rem;  /* 36px */
+  --text-metric-lg: 2.75rem;  /* 44px */
+
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+  --weight-bold: 700;
+
+  --leading-tight: 1.15;
+  --leading-snug: 1.35;
+  --leading-normal: 1.5;
+
+  --tracking-tight: -0.02em;
+  --tracking-normal: 0;
+  --tracking-wide: 0.04em;
+
+  /* ---------- Spacing (4px Base Grid) ---------- */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+
+  /* ---------- Layout Dimensions ---------- */
+  --sidebar-width: 240px;
+  --sidebar-collapsed-width: 64px;
+  --topbar-height: 56px;
+  --kpi-accent-width: 4px;
+
+  /* ---------- Radius ---------- */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-full: 9999px;
+
+  /* ---------- Borders & Focus ---------- */
+  --border-hairline: 1px solid var(--color-border);
+  --focus-ring: 0 0 0 2px var(--color-surface), 0 0 0 4px var(--color-brand-cyan);
+
+  /* ---------- Elevation (Flat Clinical Layering) ---------- */
+  --shadow-none: none;
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --shadow-modal: 0 12px 28px rgba(15, 23, 42, 0.14);
+
+  /* ---------- Motion (Snappy State Transitions Only) ---------- */
+  --duration-fast: 120ms;
+  --duration-base: 180ms;
+  --ease-clinical: cubic-bezier(0.2, 0, 0, 1);
+
+  /* ---------- Z-Index Layers ---------- */
+  --z-sidebar: 20;
+  --z-topbar: 30;
+  --z-dropdown: 40;
+  --z-modal: 100;
+  --z-toast: 120;
+}
+
+/* ---------- Foundational Clinical Utilities ---------- */
+.tabular-nums {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+::selection {
+  background-color: var(--color-brand-tint);
+  color: var(--color-text-primary);
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-brand-cyan);
+  outline-offset: 2px;
+}
