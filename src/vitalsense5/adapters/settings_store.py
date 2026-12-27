@@ -282,6 +282,26 @@ def build_default_setting_definitions() -> list[SettingDefinition]:
             default="rpi5-main",
             description="Unique device identifier reported during cloud synchronization.",
         ),
+        SettingDefinition(
+            key="cloud_device_api_key",
+            category="user.cloud",
+            label="Device API Key",
+            scope=SettingScope.USER,
+            control_type=SettingControlType.VALUE,
+            value="",
+            default="",
+            description="Per-device API key generated in the VitalSense5 Web Devices tab.",
+        ),
+        SettingDefinition(
+            key="cloud_live_stream_enabled",
+            category="user.cloud",
+            label="Live WebSocket Streaming",
+            scope=SettingScope.USER,
+            control_type=SettingControlType.TOGGLE,
+            value=False,
+            default=False,
+            description="Stream live PPG waveforms and vitals over WebSocket to the web dashboard.",
+        ),
         # --- DEVELOPER: ESP32 Hardware ---
         SettingDefinition(
             key="hw.led_red_pa",

@@ -23,7 +23,7 @@ from vitalsense5.adapters import (
     NoOpAlarmAudio,
     create_default_system_control,
 )
-from vitalsense5.backend import CloudSyncWorker, SerialVitalAdapter
+from vitalsense5.backend import CloudStreamWorker, CloudSyncWorker, SerialVitalAdapter
 from vitalsense5.contracts import (
     AlarmAudioPort,
     AuthPort,
@@ -169,6 +169,7 @@ def create_app(
     db: SQLiteDatabase | None = None,
     auth_store: AuthPort | None = None,
     cloud_sync_worker: CloudSyncWorker | None = None,
+    cloud_stream_worker: CloudStreamWorker | None = None,
     dev_mode: bool | None = None,
     kiosk: bool = False,
     tick_ms: int = 16,
@@ -291,6 +292,9 @@ def create_app(
     if cloud_sync_worker is not None:
         window.set_cloud_sync_worker(cloud_sync_worker)
     window.cloud_sync_worker = cloud_sync_worker  # type: ignore[attr-defined]
+    if cloud_stream_worker is not None:
+        window.set_cloud_stream_worker(cloud_stream_worker)
+    window.cloud_stream_worker = cloud_stream_worker  # type: ignore[attr-defined]
     if endurance_log:
         window.start_endurance_test(show_toast=False)
     return window
@@ -401,13 +405,22 @@ def main(argv: list[str] | None = None) -> int:
             "esp32_connected": st.esp32_state == ConnectionState.CONNECTED,
         }
 
+    cloud_api_key = str(settings_store.get_value("cloud_device_api_key"))
     cloud_worker = CloudSyncWorker(
         db,
         enabled=bool(settings_store.get_value("cloud_sync_enabled")),
         server_url=str(settings_store.get_value("cloud_server_url")),
         device_id=str(settings_store.get_value("device_id")),
+        api_key=cloud_api_key,
         status_provider=_device_status_for_sync,
     )
+    cloud_stream_worker = CloudStreamWorker(
+        enabled=bool(settings_store.get_value("cloud_live_stream_enabled")),
+        server_url=str(settings_store.get_value("cloud_server_url")),
+        device_id=str(settings_store.get_value("device_id")),
+        api_key=cloud_api_key,
+    )
+    app.aboutToQuit.connect(cloud_stream_worker.stop)
     app.aboutToQuit.connect(cloud_worker.stop)
     app.aboutToQuit.connect(db.flush_and_close)
 
@@ -419,6 +432,7 @@ def main(argv: list[str] | None = None) -> int:
             settings_store=settings_store,
             command_handler=command_handler,
             cloud_sync_worker=cloud_worker,
+            cloud_stream_worker=cloud_stream_worker,
             dev_mode=dev_mode,
             kiosk=bool(args.kiosk),
             tick_ms=int(args.tick_ms),
@@ -456,6 +470,7 @@ def main(argv: list[str] | None = None) -> int:
         sig_timer.start()
 
         cloud_worker.start()
+        cloud_stream_worker.start()
         if not args.kiosk:
             window.show()
 
@@ -466,6 +481,7 @@ def main(argv: list[str] | None = None) -> int:
                 window_holder[0].stop_endurance_test(reason="app_exit", show_toast=False)
             except Exception:
                 pass
+        cloud_stream_worker.stop()
         cloud_worker.stop()
         db.flush_and_close()
 

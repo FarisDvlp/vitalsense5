@@ -1,0 +1,10 @@
+services:
+  vitalsense5:
+    build: .
+    container_name: vitalsense5-local
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data

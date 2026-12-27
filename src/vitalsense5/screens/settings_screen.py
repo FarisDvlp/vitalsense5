@@ -2397,7 +2397,15 @@ class SettingsCoordinator(QObject):
             enabled=bool(self._safe_get("cloud_sync_enabled", False)),
             server_url=str(self._safe_get("cloud_server_url", "http://127.0.0.1:8000")),
             device_id=str(self._safe_get("device_id", "rpi5-main")),
+            api_key=str(self._safe_get("cloud_device_api_key", "")),
         )
+        if hasattr(self._window, "reconfigure_cloud_stream"):
+            self._window.reconfigure_cloud_stream(
+                enabled=bool(self._safe_get("cloud_live_stream_enabled", False)),
+                server_url=str(self._safe_get("cloud_server_url", "http://127.0.0.1:8000")),
+                device_id=str(self._safe_get("device_id", "rpi5-main")),
+                api_key=str(self._safe_get("cloud_device_api_key", "")),
+            )
 
         self.refresh_serial_port_options()
         self.apply_to_active_vital_port()
@@ -2514,12 +2522,27 @@ class SettingsCoordinator(QObject):
             self._window.reconfigure_cloud_sync(enabled=bool(value))
             return
 
+        if key == "cloud_live_stream_enabled":
+            if hasattr(self._window, "reconfigure_cloud_stream"):
+                self._window.reconfigure_cloud_stream(enabled=bool(value))
+            return
+
         if key == "cloud_server_url":
             self._window.reconfigure_cloud_sync(server_url=str(value))
+            if hasattr(self._window, "reconfigure_cloud_stream"):
+                self._window.reconfigure_cloud_stream(server_url=str(value))
             return
 
         if key == "device_id":
             self._window.reconfigure_cloud_sync(device_id=str(value))
+            if hasattr(self._window, "reconfigure_cloud_stream"):
+                self._window.reconfigure_cloud_stream(device_id=str(value))
+            return
+
+        if key == "cloud_device_api_key":
+            self._window.reconfigure_cloud_sync(api_key=str(value))
+            if hasattr(self._window, "reconfigure_cloud_stream"):
+                self._window.reconfigure_cloud_stream(api_key=str(value))
             return
 
         if key == "display.brightness_pct":

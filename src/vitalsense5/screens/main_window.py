@@ -133,6 +133,8 @@ class MainWindow(QMainWindow):
         self._current_auth_session: AuthSession | None = None
         self._cloud_sync_worker: Any = None
         self._cloud_sync_enabled: bool = False
+        self._cloud_stream_worker: Any = None
+        self._cloud_stream_enabled: bool = False
         self._kiosk = False
         self._tick_ms = max(10, int(tick_ms))
 
@@ -322,8 +324,10 @@ class MainWindow(QMainWindow):
         return self._patient_store
 
     def _sync_local_only_mode(self) -> None:
-        local_only = (not self._cloud_sync_enabled) and (
-            not isinstance(self._vital_port, SimulationControlPort)
+        local_only = (
+            (not self._cloud_sync_enabled)
+            and (not self._cloud_stream_enabled)
+            and (not isinstance(self._vital_port, SimulationControlPort))
         )
         self.main_screen.header_bar.set_local_only_mode(local_only)
         self.patient_screen.header_bar.set_local_only_mode(local_only)
@@ -341,6 +345,26 @@ class MainWindow(QMainWindow):
             device_id=str(self._settings_store.get_value("device_id"))
             if self._has_setting("device_id")
             else "rpi5-main",
+            api_key=str(self._settings_store.get_value("cloud_device_api_key"))
+            if self._has_setting("cloud_device_api_key")
+            else "",
+        )
+
+    def set_cloud_stream_worker(self, worker: Any) -> None:
+        self._cloud_stream_worker = worker
+        self.reconfigure_cloud_stream(
+            enabled=bool(self._settings_store.get_value("cloud_live_stream_enabled"))
+            if self._has_setting("cloud_live_stream_enabled")
+            else False,
+            server_url=str(self._settings_store.get_value("cloud_server_url"))
+            if self._has_setting("cloud_server_url")
+            else "http://127.0.0.1:8000",
+            device_id=str(self._settings_store.get_value("device_id"))
+            if self._has_setting("device_id")
+            else "rpi5-main",
+            api_key=str(self._settings_store.get_value("cloud_device_api_key"))
+            if self._has_setting("cloud_device_api_key")
+            else "",
         )
 
     def _has_setting(self, key: str) -> bool:
@@ -356,6 +380,7 @@ class MainWindow(QMainWindow):
         enabled: bool | None = None,
         server_url: str | None = None,
         device_id: str | None = None,
+        api_key: str | None = None,
     ) -> None:
         if enabled is not None:
             self._cloud_sync_enabled = bool(enabled)
@@ -364,6 +389,26 @@ class MainWindow(QMainWindow):
                 enabled=enabled,
                 server_url=server_url,
                 device_id=device_id,
+                api_key=api_key,
+            )
+        self._sync_local_only_mode()
+
+    def reconfigure_cloud_stream(
+        self,
+        *,
+        enabled: bool | None = None,
+        server_url: str | None = None,
+        device_id: str | None = None,
+        api_key: str | None = None,
+    ) -> None:
+        if enabled is not None:
+            self._cloud_stream_enabled = bool(enabled)
+        if self._cloud_stream_worker is not None and hasattr(self._cloud_stream_worker, "configure"):
+            self._cloud_stream_worker.configure(
+                enabled=enabled,
+                server_url=server_url,
+                device_id=device_id,
+                api_key=api_key,
             )
         self._sync_local_only_mode()
 
@@ -1688,6 +1733,8 @@ class MainWindow(QMainWindow):
                 and batch.samples
             ):
                 self._recording_waveform_tail.extend(batch.samples)
+            if self._cloud_stream_worker is not None and self._cloud_stream_enabled:
+                self._cloud_stream_worker.publish(batch.samples, self._latest_vitals, status)
             self.main_screen.append_waveform(batch)
         except Exception:
             pass

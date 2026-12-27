@@ -1932,3 +1932,45 @@ button, input, select, textarea {
     max-width: none;
   }
 }
+
+/* Deployment UX Additions: Pagination, Device Actions, API Key Copy */
+.input--sm {
+  height: 34px;
+  font-size: var(--text-xs);
+  padding: 0 var(--space-2);
+}
+
+.pagination-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-top: var(--border-hairline);
+  background-color: var(--color-surface-subtle);
+  flex-wrap: wrap;
+}
+
+.pagination-bar__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.table-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: nowrap;
+}
+
+.key-copy-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.key-copy-row .input {
+  flex: 1 1 auto;
+  min-width: 0;
+}

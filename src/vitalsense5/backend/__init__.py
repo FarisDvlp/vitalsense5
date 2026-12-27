@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .cloud_stream import CloudStreamWorker
 from .cloud_sync import CloudSyncWorker, apply_cloud_state
 from .endurance_logger import (
     EnduranceSessionLogger,
@@ -18,6 +19,7 @@ from .serial_vital_adapter import (
 )
 
 __all__ = [
+    "CloudStreamWorker",
     "CloudSyncWorker",
     "EnduranceSessionLogger",
     "SerialVitalAdapter",

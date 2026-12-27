@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from .auth import AuthService
 from .db import WebDatabase, utc_now_iso
 from .esp32_pipeline import DeviceStreamHub
 
+logger = logging.getLogger(__name__)
 ws_router = APIRouter()
+
+_WS_CLOSE_UNAUTHORIZED = 4401
 
 
 @ws_router.websocket("/ws/ingest/{device_id}")
@@ -19,9 +25,21 @@ async def ws_ingest_device(
     device_type: str = "rpi5",
     label: str | None = None,
 ) -> None:
-    await websocket.accept()
     db: WebDatabase = websocket.app.state.db
     hub: DeviceStreamHub = websocket.app.state.stream_hub
+    require_auth: bool = bool(getattr(websocket.app.state, "require_device_auth", False))
+
+    if require_auth:
+        raw_key = (
+            websocket.headers.get("x-device-key")
+            or websocket.query_params.get("api_key")
+            or ""
+        ).strip()
+        if not db.verify_device_api_key(device_id, raw_key):
+            await websocket.close(code=_WS_CLOSE_UNAUTHORIZED, reason="Invalid device API key")
+            return
+
+    await websocket.accept()
     clean_type = device_type if device_type in ("rpi5", "esp32_s3") else "rpi5"
 
     db.upsert_device(
@@ -38,7 +56,8 @@ async def ws_ingest_device(
             msg: dict[str, Any] = await websocket.receive_json()
             if clean_type == "esp32_s3":
                 proc = hub.get_processor(device_id)
-                update = proc.ingest_message(msg)
+                # Offload synchronous NumPy/SciPy DSP so the single asyncio event loop stays responsive
+                update = await asyncio.to_thread(proc.ingest_message, msg)
                 st = update.get("status", {})
                 if msg.get("type") == "t" or msg.get("infer"):
                     db.upsert_device(
@@ -82,28 +101,45 @@ async def ws_ingest_device(
                 }
                 await hub.broadcast(device_id, update)
     except WebSocketDisconnect:
-        db.upsert_device(
-            device_id=device_id,
-            device_type=clean_type,
-            label=label,
-            is_online=False,
-            uart_connected=False,
-            esp32_connected=False,
-        )
-        await hub.broadcast(
-            device_id,
-            {
-                "type": "device_offline",
-                "device_id": device_id,
-                "device_type": clean_type,
-                "status": {"is_online": False},
-                "timestamp": utc_now_iso(),
-            },
-        )
+        pass
+    except Exception as exc:
+        logger.warning("WS ingest error for device %s: %s", device_id, exc)
+    finally:
+        try:
+            db.upsert_device(
+                device_id=device_id,
+                device_type=clean_type,
+                label=label,
+                is_online=False,
+                uart_connected=False,
+                esp32_connected=False,
+                touch_last_seen=False,
+            )
+            await hub.broadcast(
+                device_id,
+                {
+                    "type": "device_offline",
+                    "device_id": device_id,
+                    "device_type": clean_type,
+                    "status": {"is_online": False},
+                    "timestamp": utc_now_iso(),
+                },
+            )
+        except Exception:
+            pass
 
 
 @ws_router.websocket("/ws/dashboard/{device_id}")
 async def ws_dashboard_subscribe(websocket: WebSocket, device_id: str) -> None:
+    require_auth: bool = bool(getattr(websocket.app.state, "require_dashboard_ws_auth", False))
+    if require_auth:
+        auth_svc: AuthService = websocket.app.state.auth_service
+        ticket = (websocket.query_params.get("ticket") or "").strip()
+        user = auth_svc.consume_ws_ticket(ticket)
+        if user is None:
+            await websocket.close(code=_WS_CLOSE_UNAUTHORIZED, reason="Invalid or expired WS ticket")
+            return
+
     await websocket.accept()
     hub: DeviceStreamHub = websocket.app.state.stream_hub
     hub.subscribe(device_id, websocket)
@@ -114,6 +150,8 @@ async def ws_dashboard_subscribe(websocket: WebSocket, device_id: str) -> None:
         while True:
             await websocket.receive_text()
     except WebSocketDisconnect:
+        pass
+    finally:
         hub.unsubscribe(device_id, websocket)
 
 

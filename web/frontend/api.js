@@ -4,6 +4,7 @@
   "use strict";
 
   const TOKEN_KEY = "vs5_access_token";
+  const BACKOFF_STEPS_MS = [1000, 2000, 5000, 10000, 30000];
   let onUnauthorizedHandler = null;
 
   function setUnauthorizedHandler(fn) {
@@ -95,9 +96,48 @@
     me() {
       return apiFetch("/api/auth/me");
     },
+    changePassword(currentPassword, newPassword) {
+      return apiFetch("/api/auth/change-password", {
+        method: "POST",
+        body: JSON.stringify({
+          current_password: currentPassword,
+          new_password: newPassword,
+        }),
+      });
+    },
+    requestWsTicket() {
+      return apiFetch("/api/auth/ws-ticket", { method: "POST" });
+    },
 
     listDevices() {
       return apiFetch("/api/devices");
+    },
+    registerDevice(payload) {
+      return apiFetch("/api/devices/register", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+    },
+    rotateDeviceKey(deviceId) {
+      return apiFetch("/api/devices/" + encodeURIComponent(deviceId) + "/rotate-key", {
+        method: "POST",
+      });
+    },
+    revokeDeviceKey(deviceId) {
+      return apiFetch("/api/devices/" + encodeURIComponent(deviceId) + "/key", {
+        method: "DELETE",
+      });
+    },
+    renameDevice(deviceId, label) {
+      return apiFetch("/api/devices/" + encodeURIComponent(deviceId), {
+        method: "PATCH",
+        body: JSON.stringify({ label }),
+      });
+    },
+    deleteDevice(deviceId) {
+      return apiFetch("/api/devices/" + encodeURIComponent(deviceId), {
+        method: "DELETE",
+      });
     },
 
     listPatients() {
@@ -144,6 +184,17 @@
         body: JSON.stringify({ notes: notes || "" }),
       });
     },
+    listHistory(filters = {}) {
+      const qs = new URLSearchParams();
+      if (filters.patient_id) qs.set("patient_id", filters.patient_id);
+      if (filters.device_id) qs.set("device_id", filters.device_id);
+      if (filters.date_from) qs.set("date_from", filters.date_from);
+      if (filters.date_to) qs.set("date_to", filters.date_to);
+      if (filters.limit != null) qs.set("limit", String(filters.limit));
+      if (filters.offset != null) qs.set("offset", String(filters.offset));
+      const qStr = qs.toString();
+      return apiFetch("/api/history" + (qStr ? "?" + qStr : ""));
+    },
     listSessions(filters = {}) {
       const qs = new URLSearchParams();
       if (filters.patient_id) qs.set("patient_id", filters.patient_id);
@@ -168,6 +219,12 @@
       return apiFetch("/api/users/" + encodeURIComponent(userId) + "/active", {
         method: "PATCH",
         body: JSON.stringify({ is_active: Boolean(isActive) }),
+      });
+    },
+    resetUserPassword(userId, newPassword) {
+      return apiFetch("/api/users/" + encodeURIComponent(userId) + "/reset-password", {
+        method: "POST",
+        body: JSON.stringify({ new_password: newPassword }),
       });
     },
 
@@ -198,25 +255,47 @@
       this._closed = false;
       this._ws = null;
       this._reconnectTimer = null;
+      this._attempt = 0;
     }
 
     connect() {
       this._closed = false;
+      this._attempt = 0;
       this._openSocket();
     }
 
-    _openSocket() {
+    async _openSocket() {
       if (this._closed || !this.deviceId) return;
-      const proto = global.location.protocol === "https:" ? "wss:" : "ws:";
-      const url =
-        proto + "//" + global.location.host + "/ws/dashboard/" + encodeURIComponent(this.deviceId);
       this.onStateChange("connecting");
+
+      let ticket = "";
+      try {
+        const res = await api.requestWsTicket();
+        if (this._closed) return;
+        ticket = (res && res.ticket) ? String(res.ticket) : "";
+      } catch (_err) {
+        if (this._closed) return;
+        if (!getStoredToken()) {
+          this.onStateChange("closed");
+          return;
+        }
+        this.onStateChange("error");
+        this._scheduleReconnect();
+        return;
+      }
+
+      if (this._closed) return;
+      const proto = global.location.protocol === "https:" ? "wss:" : "ws:";
+      const qs = ticket ? "?ticket=" + encodeURIComponent(ticket) : "";
+      const url =
+        proto + "//" + global.location.host + "/ws/dashboard/" + encodeURIComponent(this.deviceId) + qs;
 
       try {
         const ws = new WebSocket(url);
         this._ws = ws;
         ws.onopen = () => {
           if (!this._closed) {
+            this._attempt = 0;
             this.onStateChange("open");
           }
         };
@@ -229,9 +308,12 @@
             // ignore non-JSON frames
           }
         };
-        ws.onclose = () => {
+        ws.onclose = (evt) => {
           if (this._closed) return;
           this.onStateChange("closed");
+          if (evt && evt.code === 4401 && !getStoredToken()) {
+            return;
+          }
           this._scheduleReconnect();
         };
         ws.onerror = () => {
@@ -247,10 +329,13 @@
 
     _scheduleReconnect() {
       if (this._closed || this._reconnectTimer) return;
+      const base = BACKOFF_STEPS_MS[Math.min(this._attempt, BACKOFF_STEPS_MS.length - 1)];
+      const jitter = Math.round(base * (Math.random() * 0.25));
+      this._attempt += 1;
       this._reconnectTimer = global.setTimeout(() => {
         this._reconnectTimer = null;
         this._openSocket();
-      }, 2500);
+      }, base + jitter);
     }
 
     close() {

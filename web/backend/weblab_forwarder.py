@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
+import socket
 from typing import Any
+from urllib.parse import urlparse
 import uuid
 
 import httpx
@@ -12,6 +15,68 @@ import httpx
 from .db import WebDatabase, utc_now_iso
 
 logger = logging.getLogger(__name__)
+
+
+def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def validate_weblab_target_url(
+    url: str,
+    *,
+    env: str = "development",
+    allow_private: bool = False,
+) -> str:
+    """Validate Web Lab webhook URL and guard against SSRF in production."""
+    clean = str(url or "").strip()
+    if not clean:
+        return ""
+    parsed = urlparse(clean)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError("Target URL must include a valid hostname")
+
+    is_prod = env.strip().lower() == "production"
+    if is_prod and not allow_private:
+        if scheme != "https":
+            raise ValueError("Target URL must use https:// in production")
+    elif scheme not in ("http", "https"):
+        raise ValueError("Target URL must start with http:// or https://")
+
+    if is_prod and not allow_private:
+        if host == "localhost" or host.endswith(".local") or host.endswith(".internal"):
+            raise ValueError("Private or loopback target host is not allowed in production")
+        try:
+            literal_ip = ipaddress.ip_address(host)
+        except ValueError:
+            literal_ip = None
+        if literal_ip is not None:
+            if _is_forbidden_ip(literal_ip):
+                raise ValueError("Private, loopback, or link-local IP addresses are not allowed")
+        else:
+            try:
+                infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+            except socket.gaierror:
+                infos = []
+            for info in infos:
+                addr_str = info[4][0]
+                try:
+                    resolved_ip = ipaddress.ip_address(addr_str)
+                except ValueError:
+                    continue
+                if _is_forbidden_ip(resolved_ip):
+                    raise ValueError(
+                        f"Target URL resolves to disallowed address ({addr_str})"
+                    )
+    return clean
 
 
 class WebLabForwarder:
@@ -23,10 +88,14 @@ class WebLabForwarder:
         *,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout_s: float = 5.0,
+        env: str = "development",
+        allow_private_urls: bool = True,
     ) -> None:
         self._db = db
         self._transport = transport
         self._timeout_s = float(timeout_s)
+        self._env = env
+        self._allow_private_urls = bool(allow_private_urls)
 
     def build_measurement_payload(
         self,
@@ -99,6 +168,12 @@ class WebLabForwarder:
         if api_key.strip():
             headers["Authorization"] = f"Bearer {api_key.strip()}"
         try:
+            if self._transport is None:
+                validate_weblab_target_url(
+                    target_url,
+                    env=self._env,
+                    allow_private=self._allow_private_urls,
+                )
             client_kwargs: dict[str, Any] = {"timeout": self._timeout_s}
             if self._transport is not None:
                 client_kwargs["transport"] = self._transport
@@ -201,4 +276,4 @@ class WebLabForwarder:
         )
 
 
-__all__ = ["WebLabForwarder"]
+__all__ = ["WebLabForwarder", "validate_weblab_target_url"]

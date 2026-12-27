@@ -56,6 +56,18 @@ def verify_password(password: str, stored_hash: str) -> bool:
     return hmac.compare_digest(actual, expected)
 
 
+def hash_device_key(raw_key: str) -> str:
+    return hashlib.sha256(str(raw_key).encode("utf-8")).hexdigest()
+
+
+def generate_device_key() -> tuple[str, str, str]:
+    """Return (plaintext_key, prefix, sha256_hash) for a new per-device API key."""
+    token = secrets.token_urlsafe(24)
+    plaintext = f"vs5_dev_{token}"
+    prefix = plaintext[:14]
+    return plaintext, prefix, hash_device_key(plaintext)
+
+
 _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS users (
@@ -160,9 +172,17 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         updated_at TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS revoked_tokens (
+        jti TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL,
+        revoked_at TEXT NOT NULL
+    )
+    """,
     "CREATE INDEX IF NOT EXISTS idx_web_sessions_patient_dev ON measurement_sessions(patient_id, device_id, started_at)",
     "CREATE INDEX IF NOT EXISTS idx_web_meas_session ON vital_measurements(session_id, recorded_at)",
     "CREATE INDEX IF NOT EXISTS idx_weblab_logs_created ON weblab_delivery_logs(created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_revoked_tokens_exp ON revoked_tokens(expires_at)",
 )
 
 
@@ -178,10 +198,28 @@ def resolve_web_db_path(db_path: str | Path | None = None) -> str:
 class WebDatabase:
     """Thread-safe SQLite WAL database for the VitalSense5 Web Backend."""
 
-    def __init__(self, db_path: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        db_path: str | Path | None = None,
+        *,
+        env: str | None = None,
+        admin_username: str | None = None,
+        admin_password: str | None = None,
+    ) -> None:
         resolved = resolve_web_db_path(db_path)
         self._is_memory = resolved == ":memory:" or resolved.startswith("file::memory:")
         self._db_path = resolved
+        self._env = (env or os.environ.get("VITALSENSE5_ENV", "development")).strip().lower()
+        self._admin_username = (
+            admin_username
+            if admin_username is not None
+            else os.environ.get("VITALSENSE5_ADMIN_USERNAME", "admin")
+        ).strip() or "admin"
+        self._admin_password = (
+            admin_password
+            if admin_password is not None
+            else os.environ.get("VITALSENSE5_ADMIN_PASSWORD", "")
+        )
         if not self._is_memory:
             Path(resolved).parent.mkdir(parents=True, exist_ok=True)
 
@@ -213,6 +251,9 @@ class WebDatabase:
             self._ensure_column("vital_measurements", "prv_lf_ms2", "REAL")
             self._ensure_column("vital_measurements", "prv_hf_ms2", "REAL")
             self._ensure_column("vital_measurements", "prv_lf_hf_ratio", "REAL")
+            self._ensure_column("devices", "api_key_hash", "TEXT")
+            self._ensure_column("devices", "api_key_prefix", "TEXT")
+            self._ensure_column("devices", "key_created_at", "TEXT")
             self._seed_defaults()
             self._conn.commit()
 
@@ -228,13 +269,22 @@ class WebDatabase:
         now = utc_now_iso()
         cnt_row = self._conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()
         if cnt_row is not None and int(cnt_row["cnt"]) == 0:
+            pw = self._admin_password
+            if self._env == "production":
+                if not pw or len(pw) < 8 or "change_me" in pw.lower():
+                    raise RuntimeError(
+                        "VITALSENSE5_ADMIN_PASSWORD must be set to a strong password "
+                        "(>= 8 chars) before first production boot"
+                    )
+            elif not pw:
+                pw = "admin1234"
             self._conn.execute(
                 """
                 INSERT INTO users (
                     id, username, password_hash, full_name, role, is_active, created_at, updated_at
-                ) VALUES (?, 'admin', ?, 'Administrator', 'admin', 1, ?, ?)
+                ) VALUES (?, ?, ?, 'Administrator', 'admin', 1, ?, ?)
                 """,
-                (str(uuid.uuid4()), hash_password("admin1234"), now, now),
+                (str(uuid.uuid4()), self._admin_username, hash_password(pw), now, now),
             )
         cfg_row = self._conn.execute("SELECT id FROM weblab_config WHERE id = 1").fetchone()
         if cfg_row is None:
@@ -285,10 +335,11 @@ class WebDatabase:
         device_id: str,
         device_type: str = "rpi5",
         label: str | None = None,
-        is_online: bool = True,
+        is_online: bool | None = True,
         battery_pct: int = 0,
         uart_connected: bool = False,
         esp32_connected: bool = False,
+        touch_last_seen: bool = True,
     ) -> dict[str, Any]:
         clean_type = device_type if device_type in ("rpi5", "esp32_s3") else "rpi5"
         now = utc_now_iso()
@@ -297,6 +348,14 @@ class WebDatabase:
                 "SELECT * FROM devices WHERE device_id = ?", (device_id,)
             ).fetchone()
             resolved_label = label or (str(existing["label"]) if existing else device_id)
+            if is_online is None:
+                resolved_online = int(existing["is_online"]) if existing else 0
+            else:
+                resolved_online = 1 if is_online else 0
+            if touch_last_seen and (is_online is None or is_online):
+                resolved_last_seen: str | None = now
+            else:
+                resolved_last_seen = existing["last_seen_at"] if existing else None
             conn.execute(
                 """
                 INSERT INTO devices (
@@ -317,11 +376,11 @@ class WebDatabase:
                     device_id,
                     clean_type,
                     resolved_label,
-                    1 if is_online else 0,
+                    resolved_online,
                     max(0, min(100, int(battery_pct))),
                     1 if uart_connected else 0,
                     1 if esp32_connected else 0,
-                    now if is_online else (existing["last_seen_at"] if existing else None),
+                    resolved_last_seen,
                     now,
                 ),
             )
@@ -330,6 +389,229 @@ class WebDatabase:
             ).fetchone()
             assert row is not None
             return dict(row)
+
+    def reset_all_devices_offline(self) -> None:
+        with self.transaction() as conn:
+            conn.execute("UPDATE devices SET is_online = 0")
+
+    def set_device_api_key(self, device_id: str) -> tuple[dict[str, Any], str]:
+        plaintext, prefix, key_hash = generate_device_key()
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            existing = conn.execute(
+                "SELECT device_id FROM devices WHERE device_id = ?", (device_id,)
+            ).fetchone()
+            if existing is None:
+                raise KeyError(f"Unknown device_id: {device_id}")
+            conn.execute(
+                """
+                UPDATE devices
+                SET api_key_hash = ?, api_key_prefix = ?, key_created_at = ?, updated_at = ?
+                WHERE device_id = ?
+                """,
+                (key_hash, prefix, now, now, device_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM devices WHERE device_id = ?", (device_id,)
+            ).fetchone()
+            assert row is not None
+            return dict(row), plaintext
+
+    def revoke_device_api_key(self, device_id: str) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            existing = conn.execute(
+                "SELECT device_id FROM devices WHERE device_id = ?", (device_id,)
+            ).fetchone()
+            if existing is None:
+                raise KeyError(f"Unknown device_id: {device_id}")
+            conn.execute(
+                """
+                UPDATE devices
+                SET api_key_hash = NULL, api_key_prefix = NULL, key_created_at = NULL, updated_at = ?
+                WHERE device_id = ?
+                """,
+                (now, device_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM devices WHERE device_id = ?", (device_id,)
+            ).fetchone()
+            assert row is not None
+            return dict(row)
+
+    def verify_device_api_key(self, device_id: str, raw_key: str) -> bool:
+        if not device_id or not raw_key:
+            return False
+        row = self.query_one(
+            "SELECT api_key_hash FROM devices WHERE device_id = ?",
+            (device_id,),
+        )
+        if row is None:
+            return False
+        stored_hash = row.get("api_key_hash")
+        if not stored_hash:
+            return False
+        actual_hash = hash_device_key(raw_key.strip())
+        return hmac.compare_digest(actual_hash, str(stored_hash))
+
+    def rename_device(self, device_id: str, label: str) -> dict[str, Any]:
+        now = utc_now_iso()
+        clean_label = label.strip() or device_id
+        with self.transaction() as conn:
+            cur = conn.execute(
+                "UPDATE devices SET label = ?, updated_at = ? WHERE device_id = ?",
+                (clean_label, now, device_id),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"Unknown device_id: {device_id}")
+            row = conn.execute(
+                "SELECT * FROM devices WHERE device_id = ?", (device_id,)
+            ).fetchone()
+            assert row is not None
+            return dict(row)
+
+    def delete_device(self, device_id: str) -> bool:
+        with self.transaction() as conn:
+            cur = conn.execute("DELETE FROM devices WHERE device_id = ?", (device_id,))
+            return cur.rowcount > 0
+
+    def revoke_token(self, jti: str, expires_at: int) -> None:
+        if not jti:
+            return
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO revoked_tokens (jti, expires_at, revoked_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(jti) DO UPDATE SET expires_at = excluded.expires_at
+                """,
+                (str(jti), int(expires_at), now),
+            )
+
+    def is_token_revoked(self, jti: str) -> bool:
+        if not jti:
+            return True
+        row = self.query_one("SELECT 1 AS hit FROM revoked_tokens WHERE jti = ?", (str(jti),))
+        return row is not None
+
+    def prune_expired_revocations(self, now_ts: int) -> int:
+        with self.transaction() as conn:
+            cur = conn.execute("DELETE FROM revoked_tokens WHERE expires_at < ?", (int(now_ts),))
+            return int(cur.rowcount)
+
+    def list_history(
+        self,
+        *,
+        patient_id: str | None = None,
+        device_id: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Single joined, paginated history query replacing N+1 session/measurement fetches."""
+        safe_limit = max(1, min(500, int(limit)))
+        safe_offset = max(0, int(offset))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if patient_id:
+            clauses.append("h.patient_id = ?")
+            params.append(patient_id)
+        if device_id:
+            clauses.append("h.device_id = ?")
+            params.append(device_id)
+        if date_from:
+            clauses.append("h.recorded_at >= ?")
+            params.append(date_from if "T" in date_from else f"{date_from}T00:00:00")
+        if date_to:
+            clauses.append("h.recorded_at <= ?")
+            params.append(date_to if "T" in date_to else f"{date_to}T23:59:59.999999+99:99")
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        base_cte = """
+            WITH h AS (
+                SELECT
+                    m.id AS measurement_id,
+                    m.session_id AS session_id,
+                    m.patient_id AS patient_id,
+                    COALESCE(p.name, m.patient_id) AS patient_name,
+                    m.device_id AS device_id,
+                    s.status AS session_status,
+                    m.record_type AS record_type,
+                    m.prv_ms AS prv_ms,
+                    m.prv_mean_ms AS prv_mean_ms,
+                    m.prv_sdnn_ms AS prv_sdnn_ms,
+                    m.prv_pnn50_pct AS prv_pnn50_pct,
+                    m.prv_lf_ms2 AS prv_lf_ms2,
+                    m.prv_hf_ms2 AS prv_hf_ms2,
+                    m.prv_lf_hf_ratio AS prv_lf_hf_ratio,
+                    m.rr_brpm AS rr_brpm,
+                    m.pi_percent AS pi_percent,
+                    m.spo2_percent AS spo2_percent,
+                    m.sbp_mmhg AS sbp_mmhg,
+                    m.dbp_mmhg AS dbp_mmhg,
+                    m.bpm AS bpm,
+                    m.sqi AS sqi,
+                    CASE WHEN m.notes != '' THEN m.notes ELSE s.notes END AS notes,
+                    m.recorded_at AS recorded_at
+                FROM vital_measurements m
+                JOIN measurement_sessions s ON s.id = m.session_id
+                LEFT JOIN patients p ON p.id = m.patient_id
+                UNION ALL
+                SELECT
+                    NULL AS measurement_id,
+                    s.id AS session_id,
+                    s.patient_id AS patient_id,
+                    COALESCE(p.name, s.patient_id) AS patient_name,
+                    s.device_id AS device_id,
+                    s.status AS session_status,
+                    'session_only' AS record_type,
+                    NULL AS prv_ms,
+                    NULL AS prv_mean_ms,
+                    NULL AS prv_sdnn_ms,
+                    NULL AS prv_pnn50_pct,
+                    NULL AS prv_lf_ms2,
+                    NULL AS prv_hf_ms2,
+                    NULL AS prv_lf_hf_ratio,
+                    NULL AS rr_brpm,
+                    NULL AS pi_percent,
+                    NULL AS spo2_percent,
+                    NULL AS sbp_mmhg,
+                    NULL AS dbp_mmhg,
+                    NULL AS bpm,
+                    NULL AS sqi,
+                    CASE WHEN s.notes != '' THEN s.notes ELSE ('[' || s.status || ']') END AS notes,
+                    COALESCE(s.finished_at, s.started_at) AS recorded_at
+                FROM measurement_sessions s
+                LEFT JOIN patients p ON p.id = s.patient_id
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM vital_measurements m2 WHERE m2.session_id = s.id
+                )
+            )
+        """
+        count_row = self.query_one(
+            f"{base_cte} SELECT COUNT(*) AS total FROM h {where}",
+            tuple(params),
+        )
+        total = int(count_row["total"]) if count_row is not None else 0
+        items = self.query_all(
+            f"{base_cte} SELECT * FROM h {where} ORDER BY h.recorded_at DESC LIMIT ? OFFSET ?",
+            tuple(params) + (safe_limit, safe_offset),
+        )
+        return {
+            "items": items,
+            "total": total,
+            "limit": safe_limit,
+            "offset": safe_offset,
+        }
+
+    def ping(self) -> bool:
+        try:
+            row = self.query_one("SELECT 1 AS ok")
+            return row is not None
+        except Exception:
+            return False
 
     def upsert_patient(self, payload: dict[str, Any]) -> dict[str, Any]:
         now = utc_now_iso()
@@ -565,6 +847,8 @@ class WebDatabase:
 __all__ = [
     "DEFAULT_WEB_DB_PATH",
     "WebDatabase",
+    "generate_device_key",
+    "hash_device_key",
     "hash_password",
     "resolve_web_db_path",
     "utc_now_iso",

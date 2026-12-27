@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="description" content="VitalSense 5 clinical PPG monitoring and multi-device vital signs platform." />
   <title>VitalSense5: Clinical PPG Monitoring Platform</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/icons/vs5_logo.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link
@@ -532,6 +533,8 @@
                 <select id="hist_filter_device" class="select select--sm" aria-label="Filter by device">
                   <option value="">All Devices</option>
                 </select>
+                <input id="hist_filter_from" class="input input--sm" type="date" aria-label="From date" title="From date" />
+                <input id="hist_filter_to" class="input input--sm" type="date" aria-label="To date" title="To date" />
                 <button id="btn_refresh_history" type="button" class="btn btn--secondary btn--sm">
                   Refresh
                 </button>
@@ -560,11 +563,50 @@
                 <tbody id="history_table_body"></tbody>
               </table>
             </div>
+
+            <div class="pagination-bar">
+              <span id="lbl_history_page_info" class="field-hint">0 records</span>
+              <div class="pagination-bar__actions">
+                <button id="btn_history_prev" type="button" class="btn btn--secondary btn--sm" disabled>
+                  Previous
+                </button>
+                <button id="btn_history_next" type="button" class="btn btn--secondary btn--sm" disabled>
+                  Next
+                </button>
+              </div>
+            </div>
           </div>
         </section>
 
         <!-- VIEW 4: DEVICES -->
         <section id="view_devices" class="view-section hidden" aria-label="Devices">
+          <div id="device_register_panel" class="panel hidden">
+            <form id="register_device_form">
+              <h2 class="panel-title" style="margin-bottom: var(--space-3);">Register New Device</h2>
+              <div class="form-grid">
+                <div class="field col-span-4">
+                  <label for="reg_dev_id" class="field-label">Device ID</label>
+                  <input id="reg_dev_id" class="input input--mono" type="text" placeholder="rpi5-ward-01" required />
+                </div>
+                <div class="field col-span-4">
+                  <label for="reg_dev_type" class="field-label">Device Type</label>
+                  <select id="reg_dev_type" class="select">
+                    <option value="rpi5">Raspberry Pi 5 (rpi5)</option>
+                    <option value="esp32_s3">ESP32-S3 Direct (esp32_s3)</option>
+                  </select>
+                </div>
+                <div class="field col-span-4">
+                  <label for="reg_dev_label" class="field-label">Display Label</label>
+                  <input id="reg_dev_label" class="input" type="text" placeholder="Bedside Monitor 1" />
+                </div>
+              </div>
+              <div id="reg_dev_error" class="field-error" role="alert" style="margin-top: var(--space-2);"></div>
+              <div style="margin-top: var(--space-3);">
+                <button type="submit" class="btn btn--primary btn--sm">Register &amp; Generate API Key</button>
+              </div>
+            </form>
+          </div>
+
           <div class="panel panel--flush">
             <div class="panel-header">
               <h2 class="panel-title">Connected Devices</h2>
@@ -583,6 +625,7 @@
                     <th>Device ID</th>
                     <th>Type</th>
                     <th>Status</th>
+                    <th>API Key</th>
                     <th>Hardware (UART / ESP32)</th>
                     <th>Battery</th>
                     <th>Last Seen</th>
@@ -620,6 +663,30 @@
                 Logout
               </button>
             </div>
+
+            <hr class="panel-divider" />
+
+            <form id="change_password_form">
+              <h2 class="panel-title" style="margin-bottom: var(--space-3);">Change Password</h2>
+              <div class="form-grid">
+                <div class="field col-span-4">
+                  <label for="pw_current" class="field-label">Current Password</label>
+                  <input id="pw_current" class="input" type="password" autocomplete="current-password" required />
+                </div>
+                <div class="field col-span-4">
+                  <label for="pw_new" class="field-label">New Password (min 8 chars)</label>
+                  <input id="pw_new" class="input" type="password" minlength="8" autocomplete="new-password" required />
+                </div>
+                <div class="field col-span-4">
+                  <label for="pw_confirm" class="field-label">Confirm New Password</label>
+                  <input id="pw_confirm" class="input" type="password" minlength="8" autocomplete="new-password" required />
+                </div>
+              </div>
+              <div id="change_pw_msg" class="field-error" role="alert" style="margin-top: var(--space-2);"></div>
+              <div style="margin-top: var(--space-3);">
+                <button type="submit" class="btn btn--primary btn--sm">Update Password</button>
+              </div>
+            </form>
           </div>
 
           <!-- Tab 2: User Management (Admin Only) -->
@@ -675,7 +742,8 @@
                 </div>
                 <div class="field col-span-6">
                   <label for="weblab_api_key" class="field-label">Bearer API Key</label>
-                  <input id="weblab_api_key" class="input input--mono" type="password" placeholder="Enter API key" />
+                  <input id="weblab_api_key" class="input input--mono" type="password" placeholder="Leave blank to keep existing key" />
+                  <span id="weblab_key_hint" class="field-hint"></span>
                 </div>
               </div>
 
@@ -773,6 +841,82 @@
           Save Measurement
         </button>
       </div>
+    </div>
+
+    <!-- One-Time Device API Key Modal -->
+    <div id="device_key_modal" class="modal-dialog hidden">
+      <div class="modal-header">
+        <h3 class="modal-title">Device API Key Created</h3>
+        <button id="btn_close_key_modal" type="button" class="btn btn--ghost btn--icon-sm" aria-label="Close modal">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p class="field-hint" style="margin: 0 0 var(--space-3);">
+          Copy this key into your Raspberry Pi 5 settings (<code>cloud_device_api_key</code>) or <code>VITALSENSE5_DEVICE_API_KEY</code>.
+          <strong>It will not be shown again.</strong>
+        </p>
+        <div class="field">
+          <label for="device_key_value" class="field-label">Device ID: <span id="device_key_target_id" class="tabular-nums"></span></label>
+          <div class="key-copy-row">
+            <input id="device_key_value" class="input input--mono" type="text" readonly />
+            <button id="btn_copy_device_key" type="button" class="btn btn--primary btn--sm">Copy</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="btn_done_key_modal" type="button" class="btn btn--secondary">Done</button>
+      </div>
+    </div>
+
+    <!-- Reusable Confirmation Modal -->
+    <div id="confirm_modal" class="modal-dialog hidden">
+      <div class="modal-header">
+        <h3 id="confirm_modal_title" class="modal-title">Confirm Action</h3>
+        <button id="btn_close_confirm_modal" type="button" class="btn btn--ghost btn--icon-sm" aria-label="Close modal">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p id="confirm_modal_message" style="margin: 0; font-size: var(--text-sm); color: var(--color-text-secondary);"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btn_confirm_cancel" type="button" class="btn btn--secondary">Cancel</button>
+        <button id="btn_confirm_ok" type="button" class="btn btn--destructive">Confirm</button>
+      </div>
+    </div>
+
+    <!-- Admin Password Reset Modal -->
+    <div id="reset_pw_modal" class="modal-dialog hidden">
+      <div class="modal-header">
+        <h3 class="modal-title">Reset User Password</h3>
+        <button id="btn_close_reset_pw_modal" type="button" class="btn btn--ghost btn--icon-sm" aria-label="Close modal">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+      <form id="reset_pw_form">
+        <div class="modal-body">
+          <input id="reset_pw_user_id" type="hidden" />
+          <div class="field">
+            <label for="reset_pw_input" class="field-label">New password for <span id="reset_pw_username"></span></label>
+            <input id="reset_pw_input" class="input" type="password" minlength="8" placeholder="Minimum 8 characters" required />
+          </div>
+          <div id="reset_pw_error" class="field-error" role="alert" style="margin-top: var(--space-2);"></div>
+        </div>
+        <div class="modal-footer">
+          <button id="btn_reset_pw_cancel" type="button" class="btn btn--secondary">Cancel</button>
+          <button type="submit" class="btn btn--primary">Reset Password</button>
+        </div>
+      </form>
     </div>
   </div>
 
