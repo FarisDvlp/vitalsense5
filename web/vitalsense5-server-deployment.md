@@ -37,6 +37,41 @@ flowchart LR
 | **Keepalive & timeouts** | `--ws-ping-interval 20 --ws-ping-timeout 20` | Prevents Cloudflare ~100 s idle WebSocket disconnects. Both browser and RPi5 clients auto-reconnect with exponential backoff (`1s → 2s → 5s → 10s → 30s`). |
 | **Security headers** | Built into FastAPI middleware | Sets `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Cache-Control: no-store` on `/api/*`. |
 
+### Minimal Server Checkout (Optional Sparse Clone)
+
+The full tracked repository is only ~5.3 MB, and `.dockerignore` already excludes non-web folders from the Docker image automatically. If you also want a **minimal host checkout** that skips unnecessary files on disk:
+
+- **Required on server:**
+  - Root files: `Dockerfile`, `.dockerignore`, `.env.example` *(and `docker-compose.local.yml` only if testing locally)*
+  - `web/` — FastAPI backend, `web/backend/requirements.txt`, and zero-build Vanilla frontend
+  - `assets/` — fonts (`JetBrains Mono`) and SVG icons/favicon served at `/assets`
+  - `src/` — **required** because `web/backend/esp32_pipeline.py` imports `PPGEdgePipeline`, `OximetryWindowEstimator`, and the BP JSON models from `src/vitalsense5/` *(desktop packages like `PyQt6`, `pyserial`, and `Pillow` are never installed in the Docker image)*
+- **Does NOT need to be pulled on server** *(all except `deploy/` are also excluded from the Docker image by `.dockerignore`)*:
+  - `firmware/` — ESP32-S3 PlatformIO C++ firmware
+  - `docs/` — project & hardware documentation
+  - `tests/` — pytest unit/E2E test suite
+  - `examples/` — standalone demo scripts
+  - `deploy/` — Raspberry Pi 5 systemd/udev/sudoers files
+  - `logs/` — local runtime/endurance logs
+  - `artifacts/` — local screenshots & generated outputs
+  - `data/` — local SQLite DB & settings (never copy to production; server creates a fresh DB in its Docker volume)
+
+Copy-paste sparse clone commands (future `git pull` commands will stay minimal automatically):
+
+```bash
+# Production (main branch)
+git clone --filter=blob:none --sparse -b main https://github.com/FarisDvlp/vitalsense5.git /srv/vitalsense5/prod
+cd /srv/vitalsense5/prod
+git sparse-checkout set web assets src
+
+# Staging (staging branch)
+git clone --filter=blob:none --sparse -b staging https://github.com/FarisDvlp/vitalsense5.git /srv/vitalsense5/staging
+cd /srv/vitalsense5/staging
+git sparse-checkout set web assets src
+```
+
+*(Note: `git sparse-checkout` in cone mode automatically keeps root-level files like `Dockerfile`, `.dockerignore`, and `.env.example`.)*
+
 ---
 
 ## 2. Environment Variable Matrix (Production vs. Staging)
