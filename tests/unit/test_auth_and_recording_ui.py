@@ -29,6 +29,15 @@ def qapp() -> QApplication:
     return app
 
 
+@pytest.fixture(autouse=True)
+def _restore_qapp_stylesheet(qapp: QApplication):
+    prev_qss = qapp.styleSheet()
+    try:
+        yield
+    finally:
+        qapp.setStyleSheet(prev_qss)
+
+
 def _make_sqlite_app(db_file: Path):
     db = SQLiteDatabase(db_file)
     auth = SQLiteAuthStore(db)

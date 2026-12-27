@@ -244,7 +244,6 @@ def test_f2_jetbrains_mono_font_applied(harness: h.AppHarness) -> None:
 def test_f3_bottom_bar_geometry_and_labels(harness: h.AppHarness) -> None:
     expected = {
         "btn_patient": "PATIENT",
-        "btn_settings": "SETTINGS",
         "btn_record": "RECORD",
     }
     for name, label in expected.items():
@@ -253,6 +252,10 @@ def test_f3_bottom_bar_geometry_and_labels(harness: h.AppHarness) -> None:
         assert abs(btn.width() - 212) <= 4
         assert abs(btn.height() - 51) <= 4
         assert label in btn.text().upper()
+
+    gear_btn = h.find_settings_button(harness)
+    assert gear_btn.isVisible()
+    assert gear_btn.width() >= 44 and gear_btn.height() >= 44
 
     assert harness.window.main_screen.findChild(object, "btn_save") is None
     btn_rec = h.find_widget(harness.window, "btn_record")
@@ -268,8 +271,7 @@ def test_f3_patient_button_navigates_to_patient_screen(harness: h.AppHarness) ->
 
 
 def test_f3_settings_button_opens_settings_screen(harness: h.AppHarness) -> None:
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
-    screen = h.find_widget(harness.window, "settings_screen")
+    screen = h.open_settings_screen(harness)
     assert screen is not None and screen.isVisible()
 
 
@@ -284,7 +286,7 @@ def test_f3_record_button_shows_recording_state_and_timer(harness: h.AppHarness)
     assert timer_lbl.isVisible()
     assert len(timer_lbl.text()) == 12
 
-    h.click_widget(btn_rec)
+    h.stop_recording_via_save_dialog(harness)
     h.wait_until(lambda: btn_rec.text() == "RECORD", description="record reset")
     assert not timer_lbl.isVisible()
 
@@ -298,15 +300,17 @@ def test_f3_record_button_toggles_recording_start_and_stop(harness: h.AppHarness
     harness.vital_port.set_status(recording_active=True, recording_elapsed_s=5)
     h.pump_events(100)
 
-    h.click_widget(btn_rec)
+    h.stop_recording_via_save_dialog(harness)
     h.wait_until(lambda: len(harness.command_handler.record_calls) >= 2, description="record stop")
     assert harness.command_handler.record_calls[1][0] is False
 
 
-@pytest.mark.parametrize("btn_name", ["btn_patient", "btn_settings"])
+@pytest.mark.parametrize("btn_name", ["btn_patient", "btn_header_settings"])
 def test_f3_neutral_buttons_show_figma_pressed_state(harness: h.AppHarness, btn_name: str) -> None:
-    btn = h.find_widget(harness.window, btn_name)
-    assert h.region_has_color(btn, "#D9D9D9", tolerance=20, min_pixels=40)
+    main_screen = h.find_widget(harness.window, "main_screen")
+    btn = h.find_widget(main_screen, btn_name)
+    if btn_name == "btn_patient":
+        assert h.region_has_color(btn, "#D9D9D9", tolerance=20, min_pixels=40)
     h.press_and_hold(btn)
     try:
         assert h.region_has_color(btn, "#3F3F3F", tolerance=22, min_pixels=40), (
@@ -314,7 +318,8 @@ def test_f3_neutral_buttons_show_figma_pressed_state(harness: h.AppHarness, btn_
         )
     finally:
         h.release_widget(btn)
-    assert h.region_has_color(btn, "#D9D9D9", tolerance=20, min_pixels=40)
+    if btn_name == "btn_patient":
+        assert h.region_has_color(btn, "#D9D9D9", tolerance=20, min_pixels=40)
 
 
 # ===========================================================================
@@ -514,7 +519,7 @@ def test_f5_modal_geometry_and_button_colors_match_figma(harness: h.AppHarness) 
 
 
 def test_f6_settings_screen_displays_user_categories(harness: h.AppHarness) -> None:
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
     screen = h.find_widget(harness.window, "settings_screen")
     assert screen is not None and screen.isVisible()
     assert screen.width() == 1280 and screen.height() == 720
@@ -525,7 +530,7 @@ def test_f6_settings_screen_displays_user_categories(harness: h.AppHarness) -> N
 
 
 def test_f6_settings_toggle_on_to_off_and_back_updates_store_and_color(harness: h.AppHarness) -> None:
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
     screen = h.find_widget(harness.window, "settings_screen")
     h.click_widget(h.find_widget(screen, "settings_cat_user_alarms"))
     row = h.find_widget(screen, "settings_row_alarms_visual_enabled")
@@ -543,7 +548,7 @@ def test_f6_settings_toggle_on_to_off_and_back_updates_store_and_color(harness: 
 
 
 def test_f6_settings_stepper_updates_store_and_profile(harness: h.AppHarness) -> None:
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
     screen = h.find_widget(harness.window, "settings_screen")
     h.click_widget(h.find_widget(screen, "settings_cat_user_alarms"))
     plus_btn = h.find_widget(screen, "settings_step_plus_alarms_spo2_critical_low")
@@ -555,7 +560,7 @@ def test_f6_settings_stepper_updates_store_and_profile(harness: h.AppHarness) ->
 
 def test_f6_settings_value_pin_updates_via_numpad(harness: h.AppHarness) -> None:
     harness.window.unlock_developer_mode()
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
     screen = h.find_widget(harness.window, "settings_screen")
     h.click_widget(h.find_widget(screen, "settings_cat_dev_commissioning"))
     edit = h.find_widget(screen, "settings_value_dev_pin_code")
@@ -575,7 +580,7 @@ def test_f6_settings_value_pin_updates_via_numpad(harness: h.AppHarness) -> None
 
 
 def test_f6_settings_dropdown_selects_option(harness: h.AppHarness) -> None:
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
     screen = h.find_widget(harness.window, "settings_screen")
     dd = h.find_widget(screen, "settings_dropdown_sensor_mode")
     h.click_widget(dd)
@@ -587,7 +592,7 @@ def test_f6_settings_dropdown_selects_option(harness: h.AppHarness) -> None:
 
 
 def test_f6_settings_back_button_returns_to_main_screen(harness: h.AppHarness) -> None:
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
     screen = h.find_widget(harness.window, "settings_screen")
     assert screen.isVisible()
     h.click_widget(h.find_widget(screen, "btn_settings_back"))
@@ -711,7 +716,7 @@ def test_f8_patient_list_drag_does_not_mis_select_card(make_app: object) -> None
 
 def test_f8_settings_screen_drag_scrolls_detail_rows(harness: h.AppHarness) -> None:
     harness.window.unlock_developer_mode()
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
     screen = h.find_widget(harness.window, "settings_screen")
     h.click_widget(h.find_widget(screen, "settings_cat_dev_commissioning"))
     scroll = h.find_widget(screen, "settings_detail_scroll")
@@ -724,7 +729,7 @@ def test_f8_settings_screen_drag_scrolls_detail_rows(harness: h.AppHarness) -> N
 
 
 def test_f8_settings_screen_drag_does_not_toggle_rows(harness: h.AppHarness) -> None:
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
     screen = h.find_widget(harness.window, "settings_screen")
     h.click_widget(h.find_widget(screen, "settings_cat_user_alarms"))
     harness.settings_store.update_calls.clear()

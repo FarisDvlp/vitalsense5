@@ -111,12 +111,13 @@ def test_t5_02_settings_value_store_rejection_reverts_on_keyboard_done_and_modal
             return list(self._defs)
 
     store = _RangeRejectingSettingsPort()
+    prev_qss = qapp.styleSheet()
     win = main_mod.create_app(settings_store=store, kiosk=False, tick_ms=100)
     win.show()
     h.pump_events(60)
     win_ref = SimpleNamespace(window=win)
     try:
-        h.click_widget(h.find_widget(win, "btn_settings"))
+        h.click_widget(h.find_settings_button(win))
         ss = h.find_widget(win, "settings_screen")
         assert ss is not None and ss.isVisible()
         val_edit = ss.findChild(QLineEdit, "settings_value_dev_pin_code")
@@ -158,6 +159,7 @@ def test_t5_02_settings_value_store_rejection_reverts_on_keyboard_done_and_modal
         assert store.get_value("dev.pin_code") == "2345"
     finally:
         win.close()
+        qapp.setStyleSheet(prev_qss)
 
 
 def test_t5_03_settings_two_option_dropdown_no_scrollbar_and_long_text_elision(
@@ -202,7 +204,7 @@ def test_t5_03_settings_two_option_dropdown_no_scrollbar_and_long_text_elision(
         ),
     ]
     ah = make_app(settings=defs)
-    h.click_widget(h.find_widget(ah.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(ah))
     ss = h.find_widget(ah.window, "settings_screen")
     assert ss is not None and ss.isVisible()
 
@@ -244,7 +246,7 @@ def test_t5_04_mouse_drag_on_settings_value_scrolls_without_opening_keyboard(
     from PyQt6.QtWidgets import QLineEdit
 
     harness.window.unlock_developer_mode()
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
     ss = h.find_widget(harness.window, "settings_screen")
     h.click_widget(h.find_widget(ss, "settings_cat_dev_commissioning"))
     scroll = h.find_widget(ss, "settings_detail_scroll")
@@ -285,7 +287,7 @@ def test_t5_06_escape_key_and_scrim_dismiss_hierarchy(harness: h.AppHarness) -> 
 
     # Settings + Keyboard: 1st Escape hides keyboard, 2nd Escape returns to MainScreen
     harness.window.unlock_developer_mode()
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
     ss = h.find_widget(harness.window, "settings_screen")
     assert ss is not None and ss.isVisible()
     h.click_widget(h.find_widget(ss, "settings_cat_dev_commissioning"))
@@ -367,12 +369,13 @@ def test_t5_07_adapter_exceptions_and_mock_recording_hook_resilience(qapp: objec
             raise RuntimeError("record boom")
 
     ep = _ExplodingPorts()
+    prev_qss = qapp.styleSheet()
     win = main_mod.create_app(vital_port=ep, patient_store=ep, command_handler=ep, kiosk=False, tick_ms=100)
     win.show()
     h.pump_events(60)
     try:
         h.click_widget(h.find_widget(win, "btn_record"))
-        assert "Record error" in h.find_widget(win, "toast_banner").text()
+        assert "No active patient selected" in h.find_widget(win, "toast_banner").text()
         h.click_widget(h.find_widget(win, "btn_patient"))
         h.click_widget(h.find_widget(win, "btn_new_patient"))
         dlg = h.find_overlay(SimpleNamespace(window=win), "new_patient_dialog", require_visible=True)
@@ -389,6 +392,23 @@ def test_t5_07_adapter_exceptions_and_mock_recording_hook_resilience(qapp: objec
     finally:
         win.close()
 
+    # Verify exploding toggle_recording surfaces "Record error" when a patient is active
+    c = h.load_contracts()
+    win_err = main_mod.create_app(
+        vital_port=ep,
+        patient_store=None,
+        command_handler=ep,
+        kiosk=False,
+        tick_ms=100,
+    )
+    win_err.show()
+    h.pump_events(40)
+    try:
+        h.click_widget(h.find_widget(win_err, "btn_record"))
+        assert "Record error" in h.find_widget(win_err, "toast_banner").text()
+    finally:
+        win_err.close()
+
     # Verify MockVitalDataAdapter.set_recording_state integration from UI click
     mock_vp = MockVitalDataAdapter()
     win2 = main_mod.create_app(vital_port=mock_vp, kiosk=False, tick_ms=50)
@@ -397,10 +417,11 @@ def test_t5_07_adapter_exceptions_and_mock_recording_hook_resilience(qapp: objec
     try:
         h.click_widget(h.find_widget(win2, "btn_record"))
         assert mock_vp.device_status().recording_active is True
-        h.click_widget(h.find_widget(win2, "btn_record"))
+        h.stop_recording_via_save_dialog(win2)
         assert mock_vp.device_status().recording_active is False
     finally:
         win2.close()
+        qapp.setStyleSheet(prev_qss)
 
 
 def test_t5_08_new_patient_dialog_fit_to_width_shrink_restore_and_ppg_2_sample_clear(
@@ -410,6 +431,7 @@ def test_t5_08_new_patient_dialog_fit_to_width_shrink_restore_and_ppg_2_sample_c
     from types import SimpleNamespace
 
     main_mod = h.load_main_module()
+    prev_qss = qapp.styleSheet()
     win = main_mod.create_app(kiosk=False, tick_ms=5000)
     win.show()
     h.pump_events(40)
@@ -437,6 +459,7 @@ def test_t5_08_new_patient_dialog_fit_to_width_shrink_restore_and_ppg_2_sample_c
         assert dlg.width() == 875 and dlg.height() == 231
     finally:
         win.close()
+        qapp.setStyleSheet(prev_qss)
 
 
 def test_t5_09_patient_card_drag_cancel_does_not_stick_subsequent_tap(
@@ -493,7 +516,7 @@ def test_t5_10_settings_scrollable_dropdown_drag_and_select_does_not_open_keyboa
         ),
     ]
     ah = make_app(settings=defs)
-    h.click_widget(h.find_widget(ah.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(ah))
     ss = h.find_widget(ah.window, "settings_screen")
     assert ss is not None and ss.isVisible()
 
@@ -586,6 +609,7 @@ def test_t5_11_malformed_waveform_batch_and_normalized_settings_value_sync(
 
     vital_port = _MalformedWaveformPort(c)
     settings_store = _NormalizingSettingsPort()
+    prev_qss = qapp.styleSheet()
     win = main_mod.create_app(
         vital_port=vital_port,
         settings_store=settings_store,
@@ -599,7 +623,7 @@ def test_t5_11_malformed_waveform_batch_and_normalized_settings_value_sync(
         ppg = h.find_widget(win, "ppg_canvas")
         assert ppg.samples() == [0.25, 0.75]
 
-        h.click_widget(h.find_widget(win, "btn_settings"))
+        h.click_widget(h.find_settings_button(win))
         ss = h.find_widget(win, "settings_screen")
         assert ss is not None and ss.isVisible()
         val_edit = ss.findChild(QLineEdit, "settings_value_dev_pin_code")
@@ -618,6 +642,7 @@ def test_t5_11_malformed_waveform_batch_and_normalized_settings_value_sync(
         assert val_edit.text() == "0075"
     finally:
         win.close()
+        qapp.setStyleSheet(prev_qss)
 
 
 def test_t5_12_settings_mouse_release_outside_does_not_trigger_keyboard_or_break_ancestor_drag(
@@ -629,7 +654,7 @@ def test_t5_12_settings_mouse_release_outside_does_not_trigger_keyboard_or_break
     from PyQt6.QtWidgets import QLineEdit, QWidget
 
     harness.window.unlock_developer_mode()
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
     ss = h.find_widget(harness.window, "settings_screen")
     h.click_widget(h.find_widget(ss, "settings_cat_dev_commissioning"))
     scroll = h.find_widget(ss, "settings_detail_scroll")

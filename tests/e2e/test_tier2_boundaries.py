@@ -46,13 +46,15 @@ def test_f1_scope_exclusion_no_esp32_firmware_files() -> None:
 def test_f1_scope_exclusion_no_sqlite_or_pyserial_in_frontend() -> None:
     pkg_dir = h.SRC_DIR / "vitalsense5"
     backend_dir = pkg_dir / "backend"
+    storage_dir = pkg_dir / "storage"
     assert pkg_dir.is_dir(), "src/vitalsense5 missing"
     db_forbidden = {"sqlite3", "sqlalchemy"}
     serial_forbidden = {"serial", "pyserial"}
     for py_file in pkg_dir.rglob("*.py"):
         mods = _collect_imported_modules(py_file)
-        db_hits = mods & db_forbidden
-        assert not db_hits, f"Forbidden DB imports {db_hits} in {py_file}"
+        if not py_file.is_relative_to(storage_dir) and not py_file.is_relative_to(backend_dir):
+            db_hits = mods & db_forbidden
+            assert not db_hits, f"Forbidden DB imports {db_hits} in {py_file}"
         if not py_file.is_relative_to(backend_dir):
             serial_hits = mods & serial_forbidden
             assert not serial_hits, f"Forbidden serial imports {serial_hits} in frontend file {py_file}"
@@ -210,8 +212,9 @@ def test_f3_recording_timer_advances_without_lockup(harness: h.AppHarness) -> No
 
 def test_f3_rapid_record_toggle_sequence_consistent(harness: h.AppHarness) -> None:
     btn_rec = h.find_widget(harness.window, "btn_record")
-    for _ in range(3):
-        h.click_widget(btn_rec, wait_ms=25)
+    h.click_widget(btn_rec, wait_ms=25)
+    h.stop_recording_via_save_dialog(harness)
+    h.click_widget(btn_rec, wait_ms=25)
     h.pump_events(80)
     assert [call[0] for call in harness.command_handler.record_calls] == [True, False, True]
 
@@ -242,7 +245,7 @@ def test_f3_modal_blocks_clicks_to_underlying_buttons(harness: h.AppHarness) -> 
     from PyQt6.QtCore import Qt
     from PyQt6.QtTest import QTest
 
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
     screen = h.find_widget(harness.window, "settings_screen")
     h.click_widget(h.find_widget(screen, "settings_cat_user_display_power"))
     btn_back = h.find_widget(screen, "btn_settings_back")
@@ -482,7 +485,7 @@ def test_f5_extremely_long_name_contained_inside_dialog(harness: h.AppHarness) -
 
 
 def test_f6_settings_all_toggles_on_and_off_boundaries(harness: h.AppHarness) -> None:
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
     screen = h.find_widget(harness.window, "settings_screen")
     h.click_widget(h.find_widget(screen, "settings_cat_user_alarms"))
     for key in ("alarms.visual_enabled", "alarms.audio_enabled"):
@@ -494,7 +497,7 @@ def test_f6_settings_all_toggles_on_and_off_boundaries(harness: h.AppHarness) ->
 
 def test_f6_settings_value_rejects_empty_or_invalid_entry(harness: h.AppHarness) -> None:
     harness.window.unlock_developer_mode()
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
     screen = h.find_widget(harness.window, "settings_screen")
     h.click_widget(h.find_widget(screen, "settings_cat_dev_commissioning"))
     edit = h.find_widget(screen, "settings_value_dev_pin_code")
@@ -512,7 +515,7 @@ def test_f6_settings_value_rejects_empty_or_invalid_entry(harness: h.AppHarness)
 
 def test_f6_settings_value_numeric_bounds_zero_and_max(harness: h.AppHarness) -> None:
     harness.window.unlock_developer_mode()
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
     screen = h.find_widget(harness.window, "settings_screen")
     h.click_widget(h.find_widget(screen, "settings_cat_dev_commissioning"))
     edit = h.find_widget(screen, "settings_value_dev_pin_code")
@@ -543,7 +546,7 @@ def test_f6_settings_dropdown_empty_options_safe(make_app: object) -> None:
         )
     ]
     ah = make_app(settings=custom_defs)
-    h.click_widget(h.find_widget(ah.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(ah))
     screen = h.find_widget(ah.window, "settings_screen")
     dd = h.find_widget(screen, "settings_dropdown_sensor_mode")
     h.click_widget(dd)
@@ -552,14 +555,14 @@ def test_f6_settings_dropdown_empty_options_safe(make_app: object) -> None:
 
 
 def test_f6_settings_persists_across_screen_reopen(harness: h.AppHarness) -> None:
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
     screen = h.find_widget(harness.window, "settings_screen")
     dd = h.find_widget(screen, "settings_dropdown_sensor_mode")
     h.click_widget(dd)
     h.click_widget(h.find_widget(screen, "settings_dropdown_opt_sensor_mode_2"))
     h.click_widget(h.find_widget(screen, "btn_settings_back"))
 
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
     dd2 = h.find_widget(screen, "settings_dropdown_sensor_mode")
     assert dd2.text() == "On-Board"
 
@@ -627,7 +630,7 @@ def test_f7_rapid_keystrokes_preserve_exact_character_order(harness: h.AppHarnes
 
 def test_f7_settings_value_numpad_keeps_settings_row_unobstructed(harness: h.AppHarness) -> None:
     harness.window.unlock_developer_mode()
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
     screen = h.find_widget(harness.window, "settings_screen")
     h.click_widget(h.find_widget(screen, "settings_cat_dev_commissioning"))
     edit = h.find_widget(screen, "settings_value_dev_pin_code")

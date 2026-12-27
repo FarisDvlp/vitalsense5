@@ -543,7 +543,7 @@ def find_overlay(harness_or_window: Any, object_name: str, require_visible: bool
     """Locate a modal/overlay by objectName inside MainWindow or top-level QDialogs."""
     from PyQt6.QtWidgets import QApplication, QWidget
 
-    window = harness_or_window.window if hasattr(harness_or_window, "window") else harness_or_window
+    window = _resolve_window(harness_or_window)
     candidates: list[Any] = []
     child = window.findChild(QWidget, object_name)
     if child is not None:
@@ -600,6 +600,50 @@ def widget_rect_in_window(widget: Any, window: Any) -> Any:
 
     top_left = widget.mapTo(window, QPoint(0, 0))
     return QRect(top_left, widget.size())
+
+
+def _resolve_window(harness_or_window: Any) -> Any:
+    """Extract MainWindow from AppHarness (ignoring QWidget.window() method)."""
+    cand = getattr(harness_or_window, "window", None)
+    if cand is not None and not callable(cand):
+        return cand
+    return harness_or_window
+
+
+def find_settings_button(harness_or_window: Any) -> Any:
+    """Locate the main-screen header Settings gear button (``btn_header_settings``)."""
+    window = _resolve_window(harness_or_window)
+    main_screen = find_widget(window, "main_screen")
+    return find_widget(main_screen, "btn_header_settings")
+
+
+def open_settings_screen(harness_or_window: Any) -> Any:
+    """Open SettingsScreen from MainScreen via the header gear icon and return it."""
+    window = _resolve_window(harness_or_window)
+    click_widget(find_settings_button(window))
+    return find_widget(window, "settings_screen")
+
+
+def stop_recording_via_save_dialog(
+    harness_or_window: Any,
+    *,
+    discard: bool = False,
+    notes: str = "",
+) -> Any:
+    """Stop an active recording via ``btn_record`` and confirm in ``save_measurement_dialog``."""
+    window = _resolve_window(harness_or_window)
+    btn_rec = find_widget(window, "btn_record")
+    click_widget(btn_rec)
+    dlg = wait_until(
+        lambda: find_overlay(window, "save_measurement_dialog", require_visible=True),
+        description="save_measurement_dialog visible",
+    )
+    if notes:
+        notes_edit = find_line_edit(find_widget(dlg, "input_measurement_notes"))
+        notes_edit.setText(notes)
+    action_name = "btn_measurement_discard" if discard else "btn_measurement_save"
+    click_widget(find_widget(dlg, action_name))
+    return dlg
 
 
 def click_widget(widget: Any, pos: Any = None, wait_ms: int = 35) -> None:

@@ -83,7 +83,7 @@ def test_w02_live_icu_monitoring_settings_and_snapshot_record_session(harness: h
     frame2 = h.grab_image(ppg)
     assert h.images_differ(frame1, frame2)
 
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
     screen = h.find_widget(harness.window, "settings_screen")
     assert screen is not None and screen.isVisible()
     h.click_widget(h.find_widget(screen, "settings_dropdown_sensor_mode"))
@@ -92,7 +92,7 @@ def test_w02_live_icu_monitoring_settings_and_snapshot_record_session(harness: h
     h.click_widget(h.find_widget(screen, "settings_toggle_alarms_visual_enabled"))
     h.click_widget(h.find_widget(screen, "btn_settings_back"))
 
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
     assert h.find_widget(screen, "settings_toggle_alarms_visual_enabled").text() == "OFF"
     h.click_widget(h.find_widget(screen, "settings_cat_user_sensor"))
     assert h.find_widget(screen, "settings_dropdown_sensor_mode").text() == "Finger Clip"
@@ -104,7 +104,7 @@ def test_w02_live_icu_monitoring_settings_and_snapshot_record_session(harness: h
     h.pump_events(150)
     assert btn_rec.text() == "RECORDING..."
     assert h.find_widget(harness.window, "lbl_recording_timer").isVisible()
-    h.click_widget(btn_rec)
+    h.stop_recording_via_save_dialog(harness)
     assert [c[0] for c in harness.command_handler.record_calls] == [True, False]
     assert btn_rec.text() == "RECORD"
     assert not h.find_widget(harness.window, "lbl_recording_timer").isVisible()
