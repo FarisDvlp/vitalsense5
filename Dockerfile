@@ -10,9 +10,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Runtime libs & timezone data (scientific wheels are prebuilt for linux/amd64)
+# Runtime libs, sqlite3 CLI (for online WAL backups), & timezone data
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    sqlite3 \
     tzdata \
     && rm -rf /var/lib/apt/lists/*
 

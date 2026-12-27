@@ -53,6 +53,10 @@ def test_web_frontend_static_assets_and_api_coexistence(tmp_path: Path) -> None:
         health = client.get("/api/health")
         assert health.status_code == 200
         assert health.json()["status"] == "ok"
+        assert health.headers.get("x-content-type-options") == "nosniff"
+        assert health.headers.get("x-frame-options") == "DENY"
+        assert health.headers.get("referrer-policy") == "strict-origin-when-cross-origin"
+        assert health.headers.get("cache-control") == "no-store"
 
         docs = client.get("/docs")
         assert docs.status_code == 200
