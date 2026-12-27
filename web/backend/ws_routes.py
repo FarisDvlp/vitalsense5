@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -51,6 +52,9 @@ async def ws_ingest_device(
         esp32_connected=True,
     )
 
+    last_db_write_ts = time.monotonic()
+    last_db_status: tuple[int, bool, bool] | None = None
+
     try:
         while True:
             msg: dict[str, Any] = await websocket.receive_json()
@@ -74,15 +78,23 @@ async def ws_ingest_device(
                 st = msg.get("status") if isinstance(msg.get("status"), dict) else {}
                 vitals = msg.get("vitals") if isinstance(msg.get("vitals"), dict) else {}
                 waveform = msg.get("waveform") if isinstance(msg.get("waveform"), list) else []
-                db.upsert_device(
-                    device_id=device_id,
-                    device_type="rpi5",
-                    label=label,
-                    is_online=True,
-                    battery_pct=int(st.get("battery_pct", 0)),
-                    uart_connected=bool(st.get("uart_connected", True)),
-                    esp32_connected=bool(st.get("esp32_connected", True)),
-                )
+                batt_pct = int(st.get("battery_pct", 0))
+                uart_ok = bool(st.get("uart_connected", True))
+                esp_ok = bool(st.get("esp32_connected", True))
+                status_tuple = (batt_pct, uart_ok, esp_ok)
+                now_mono = time.monotonic()
+                if status_tuple != last_db_status or (now_mono - last_db_write_ts) >= 5.0:
+                    db.upsert_device(
+                        device_id=device_id,
+                        device_type="rpi5",
+                        label=label,
+                        is_online=True,
+                        battery_pct=batt_pct,
+                        uart_connected=uart_ok,
+                        esp32_connected=esp_ok,
+                    )
+                    last_db_status = status_tuple
+                    last_db_write_ts = now_mono
                 update = {
                     "type": "dashboard_update",
                     "device_id": device_id,
@@ -91,9 +103,9 @@ async def ws_ingest_device(
                     "waveform": waveform,
                     "status": {
                         "is_online": True,
-                        "uart_connected": bool(st.get("uart_connected", True)),
-                        "esp32_connected": bool(st.get("esp32_connected", True)),
-                        "battery_pct": int(st.get("battery_pct", 0)),
+                        "uart_connected": uart_ok,
+                        "esp32_connected": esp_ok,
+                        "battery_pct": batt_pct,
                         "sensor_source": str(st.get("sensor_source", "onboard")),
                         "finger_detected": bool(st.get("finger_detected", True)),
                     },

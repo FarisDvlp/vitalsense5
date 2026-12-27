@@ -22,6 +22,8 @@
     activePatientId: "",
     latestVitals: {},
     latestStatus: null,
+    _lastStatusKey: "",
+    _lastVitalsKey: "",
     recordingActive: false,
     recordingSessionId: null,
     recordingStartedAtMs: 0,
@@ -488,6 +490,8 @@
     }
     if (state.renderer) state.renderer.clear();
     state.latestStatus = null;
+    state._lastStatusKey = "";
+    state._lastVitalsKey = "";
     resetVitalsDisplay();
 
     if (!state.selectedDeviceId) return;
@@ -527,6 +531,8 @@
     if (!msg) return;
     if (msg.type === "device_offline") {
       state.latestStatus = { is_online: false };
+      state._lastStatusKey = "";
+      state._lastVitalsKey = "";
       updateDeviceOfflineUI(false, null);
       resetVitalsDisplay();
       if (state.activeView === "devices") renderDevicesTable();
@@ -535,9 +541,24 @@
     if (msg.type === "dashboard_update") {
       const st = msg.status || {};
       state.latestStatus = st;
-      updateDeviceOfflineUI(Boolean(st.is_online !== false), st);
+      const statusKey = JSON.stringify([
+        st.is_online !== false,
+        Boolean(st.uart_connected),
+        Boolean(st.esp32_connected),
+        st.battery_pct,
+        st.sensor_source,
+        st.finger_detected,
+      ]);
+      if (statusKey !== state._lastStatusKey) {
+        state._lastStatusKey = statusKey;
+        updateDeviceOfflineUI(Boolean(st.is_online !== false), st);
+      }
       if (msg.vitals) {
-        updateVitalsDisplay(msg.vitals);
+        const vitalsKey = JSON.stringify(msg.vitals);
+        if (vitalsKey !== state._lastVitalsKey) {
+          state._lastVitalsKey = vitalsKey;
+          updateVitalsDisplay(msg.vitals);
+        }
       }
       if (Array.isArray(msg.waveform) && msg.waveform.length > 0 && state.renderer) {
         state.renderer.appendSamples(msg.waveform);
@@ -620,6 +641,7 @@
 
   function resetVitalsDisplay() {
     state.latestVitals = {};
+    state._lastVitalsKey = "";
     ["val_prv", "val_rr", "val_pi", "val_spo2", "val_bp_sys", "val_bp_dia", "val_pr"].forEach(
       (id) => {
         $(id).textContent = "--";

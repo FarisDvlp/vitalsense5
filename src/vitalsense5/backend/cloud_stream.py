@@ -94,7 +94,7 @@ class CloudStreamWorker:
         server_url: str = "http://127.0.0.1:8000",
         device_id: str = "rpi5-main",
         api_key: str = "",
-        flush_interval_s: float = 0.1,
+        flush_interval_s: float = 0.04,
         max_buffered_samples: int = 1000,
     ) -> None:
         self._lock = threading.Lock()
@@ -242,6 +242,7 @@ class CloudStreamWorker:
                 async with websockets.connect(
                     ws_url,
                     additional_headers=headers,
+                    user_agent_header="VitalSense5-RPi5/1.0",
                     ping_interval=20,
                     ping_timeout=20,
                     open_timeout=10,
@@ -251,6 +252,7 @@ class CloudStreamWorker:
                         self._connected = True
                     logger.info("CloudStreamWorker connected to %s", ws_url)
                     ticks_since_send = 0
+                    heartbeat_ticks = max(1, int(round(1.0 / self._flush_interval_s)))
                     while not self._stop_event.is_set():
                         with self._lock:
                             need_reconnect = self._reconnect_flag or not self._enabled
@@ -258,7 +260,9 @@ class CloudStreamWorker:
                             break
                         payload = self.drain_payload()
                         ticks_since_send += 1
-                        if payload is not None and (payload["waveform"] or ticks_since_send >= 10):
+                        if payload is not None and (
+                            payload["waveform"] or ticks_since_send >= heartbeat_ticks
+                        ):
                             await ws.send(json.dumps(payload, separators=(",", ":")))
                             ticks_since_send = 0
                         await asyncio.sleep(self._flush_interval_s)

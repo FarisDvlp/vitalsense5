@@ -34,7 +34,11 @@ def _default_post_json(
     headers: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     body = json.dumps(payload, separators=(",", ":"), default=str).encode("utf-8")
-    req_headers = {"Content-Type": "application/json"}
+    req_headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "VitalSense5-RPi5/1.0",
+    }
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(
@@ -321,6 +325,12 @@ class CloudSyncWorker:
                     )
         except Exception:
             pass
+        logger.warning(
+            "CloudSyncWorker sync failed (%s -> %s): %s",
+            self._server_url,
+            next_state.value,
+            error_msg,
+        )
         with self._lock:
             self._last_error = error_msg
             self._cloud_state = next_state

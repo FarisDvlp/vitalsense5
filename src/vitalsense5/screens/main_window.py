@@ -40,6 +40,7 @@ from vitalsense5.contracts import (
     AlarmLevel,
     AuthPort,
     AuthSession,
+    CloudState,
     DeviceStatus,
     DiagnosticsPort,
     DiagnosticsSnapshot,
@@ -1695,11 +1696,25 @@ class MainWindow(QMainWindow):
 
         try:
             status = self._vital_port.device_status()
-            if (
-                self._cloud_sync_worker is not None
-                and getattr(self._cloud_sync_worker, "enabled", False)
-            ):
-                status = replace(status, cloud_state=self._cloud_sync_worker.cloud_state)
+            sync_on = self._cloud_sync_worker is not None and getattr(
+                self._cloud_sync_worker, "enabled", False
+            )
+            stream_connected = (
+                self._cloud_stream_worker is not None
+                and self._cloud_stream_enabled
+                and bool(getattr(self._cloud_stream_worker, "is_connected", False))
+            )
+            if sync_on:
+                sync_state = self._cloud_sync_worker.cloud_state
+                if sync_state == CloudState.OFFLINE and stream_connected:
+                    status = replace(status, cloud_state=CloudState.ONLINE)
+                else:
+                    status = replace(status, cloud_state=sync_state)
+            elif self._cloud_stream_worker is not None and self._cloud_stream_enabled:
+                status = replace(
+                    status,
+                    cloud_state=CloudState.ONLINE if stream_connected else CloudState.OFFLINE,
+                )
             self._last_status = status
             if hasattr(cur_screen, "update_device_status"):
                 cur_screen.update_device_status(status)  # type: ignore[union-attr]

@@ -30,6 +30,12 @@
       this.hasData = false;
       this.recentHistory = [];
 
+      // Smooth 60 FPS paced jitter buffer
+      this._queue = [];
+      this._queueHead = 0;
+      this._sampleCredit = 0;
+      this._lastRafMs = null;
+
       this._rafId = null;
       this._dirty = true;
       this._width = 0;
@@ -69,14 +75,48 @@
       for (let i = 0; i < samples.length; i++) {
         const v = Number(samples[i]);
         if (!Number.isFinite(v)) continue;
-        const clamped = Math.max(-1.0, Math.min(1.0, v));
+        this._queue.push(Math.max(-1.0, Math.min(1.0, v)));
+      }
+      // Prevent unbounded latency pile-up (e.g., backgrounded browser tab)
+      const maxBacklog = Math.round(this.sampleRateHz * 1.5);
+      const keepNewest = Math.round(this.sampleRateHz * 0.25);
+      const queued = this._queue.length - this._queueHead;
+      if (queued > maxBacklog) {
+        this._queueHead = this._queue.length - keepNewest;
+      }
+    }
+
+    _drainPaced(dtSec) {
+      const queued = this._queue.length - this._queueHead;
+      if (queued <= 0) {
+        this._sampleCredit = 0;
+        return;
+      }
+      const targetCushion = Math.round(this.sampleRateHz * 0.08);
+      let rate = this.sampleRateHz;
+      if (queued > targetCushion) {
+        rate += (queued - targetCushion) * 3.0;
+      } else if (queued < Math.floor(targetCushion * 0.5)) {
+        rate *= 0.9;
+      }
+      this._sampleCredit += rate * dtSec;
+      const count = Math.min(queued, Math.floor(this._sampleCredit));
+      if (count <= 0) return;
+      this._sampleCredit -= count;
+
+      for (let i = 0; i < count; i++) {
+        const clamped = this._queue[this._queueHead++];
         this.ring[this.writeIdx] = clamped;
         this.writeIdx = (this.writeIdx + 1) % this.capacity;
         this.recentHistory.push(clamped);
-        if (this.recentHistory.length > this.capacity) {
-          this.recentHistory.shift();
-        }
         this.hasData = true;
+      }
+      if (this.recentHistory.length > this.capacity * 2) {
+        this.recentHistory = this.recentHistory.slice(this.recentHistory.length - this.capacity);
+      }
+      if (this._queueHead > 1024) {
+        this._queue = this._queue.slice(this._queueHead);
+        this._queueHead = 0;
       }
       // Blank ahead for clinical sweep erase bar
       for (let g = 0; g < this.gapCount; g++) {
@@ -97,12 +137,23 @@
       this.writeIdx = 0;
       this.hasData = false;
       this.recentHistory = [];
+      this._queue = [];
+      this._queueHead = 0;
+      this._sampleCredit = 0;
+      this._lastRafMs = null;
       this._dirty = true;
     }
 
     start() {
       if (this._rafId !== null) return;
-      const tick = () => {
+      this._lastRafMs = null;
+      const tick = (nowMs) => {
+        const dtSec =
+          this._lastRafMs === null
+            ? 1 / 60
+            : Math.min(0.1, Math.max(0, (nowMs - this._lastRafMs) / 1000));
+        this._lastRafMs = nowMs;
+        this._drainPaced(dtSec);
         if (this._dirty) {
           this.draw();
           this._dirty = false;
