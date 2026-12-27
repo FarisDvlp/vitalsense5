@@ -62,6 +62,12 @@ class SessionStartRequest(BaseModel):
 
 class SessionSaveRequest(BaseModel):
     prv_ms: float | None = None
+    prv_mean_ms: float | None = None
+    prv_sdnn_ms: float | None = None
+    prv_pnn50_pct: float | None = None
+    prv_lf_ms2: float | None = None
+    prv_hf_ms2: float | None = None
+    prv_lf_hf_ratio: float | None = None
     rr_brpm: float | None = None
     pi_percent: float | None = None
     spo2_percent: float | None = None
@@ -345,6 +351,12 @@ def create_web_app(
                 "operator_user_id": user["id"],
                 "record_type": "manual_save",
                 "prv_ms": body.prv_ms,
+                "prv_mean_ms": body.prv_mean_ms,
+                "prv_sdnn_ms": body.prv_sdnn_ms,
+                "prv_pnn50_pct": body.prv_pnn50_pct,
+                "prv_lf_ms2": body.prv_lf_ms2,
+                "prv_hf_ms2": body.prv_hf_ms2,
+                "prv_lf_hf_ratio": body.prv_lf_hf_ratio,
                 "rr_brpm": body.rr_brpm,
                 "pi_percent": body.pi_percent,
                 "spo2_percent": body.spo2_percent,

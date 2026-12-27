@@ -12,10 +12,9 @@ from fastapi import WebSocket
 import numpy as np
 
 from vitalsense5.algorithms.core.edge_pipeline import PPGEdgePipeline
-from vitalsense5.algorithms.core.morphology import detect_systolic_peaks
 from vitalsense5.algorithms.core.preprocessing import (
-    apply_bandpass_filter,
-    orient_ppg_polarity,
+    estimate_effective_sample_rate,
+    estimate_fast_warmup_bpm,
 )
 from vitalsense5.backend.oximetry_bridge import OximetryWindowEstimator
 
@@ -83,6 +82,12 @@ class ESP32DeviceProcessor:
         self._battery_pct = 95
         self._latest_vitals: dict[str, Any] = {
             "prv_ms": None,
+            "prv_mean_ms": None,
+            "prv_sdnn_ms": None,
+            "prv_pnn50_pct": None,
+            "prv_lf_ms2": None,
+            "prv_hf_ms2": None,
+            "prv_lf_hf_ratio": None,
             "rr_brpm": None,
             "pi_percent": None,
             "spo2_percent": None,
@@ -91,32 +96,10 @@ class ESP32DeviceProcessor:
             "bpm": None,
         }
 
-    def _fast_warmup_bpm(self, ir_arr: np.ndarray) -> int | None:
+    def _fast_warmup_bpm(self, ir_arr: np.ndarray, *, fs: float | None = None) -> int | None:
+        eff_fs = float(fs) if fs is not None and fs > 0.0 else self._fs
         try:
-            if float(np.std(ir_arr)) < 1e-6:
-                return None
-            filt = apply_bandpass_filter(
-                ir_arr, lowcut=0.5, highcut=8.0, fs=self._fs, order=4
-            )
-            _, oriented_filt, _ = orient_ppg_polarity(
-                ir_arr, filtered_signal=filt, fs=self._fs
-            )
-            std_f = float(np.std(oriented_filt))
-            if std_f < 1e-8:
-                return None
-            norm_f = (oriented_filt - float(np.mean(oriented_filt))) / std_f
-            peaks = detect_systolic_peaks(norm_f, fs=self._fs, min_distance_sec=0.25)
-            if len(peaks) < 3:
-                return None
-            ppi_ms = np.diff(peaks) * (1000.0 / self._fs)
-            valid_ppi = ppi_ms[(ppi_ms >= 250.0) & (ppi_ms <= 2000.0)]
-            if len(valid_ppi) < 2:
-                return None
-            med_ppi = float(np.median(valid_ppi))
-            if med_ppi <= 0.0 or not math.isfinite(med_ppi):
-                return None
-            bpm = int(round(60000.0 / med_ppi))
-            return bpm if 30 <= bpm <= 220 else None
+            return estimate_fast_warmup_bpm(ir_arr, fs=eff_fs)
         except Exception:
             return None
 
@@ -127,16 +110,26 @@ class ESP32DeviceProcessor:
             ts_arr = np.array(self._ts_buffer, dtype=np.int64)
             finger = self._finger_detected
 
-        if not finger or ir_arr.size < self._fast_bpm_samples:
+        if not finger or ir_arr.size < 100:
+            return dict(self._latest_vitals)
+
+        actual_fs = estimate_effective_sample_rate(ts_arr, nominal_fs=self._fs)
+        if ir_arr.size < max(100, int(round(actual_fs * 5.0))):
             return dict(self._latest_vitals)
 
         pi_pct: float | None = None
         spo2_pct: float | None = None
-        if ir_arr.size >= self._oximetry.window_samples and red_arr.size == ir_arr.size:
-            pi_pct, spo2_pct = self._oximetry.estimate_window(ir_arr, red_arr, ts_arr)
+        ox_min = max(1, int(round(actual_fs * 10.0)))
+        if ir_arr.size >= ox_min and red_arr.size == ir_arr.size:
+            pi_pct, spo2_pct = self._oximetry.estimate_window(ir_arr, red_arr, ts_arr, fs=actual_fs)
 
-        if ir_arr.size < self._window_samples:
-            bpm = self._fast_warmup_bpm(ir_arr)
+        elapsed_s = (
+            float(ts_arr[-1] - ts_arr[0]) / 1000.0
+            if ts_arr.size >= 2 and ts_arr[-1] > ts_arr[0]
+            else (ir_arr.size / actual_fs)
+        )
+        if ir_arr.size < self._window_samples and elapsed_s < 60.0:
+            bpm = self._fast_warmup_bpm(ir_arr, fs=actual_fs)
             with self._lock:
                 self._latest_vitals = {
                     **self._latest_vitals,
@@ -148,18 +141,29 @@ class ESP32DeviceProcessor:
 
         res = self._pipeline.process_window(
             ir_arr,
-            fs=self._fs,
+            fs=actual_fs,
             demographics=demographics,
         )
         rr_d = res.get("rr", {})
         prv_d = res.get("prv", {})
         bp_d = res.get("bp", {})
 
-        prv_ms = (
-            round(float(prv_d["rmssd"]), 1)
-            if prv_d.get("is_valid") and math.isfinite(float(prv_d.get("rmssd", 0.0)))
-            else None
-        )
+        def _prv_float(key: str, digits: int = 1) -> float | None:
+            if not prv_d.get("is_valid"):
+                return None
+            raw_v = prv_d.get(key)
+            if raw_v is None:
+                return None
+            val = float(raw_v)
+            return round(val, digits) if math.isfinite(val) else None
+
+        prv_ms = _prv_float("rmssd", 1)
+        prv_mean_ms = _prv_float("mean_ppi", 1)
+        prv_sdnn_ms = _prv_float("sdppi", 1)
+        prv_pnn50_pct = _prv_float("pppi50", 1)
+        prv_lf_ms2 = _prv_float("lf", 1)
+        prv_hf_ms2 = _prv_float("hf", 1)
+        prv_lf_hf_ratio = _prv_float("lf_hf_ratio", 2)
         rr_brpm = (
             round(float(rr_d["rr_bpm"]), 1)
             if rr_d.get("is_valid") and math.isfinite(float(rr_d.get("rr_bpm", 0.0)))
@@ -179,12 +183,18 @@ class ESP32DeviceProcessor:
         bpm = (
             int(round(60000.0 / mean_ppi))
             if mean_ppi > 0.0 and math.isfinite(mean_ppi)
-            else self._fast_warmup_bpm(ir_arr)
+            else self._fast_warmup_bpm(ir_arr, fs=actual_fs)
         )
 
         with self._lock:
             self._latest_vitals = {
                 "prv_ms": prv_ms,
+                "prv_mean_ms": prv_mean_ms,
+                "prv_sdnn_ms": prv_sdnn_ms,
+                "prv_pnn50_pct": prv_pnn50_pct,
+                "prv_lf_ms2": prv_lf_ms2,
+                "prv_hf_ms2": prv_hf_ms2,
+                "prv_lf_hf_ratio": prv_lf_hf_ratio,
                 "rr_brpm": rr_brpm,
                 "pi_percent": pi_pct,
                 "spo2_percent": spo2_pct,
@@ -210,6 +220,7 @@ class ESP32DeviceProcessor:
             self._red_buffer.clear()
             self._ts_buffer.clear()
             self._normalizer.reset()
+            self._pipeline.reset()
             self._latest_vitals = {k: None for k in self._latest_vitals}
             return None
 

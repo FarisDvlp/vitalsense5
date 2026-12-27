@@ -409,7 +409,22 @@ def test_weblab_forwarder_disabled_enabled_failure_and_retry(tmp_path: Path) -> 
         client.post(
             f"/api/sessions/{s2['id']}/save",
             headers=hdr,
-            json={"prv_ms": 60.0, "rr_brpm": 16.0, "pi_percent": 3.2, "spo2_percent": 98.5, "sbp_mmhg": 120, "dbp_mmhg": 80, "bpm": 72, "notes": "untuk weblab"},
+            json={
+                "prv_ms": 60.0,
+                "prv_mean_ms": 830.0,
+                "prv_sdnn_ms": 52.0,
+                "prv_pnn50_pct": 18.5,
+                "prv_lf_ms2": 320.0,
+                "prv_hf_ms2": 210.0,
+                "prv_lf_hf_ratio": 1.52,
+                "rr_brpm": 16.0,
+                "pi_percent": 3.2,
+                "spo2_percent": 98.5,
+                "sbp_mmhg": 120,
+                "dbp_mmhg": 80,
+                "bpm": 72,
+                "notes": "untuk weblab",
+            },
         )
         client.post(f"/api/sessions/{s2['id']}/finish", headers=hdr, json={"notes": "untuk weblab"})
 
@@ -418,6 +433,13 @@ def test_weblab_forwarder_disabled_enabled_failure_and_retry(tmp_path: Path) -> 
         assert req_url == "https://weblab.example.org/api/ingest"
         assert req_hdrs.get("authorization") == "Bearer secret-lab-key"
         assert req_body["metrics"]["spo2_percent"] == 98.5
+        assert req_body["metrics"]["prv_ms"] == 60.0
+        assert req_body["metrics"]["prv_mean_ms"] == 830.0
+        assert req_body["metrics"]["prv_sdnn_ms"] == 52.0
+        assert req_body["metrics"]["prv_pnn50_pct"] == 18.5
+        assert req_body["metrics"]["prv_lf_ms2"] == 320.0
+        assert req_body["metrics"]["prv_hf_ms2"] == 210.0
+        assert req_body["metrics"]["prv_lf_hf_ratio"] == 1.52
         assert req_body["notes"] == "untuk weblab"
 
         logs = client.get("/api/weblab/logs", headers=hdr).json()

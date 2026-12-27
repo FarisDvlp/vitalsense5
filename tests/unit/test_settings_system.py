@@ -203,6 +203,11 @@ def test_serial_adapter_uart_tx_commands_ack_err_and_timeout() -> None:
 
 
 def test_serial_adapter_pipeline_knobs_and_sqi_gate_bypass() -> None:
+    store = InMemorySettingsStore()
+    bp_defn = store.get_definition("pipeline.bp_algorithm")
+    assert bp_defn.default == "blend"
+    assert tuple(bp_defn.options) == ("blend", "ridge", "xgboost")
+
     pipe_engine = PPGEdgePipeline(fs=200.0, use_pure_python=True)
     adapter = SerialVitalAdapter(pipeline=pipe_engine)
 
@@ -211,15 +216,17 @@ def test_serial_adapter_pipeline_knobs_and_sqi_gate_bypass() -> None:
         ppg_channel="IR (AC)",
         sqi_gate_enabled=False,
         heartbeat_timeout_s=4.5,
+        bp_algorithm="ridge",
     )
     assert adapter._inference_interval_s == 2.0  # noqa: SLF001
     assert adapter._ppg_channel == "IR (AC)"  # noqa: SLF001
     assert adapter._heartbeat_timeout_s == 4.5  # noqa: SLF001
     assert pipe_engine.sqi_gate_enabled is False
+    assert pipe_engine.bp_estimator.algorithm == "ridge"
 
     # Verify noisy signal is NOT rejected by SQI when sqi_gate_enabled=False
     rng = np.random.default_rng(42)
-    noisy = rng.normal(loc=50000.0, scale=2000.0, size=2000)
+    noisy = rng.normal(loc=50000.0, scale=2000.0, size=3000)
     res_bypassed = pipe_engine.process_window(noisy, fs=200.0)
     assert "SQI_REJECTED" not in res_bypassed["status"]
 
@@ -519,7 +526,553 @@ def test_led_current_250ms_debounce_coalescing(qapp: QApplication) -> None:
         assert led_cmds_after[0] == {"cmd": "set_led_current", "red": 48, "ir": 44}
     finally:
         win.close()
-        adapter.stop()
+
+
+
+def test_linux_rpi_wifi_nmcli_parsing_and_sudo_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify nmcli terse parsing (escaped colons), dedupe, saved reconnect, hidden connect, and sudo fallback."""
+    import subprocess
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    calls: list[list[str]] = []
+
+    def _fake_which(name: str) -> str | None:
+        if name == "nmcli":
+            return "/usr/bin/nmcli"
+        if name == "sudo":
+            return "/usr/bin/sudo"
+        return None
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        # Simulate Polkit denial when turning radio off without sudo
+        if cmd == ["/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(
+                cmd, returncode=10, stdout="", stderr="Error: Not authorized to control networking."
+            )
+        if cmd == ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+        if "radio" in cmd and "wifi" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="enabled\n", stderr="")
+        if cmd[-3:] == ["connection", "show"] or cmd[-2:] == ["connection", "show"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout="My\\:Home:802-11-wireless\nWired connection 1:802-3-ethernet\n",
+                stderr="",
+            )
+        if "list" in cmd and "IN-USE,SSID,SIGNAL,SECURITY" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout=(
+                    "*:My\\:Home:75:WPA2\n"
+                    " :My\\:Home:60:WPA2\n"
+                    " :Hospital-Guest:82:\n"
+                    " :Clinic-5G:90:WPA2\n"
+                    " ::40:WPA2\n"
+                ),
+                stderr="",
+            )
+        if "list" in cmd and "ACTIVE,SSID,SIGNAL" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="yes:My\\:Home:75\nno:Clinic-5G:90\n", stderr="")
+        if cmd[-2:] == ["dev", "status"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="wlan0:wifi:connected\n", stderr="")
+        if "IP4.ADDRESS" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="IP4.ADDRESS[1]:192.168.1.55/24\n", stderr="")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", _fake_which)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    ctrl = LinuxRPiSystemControl()
+
+    st = ctrl.get_wifi_status()
+    assert st.enabled is True
+    assert st.connected is True
+    assert st.ssid == "My:Home"
+    assert st.ip_address == "192.168.1.55"
+    assert st.signal == 75
+
+    ok_scan, nets, _ = ctrl.scan_wifi_networks()
+    assert ok_scan is True
+    assert [n.ssid for n in nets] == ["My:Home", "Clinic-5G", "Hospital-Guest"]
+    assert nets[0].in_use is True and nets[0].saved is True and nets[0].signal == 75
+    assert nets[2].security == ""
+
+    # Sudo fallback when nmcli returns permission error
+    ok_off, msg_off = ctrl.set_wifi_enabled(False)
+    assert ok_off is True and "OFF" in msg_off
+    assert ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"] in calls
+
+    # Saved reconnect without password uses `connection up id`
+    calls.clear()
+    ok_re, _ = ctrl.connect_wifi("My:Home", password="")
+    assert ok_re is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "up", "id", "My:Home"] for c in calls)
+
+    # Hidden connect with password passes `password` and `hidden yes`
+    calls.clear()
+    ok_hid, _ = ctrl.connect_wifi("HiddenLab", password="secret-value", hidden=True)
+    assert ok_hid is True
+    assert any(
+        c == ["/usr/bin/nmcli", "dev", "wifi", "connect", "HiddenLab", "password", "secret-value", "hidden", "yes"]
+        for c in calls
+    )
+
+    ok_disc, _ = ctrl.disconnect_wifi()
+    assert ok_disc is True
+    assert any(c == ["/usr/bin/nmcli", "dev", "disconnect", "wlan0"] for c in calls)
+
+    ok_fgt, _ = ctrl.forget_wifi("My:Home")
+    assert ok_fgt is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "delete", "id", "My:Home"] for c in calls)
+
+
+def test_desktop_mock_wifi_state_transitions() -> None:
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+
+    sc = DesktopMockSystemControl()
+    st0 = sc.get_wifi_status()
+    assert st0.enabled is True and st0.connected is True and st0.ssid == "VitalSense-Lab"
+
+    ok_s, nets, _ = sc.scan_wifi_networks()
+    assert ok_s is True and len(nets) >= 3
+
+    ok_c, _ = sc.connect_wifi("Phone-Hotspot", password="pw123")
+    assert ok_c is True
+    assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+    ok_d, _ = sc.disconnect_wifi()
+    assert ok_d is True
+    assert sc.get_wifi_status().connected is False
+
+    ok_f, _ = sc.forget_wifi("Phone-Hotspot")
+    assert ok_f is True
+
+    ok_off, _ = sc.set_wifi_enabled(False)
+    assert ok_off is True
+    assert sc.get_wifi_status().enabled is False
+    ok_scan_off, nets_off, _ = sc.scan_wifi_networks()
+    assert ok_scan_off is False and nets_off == []
+
+
+def test_settings_screen_network_wifi_manager_ui(qapp: QApplication, tmp_path: Path) -> None:
+    import json
+    import time
+    from PyQt6.QtWidgets import QLabel, QPushButton
+    from vitalsense5.adapters.settings_store import JsonSettingsStore
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+    from vitalsense5.screens.settings_screen import SettingsScreen
+
+    settings_path = tmp_path / "settings.json"
+    store = JsonSettingsStore(path=settings_path)
+    sc = DesktopMockSystemControl()
+    screen = SettingsScreen(settings_store=store, system_control=sc)
+    try:
+        screen.select_category("user.cloud")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            if screen.findChild(QPushButton, "wifi_net_Phone_Hotspot") is not None:
+                break
+            time.sleep(0.02)
+
+        btn_net = screen.findChild(QPushButton, "wifi_net_Phone_Hotspot")
+        assert btn_net is not None
+        assert screen.findChild(QPushButton, "wifi_btn_scan") is not None
+        assert screen.findChild(QPushButton, "wifi_btn_manual") is not None
+
+        # Cloud settings remain present below the Wi-Fi card
+        assert "cloud_server_url" in dict(screen.get_value_line_edits())
+
+        # Tapping a network opens the inline connect panel and registers inputs for virtual keyboard
+        btn_net.click()
+        QApplication.processEvents()
+        edits = dict(screen.get_value_line_edits())
+        assert "wifi.ssid" in edits and "wifi.password" in edits
+        edits["wifi.password"].setText("SuperSecretWifiPass!")
+
+        btn_connect = screen.findChild(QPushButton, "wifi_btn_connect")
+        assert btn_connect is not None
+        btn_connect.click()
+
+        deadline = time.monotonic() + 2.0
+        while sc.get_wifi_status().ssid != "Phone-Hotspot" and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        QApplication.processEvents()
+        assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+        lbl_status = screen.findChild(QLabel, "lbl_wifi_status")
+        assert lbl_status is not None and "Phone-Hotspot" in lbl_status.text()
+
+        # Verify Wi-Fi password is never persisted in settings.json
+        if settings_path.is_file():
+            raw = settings_path.read_text(encoding="utf-8")
+            assert "SuperSecretWifiPass!" not in raw
+            data = json.loads(raw)
+            assert "wifi.password" not in data.get("values", data)
+    finally:
+        screen.close()
+
+
+def test_prebuilt_firmware_and_esp32_flash_update_actions(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import json
+    import subprocess
+    import time
+    from pathlib import Path
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    repo_root = Path(__file__).resolve().parents[2]
+    fw_bin = repo_root / "firmware" / "prebuilt" / "firmware.bin"
+    meta_path = repo_root / "firmware" / "prebuilt" / "metadata.json"
+    assert fw_bin.is_file() and fw_bin.stat().st_size > 100_000
+    assert meta_path.is_file()
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["uart_ota"] is True
+    assert isinstance(meta.get("md5"), str) and len(meta["md5"]) == 32
+    assert meta["chip"] == "esp32s3"
+    assert meta["flash_offset"] == "0x10000"
+    assert meta["fifo_config"] == "0x3F"
+    assert hashlib.sha256(fw_bin.read_bytes()).hexdigest() == meta["sha256"]
+
+    # 1. LinuxRPiSystemControl.flash_esp32_firmware and update_app_and_flash_esp32 command verification
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok", stderr="")
+
+    ctrl = LinuxRPiSystemControl()
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: "/dev/ttyACM0")
+    monkeypatch.setattr("vitalsense5.adapters.system_control._find_esptool_cmd", lambda: ["/usr/bin/esptool"])
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", lambda name: "/usr/bin/git" if name == "git" else None)
+    monkeypatch.setattr(LinuxRPiSystemControl, "_resolve_uart_port_and_baud", staticmethod(lambda: ("/dev/ttyAMA0", 460800)))
+
+    # 1) Primary UART OTA success path (without calling esptool)
+    import io
+    import struct
+    import sys
+    import types
+    import zlib
+
+    class _FakeSerial:
+        def __init__(self, port, baudrate, timeout=0.5, write_timeout=2.0):
+            self.port = port
+            self.baudrate = baudrate
+            self._rx = io.BytesIO()
+            self._buf = bytearray()
+            self._expected_size = 0
+            self._received = 0
+            self._chunks = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def reset_input_buffer(self):
+            pass
+
+        def reset_output_buffer(self):
+            pass
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+        def _push_line(self, obj: dict):
+            pos = self._rx.tell()
+            rest = self._rx.read()
+            self._rx = io.BytesIO(rest + (json.dumps(obj) + "\n").encode("utf-8"))
+            self._rx.seek(0)
+
+        def write(self, data: bytes):
+            self._buf.extend(data)
+            # Parse JSON command lines
+            if b"\n" in self._buf and not self._buf.startswith(b"\xaa\x55"):
+                line, rest = bytes(self._buf).split(b"\n", 1)
+                self._buf = bytearray(rest)
+                cmd = json.loads(line.decode("utf-8"))
+                if cmd.get("cmd") == "ota_begin":
+                    self._expected_size = int(cmd["size"])
+                    self._push_line({"type": "ack", "cmd": "ota_begin", "ok": 1, "chunk_size": 512})
+                return len(data)
+
+            # Parse binary chunk frames: [0xAA, 0x55, len_le, payload, crc32_le]
+            while len(self._buf) >= 8 and self._buf[0] == 0xAA and self._buf[1] == 0x55:
+                length = struct.unpack_from("<H", self._buf, 2)[0]
+                total = 4 + length + 4
+                if len(self._buf) < total:
+                    break
+                payload = bytes(self._buf[4 : 4 + length])
+                crc_got = struct.unpack_from("<I", self._buf, 4 + length)[0]
+                assert crc_got == (zlib.crc32(payload) & 0xFFFFFFFF)
+                del self._buf[:total]
+                self._received += length
+                self._chunks += 1
+                self._push_line({"type": "ack", "cmd": "ota_chunk", "ok": 1, "offset": self._received})
+                if self._received == self._expected_size:
+                    self._push_line({"type": "ack", "cmd": "ota_end", "ok": 1, "size": self._received})
+            return len(data)
+
+        def readline(self):
+            return self._rx.readline()
+
+    fake_serial_mod = types.SimpleNamespace(Serial=_FakeSerial)
+    monkeypatch.setitem(sys.modules, "serial", fake_serial_mod)
+
+    ok_uart, msg_uart = ctrl.flash_esp32_firmware()
+    assert ok_uart is True and "UART OTA" in msg_uart and "/dev/ttyAMA0" in msg_uart
+    assert recorded_cmds == []
+
+    # 2) Automatic USB-C esptool fallback when running ESP32 lacks UART OTA support
+    monkeypatch.setattr(
+        LinuxRPiSystemControl,
+        "_flash_via_uart_ota",
+        staticmethod(lambda *args, **kwargs: (False, "ESP32 rejected OTA: unknown_cmd", True)),
+    )
+
+    ok_flash, msg_flash = ctrl.flash_esp32_firmware()
+    assert ok_flash is True and "/dev/ttyACM0" in msg_flash
+    assert recorded_cmds[-1][:6] == ["/usr/bin/esptool", "--chip", "esp32s3", "--port", "/dev/ttyACM0", "--baud"]
+    assert "write_flash" in recorded_cmds[-1] and "0x10000" in recorded_cmds[-1]
+
+    recorded_cmds.clear()
+    ok_upd, msg_upd = ctrl.update_app_and_flash_esp32()
+    assert ok_upd is True and "restarting" in msg_upd.lower()
+    assert any("checkout" in c and "logs/vitalsense5.log" in c for c in recorded_cmds)
+    assert any("pull" in c and "--ff-only" in c for c in recorded_cmds)
+    assert any("pip" in c and "--no-deps" in c for c in recorded_cmds)
+    assert any("write_flash" in c and "0x10000" in c for c in recorded_cmds)
+
+    # Error guard: missing USB port during fallback
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: None)
+    ok_no_port, msg_no_port = ctrl.flash_esp32_firmware()
+    assert ok_no_port is False and "one-time USB-C flash" in msg_no_port
+
+    # 2. UI SettingsCoordinator action wiring via DesktopMockSystemControl
+    store = InMemorySettingsStore()
+    mock_sys = DesktopMockSystemControl()
+    win = create_app(settings_store=store, system_control=mock_sys, dev_mode=True, kiosk=False, tick_ms=100)
+    try:
+        win.settings_coordinator.execute_action("hw.flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while "flash_esp32" not in mock_sys.actions_triggered and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "flash_esp32" in mock_sys.actions_triggered
+
+        win.settings_coordinator.execute_action("hw.update_and_flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while (
+            "update_and_flash_esp32" not in mock_sys.actions_triggered
+            or "restart_app" not in mock_sys.actions_triggered
+        ) and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "update_and_flash_esp32" in mock_sys.actions_triggered
+        assert "restart_app" in mock_sys.actions_triggered
+    finally:
+        win.close()
+
+
+
+def test_linux_rpi_wifi_nmcli_parsing_and_sudo_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify nmcli terse parsing (escaped colons), dedupe, saved reconnect, hidden connect, and sudo fallback."""
+    import subprocess
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    calls: list[list[str]] = []
+
+    def _fake_which(name: str) -> str | None:
+        if name == "nmcli":
+            return "/usr/bin/nmcli"
+        if name == "sudo":
+            return "/usr/bin/sudo"
+        return None
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        # Simulate Polkit denial when turning radio off without sudo
+        if cmd == ["/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(
+                cmd, returncode=10, stdout="", stderr="Error: Not authorized to control networking."
+            )
+        if cmd == ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+        if "radio" in cmd and "wifi" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="enabled\n", stderr="")
+        if cmd[-3:] == ["connection", "show"] or cmd[-2:] == ["connection", "show"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout="My\\:Home:802-11-wireless\nWired connection 1:802-3-ethernet\n",
+                stderr="",
+            )
+        if "list" in cmd and "IN-USE,SSID,SIGNAL,SECURITY" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout=(
+                    "*:My\\:Home:75:WPA2\n"
+                    " :My\\:Home:60:WPA2\n"
+                    " :Hospital-Guest:82:\n"
+                    " :Clinic-5G:90:WPA2\n"
+                    " ::40:WPA2\n"
+                ),
+                stderr="",
+            )
+        if "list" in cmd and "ACTIVE,SSID,SIGNAL" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="yes:My\\:Home:75\nno:Clinic-5G:90\n", stderr="")
+        if cmd[-2:] == ["dev", "status"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="wlan0:wifi:connected\n", stderr="")
+        if "IP4.ADDRESS" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="IP4.ADDRESS[1]:192.168.1.55/24\n", stderr="")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", _fake_which)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    ctrl = LinuxRPiSystemControl()
+
+    st = ctrl.get_wifi_status()
+    assert st.enabled is True
+    assert st.connected is True
+    assert st.ssid == "My:Home"
+    assert st.ip_address == "192.168.1.55"
+    assert st.signal == 75
+
+    ok_scan, nets, _ = ctrl.scan_wifi_networks()
+    assert ok_scan is True
+    assert [n.ssid for n in nets] == ["My:Home", "Clinic-5G", "Hospital-Guest"]
+    assert nets[0].in_use is True and nets[0].saved is True and nets[0].signal == 75
+    assert nets[2].security == ""
+
+    # Sudo fallback when nmcli returns permission error
+    ok_off, msg_off = ctrl.set_wifi_enabled(False)
+    assert ok_off is True and "OFF" in msg_off
+    assert ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"] in calls
+
+    # Saved reconnect without password uses `connection up id`
+    calls.clear()
+    ok_re, _ = ctrl.connect_wifi("My:Home", password="")
+    assert ok_re is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "up", "id", "My:Home"] for c in calls)
+
+    # Hidden connect with password passes `password` and `hidden yes`
+    calls.clear()
+    ok_hid, _ = ctrl.connect_wifi("HiddenLab", password="secret-value", hidden=True)
+    assert ok_hid is True
+    assert any(
+        c == ["/usr/bin/nmcli", "dev", "wifi", "connect", "HiddenLab", "password", "secret-value", "hidden", "yes"]
+        for c in calls
+    )
+
+    ok_disc, _ = ctrl.disconnect_wifi()
+    assert ok_disc is True
+    assert any(c == ["/usr/bin/nmcli", "dev", "disconnect", "wlan0"] for c in calls)
+
+    ok_fgt, _ = ctrl.forget_wifi("My:Home")
+    assert ok_fgt is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "delete", "id", "My:Home"] for c in calls)
+
+
+def test_desktop_mock_wifi_state_transitions() -> None:
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+
+    sc = DesktopMockSystemControl()
+    st0 = sc.get_wifi_status()
+    assert st0.enabled is True and st0.connected is True and st0.ssid == "VitalSense-Lab"
+
+    ok_s, nets, _ = sc.scan_wifi_networks()
+    assert ok_s is True and len(nets) >= 3
+
+    ok_c, _ = sc.connect_wifi("Phone-Hotspot", password="pw123")
+    assert ok_c is True
+    assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+    ok_d, _ = sc.disconnect_wifi()
+    assert ok_d is True
+    assert sc.get_wifi_status().connected is False
+
+    ok_f, _ = sc.forget_wifi("Phone-Hotspot")
+    assert ok_f is True
+
+    ok_off, _ = sc.set_wifi_enabled(False)
+    assert ok_off is True
+    assert sc.get_wifi_status().enabled is False
+    ok_scan_off, nets_off, _ = sc.scan_wifi_networks()
+    assert ok_scan_off is False and nets_off == []
+
+
+def test_settings_screen_network_wifi_manager_ui(qapp: QApplication, tmp_path: Path) -> None:
+    import json
+    import time
+    from PyQt6.QtWidgets import QLabel, QPushButton
+    from vitalsense5.adapters.settings_store import JsonSettingsStore
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+    from vitalsense5.screens.settings_screen import SettingsScreen
+
+    settings_path = tmp_path / "settings.json"
+    store = JsonSettingsStore(path=settings_path)
+    sc = DesktopMockSystemControl()
+    screen = SettingsScreen(settings_store=store, system_control=sc)
+    try:
+        screen.select_category("user.cloud")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            if screen.findChild(QPushButton, "wifi_net_Phone_Hotspot") is not None:
+                break
+            time.sleep(0.02)
+
+        btn_net = screen.findChild(QPushButton, "wifi_net_Phone_Hotspot")
+        assert btn_net is not None
+        assert screen.findChild(QPushButton, "wifi_btn_scan") is not None
+        assert screen.findChild(QPushButton, "wifi_btn_manual") is not None
+
+        # Cloud settings remain present below the Wi-Fi card
+        assert "cloud_server_url" in dict(screen.get_value_line_edits())
+
+        # Tapping a network opens the inline connect panel and registers inputs for virtual keyboard
+        btn_net.click()
+        QApplication.processEvents()
+        edits = dict(screen.get_value_line_edits())
+        assert "wifi.ssid" in edits and "wifi.password" in edits
+        edits["wifi.password"].setText("SuperSecretWifiPass!")
+
+        btn_connect = screen.findChild(QPushButton, "wifi_btn_connect")
+        assert btn_connect is not None
+        btn_connect.click()
+
+        deadline = time.monotonic() + 2.0
+        while sc.get_wifi_status().ssid != "Phone-Hotspot" and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        QApplication.processEvents()
+        assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+        lbl_status = screen.findChild(QLabel, "lbl_wifi_status")
+        assert lbl_status is not None and "Phone-Hotspot" in lbl_status.text()
+
+        # Verify Wi-Fi password is never persisted in settings.json
+        if settings_path.is_file():
+            raw = settings_path.read_text(encoding="utf-8")
+            assert "SuperSecretWifiPass!" not in raw
+            data = json.loads(raw)
+            assert "wifi.password" not in data.get("values", data)
+    finally:
+        screen.close()
 
 
 def test_5x_tap_timing_boundaries(qapp: QApplication, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -568,6 +1121,553 @@ def test_5x_tap_timing_boundaries(qapp: QApplication, monkeypatch: pytest.Monkey
         assert ss.developer_unlocked
     finally:
         win.close()
+
+
+
+def test_linux_rpi_wifi_nmcli_parsing_and_sudo_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify nmcli terse parsing (escaped colons), dedupe, saved reconnect, hidden connect, and sudo fallback."""
+    import subprocess
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    calls: list[list[str]] = []
+
+    def _fake_which(name: str) -> str | None:
+        if name == "nmcli":
+            return "/usr/bin/nmcli"
+        if name == "sudo":
+            return "/usr/bin/sudo"
+        return None
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        # Simulate Polkit denial when turning radio off without sudo
+        if cmd == ["/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(
+                cmd, returncode=10, stdout="", stderr="Error: Not authorized to control networking."
+            )
+        if cmd == ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+        if "radio" in cmd and "wifi" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="enabled\n", stderr="")
+        if cmd[-3:] == ["connection", "show"] or cmd[-2:] == ["connection", "show"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout="My\\:Home:802-11-wireless\nWired connection 1:802-3-ethernet\n",
+                stderr="",
+            )
+        if "list" in cmd and "IN-USE,SSID,SIGNAL,SECURITY" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout=(
+                    "*:My\\:Home:75:WPA2\n"
+                    " :My\\:Home:60:WPA2\n"
+                    " :Hospital-Guest:82:\n"
+                    " :Clinic-5G:90:WPA2\n"
+                    " ::40:WPA2\n"
+                ),
+                stderr="",
+            )
+        if "list" in cmd and "ACTIVE,SSID,SIGNAL" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="yes:My\\:Home:75\nno:Clinic-5G:90\n", stderr="")
+        if cmd[-2:] == ["dev", "status"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="wlan0:wifi:connected\n", stderr="")
+        if "IP4.ADDRESS" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="IP4.ADDRESS[1]:192.168.1.55/24\n", stderr="")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", _fake_which)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    ctrl = LinuxRPiSystemControl()
+
+    st = ctrl.get_wifi_status()
+    assert st.enabled is True
+    assert st.connected is True
+    assert st.ssid == "My:Home"
+    assert st.ip_address == "192.168.1.55"
+    assert st.signal == 75
+
+    ok_scan, nets, _ = ctrl.scan_wifi_networks()
+    assert ok_scan is True
+    assert [n.ssid for n in nets] == ["My:Home", "Clinic-5G", "Hospital-Guest"]
+    assert nets[0].in_use is True and nets[0].saved is True and nets[0].signal == 75
+    assert nets[2].security == ""
+
+    # Sudo fallback when nmcli returns permission error
+    ok_off, msg_off = ctrl.set_wifi_enabled(False)
+    assert ok_off is True and "OFF" in msg_off
+    assert ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"] in calls
+
+    # Saved reconnect without password uses `connection up id`
+    calls.clear()
+    ok_re, _ = ctrl.connect_wifi("My:Home", password="")
+    assert ok_re is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "up", "id", "My:Home"] for c in calls)
+
+    # Hidden connect with password passes `password` and `hidden yes`
+    calls.clear()
+    ok_hid, _ = ctrl.connect_wifi("HiddenLab", password="secret-value", hidden=True)
+    assert ok_hid is True
+    assert any(
+        c == ["/usr/bin/nmcli", "dev", "wifi", "connect", "HiddenLab", "password", "secret-value", "hidden", "yes"]
+        for c in calls
+    )
+
+    ok_disc, _ = ctrl.disconnect_wifi()
+    assert ok_disc is True
+    assert any(c == ["/usr/bin/nmcli", "dev", "disconnect", "wlan0"] for c in calls)
+
+    ok_fgt, _ = ctrl.forget_wifi("My:Home")
+    assert ok_fgt is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "delete", "id", "My:Home"] for c in calls)
+
+
+def test_desktop_mock_wifi_state_transitions() -> None:
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+
+    sc = DesktopMockSystemControl()
+    st0 = sc.get_wifi_status()
+    assert st0.enabled is True and st0.connected is True and st0.ssid == "VitalSense-Lab"
+
+    ok_s, nets, _ = sc.scan_wifi_networks()
+    assert ok_s is True and len(nets) >= 3
+
+    ok_c, _ = sc.connect_wifi("Phone-Hotspot", password="pw123")
+    assert ok_c is True
+    assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+    ok_d, _ = sc.disconnect_wifi()
+    assert ok_d is True
+    assert sc.get_wifi_status().connected is False
+
+    ok_f, _ = sc.forget_wifi("Phone-Hotspot")
+    assert ok_f is True
+
+    ok_off, _ = sc.set_wifi_enabled(False)
+    assert ok_off is True
+    assert sc.get_wifi_status().enabled is False
+    ok_scan_off, nets_off, _ = sc.scan_wifi_networks()
+    assert ok_scan_off is False and nets_off == []
+
+
+def test_settings_screen_network_wifi_manager_ui(qapp: QApplication, tmp_path: Path) -> None:
+    import json
+    import time
+    from PyQt6.QtWidgets import QLabel, QPushButton
+    from vitalsense5.adapters.settings_store import JsonSettingsStore
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+    from vitalsense5.screens.settings_screen import SettingsScreen
+
+    settings_path = tmp_path / "settings.json"
+    store = JsonSettingsStore(path=settings_path)
+    sc = DesktopMockSystemControl()
+    screen = SettingsScreen(settings_store=store, system_control=sc)
+    try:
+        screen.select_category("user.cloud")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            if screen.findChild(QPushButton, "wifi_net_Phone_Hotspot") is not None:
+                break
+            time.sleep(0.02)
+
+        btn_net = screen.findChild(QPushButton, "wifi_net_Phone_Hotspot")
+        assert btn_net is not None
+        assert screen.findChild(QPushButton, "wifi_btn_scan") is not None
+        assert screen.findChild(QPushButton, "wifi_btn_manual") is not None
+
+        # Cloud settings remain present below the Wi-Fi card
+        assert "cloud_server_url" in dict(screen.get_value_line_edits())
+
+        # Tapping a network opens the inline connect panel and registers inputs for virtual keyboard
+        btn_net.click()
+        QApplication.processEvents()
+        edits = dict(screen.get_value_line_edits())
+        assert "wifi.ssid" in edits and "wifi.password" in edits
+        edits["wifi.password"].setText("SuperSecretWifiPass!")
+
+        btn_connect = screen.findChild(QPushButton, "wifi_btn_connect")
+        assert btn_connect is not None
+        btn_connect.click()
+
+        deadline = time.monotonic() + 2.0
+        while sc.get_wifi_status().ssid != "Phone-Hotspot" and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        QApplication.processEvents()
+        assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+        lbl_status = screen.findChild(QLabel, "lbl_wifi_status")
+        assert lbl_status is not None and "Phone-Hotspot" in lbl_status.text()
+
+        # Verify Wi-Fi password is never persisted in settings.json
+        if settings_path.is_file():
+            raw = settings_path.read_text(encoding="utf-8")
+            assert "SuperSecretWifiPass!" not in raw
+            data = json.loads(raw)
+            assert "wifi.password" not in data.get("values", data)
+    finally:
+        screen.close()
+
+
+def test_prebuilt_firmware_and_esp32_flash_update_actions(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import json
+    import subprocess
+    import time
+    from pathlib import Path
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    repo_root = Path(__file__).resolve().parents[2]
+    fw_bin = repo_root / "firmware" / "prebuilt" / "firmware.bin"
+    meta_path = repo_root / "firmware" / "prebuilt" / "metadata.json"
+    assert fw_bin.is_file() and fw_bin.stat().st_size > 100_000
+    assert meta_path.is_file()
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["uart_ota"] is True
+    assert isinstance(meta.get("md5"), str) and len(meta["md5"]) == 32
+    assert meta["chip"] == "esp32s3"
+    assert meta["flash_offset"] == "0x10000"
+    assert meta["fifo_config"] == "0x3F"
+    assert hashlib.sha256(fw_bin.read_bytes()).hexdigest() == meta["sha256"]
+
+    # 1. LinuxRPiSystemControl.flash_esp32_firmware and update_app_and_flash_esp32 command verification
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok", stderr="")
+
+    ctrl = LinuxRPiSystemControl()
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: "/dev/ttyACM0")
+    monkeypatch.setattr("vitalsense5.adapters.system_control._find_esptool_cmd", lambda: ["/usr/bin/esptool"])
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", lambda name: "/usr/bin/git" if name == "git" else None)
+    monkeypatch.setattr(LinuxRPiSystemControl, "_resolve_uart_port_and_baud", staticmethod(lambda: ("/dev/ttyAMA0", 460800)))
+
+    # 1) Primary UART OTA success path (without calling esptool)
+    import io
+    import struct
+    import sys
+    import types
+    import zlib
+
+    class _FakeSerial:
+        def __init__(self, port, baudrate, timeout=0.5, write_timeout=2.0):
+            self.port = port
+            self.baudrate = baudrate
+            self._rx = io.BytesIO()
+            self._buf = bytearray()
+            self._expected_size = 0
+            self._received = 0
+            self._chunks = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def reset_input_buffer(self):
+            pass
+
+        def reset_output_buffer(self):
+            pass
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+        def _push_line(self, obj: dict):
+            pos = self._rx.tell()
+            rest = self._rx.read()
+            self._rx = io.BytesIO(rest + (json.dumps(obj) + "\n").encode("utf-8"))
+            self._rx.seek(0)
+
+        def write(self, data: bytes):
+            self._buf.extend(data)
+            # Parse JSON command lines
+            if b"\n" in self._buf and not self._buf.startswith(b"\xaa\x55"):
+                line, rest = bytes(self._buf).split(b"\n", 1)
+                self._buf = bytearray(rest)
+                cmd = json.loads(line.decode("utf-8"))
+                if cmd.get("cmd") == "ota_begin":
+                    self._expected_size = int(cmd["size"])
+                    self._push_line({"type": "ack", "cmd": "ota_begin", "ok": 1, "chunk_size": 512})
+                return len(data)
+
+            # Parse binary chunk frames: [0xAA, 0x55, len_le, payload, crc32_le]
+            while len(self._buf) >= 8 and self._buf[0] == 0xAA and self._buf[1] == 0x55:
+                length = struct.unpack_from("<H", self._buf, 2)[0]
+                total = 4 + length + 4
+                if len(self._buf) < total:
+                    break
+                payload = bytes(self._buf[4 : 4 + length])
+                crc_got = struct.unpack_from("<I", self._buf, 4 + length)[0]
+                assert crc_got == (zlib.crc32(payload) & 0xFFFFFFFF)
+                del self._buf[:total]
+                self._received += length
+                self._chunks += 1
+                self._push_line({"type": "ack", "cmd": "ota_chunk", "ok": 1, "offset": self._received})
+                if self._received == self._expected_size:
+                    self._push_line({"type": "ack", "cmd": "ota_end", "ok": 1, "size": self._received})
+            return len(data)
+
+        def readline(self):
+            return self._rx.readline()
+
+    fake_serial_mod = types.SimpleNamespace(Serial=_FakeSerial)
+    monkeypatch.setitem(sys.modules, "serial", fake_serial_mod)
+
+    ok_uart, msg_uart = ctrl.flash_esp32_firmware()
+    assert ok_uart is True and "UART OTA" in msg_uart and "/dev/ttyAMA0" in msg_uart
+    assert recorded_cmds == []
+
+    # 2) Automatic USB-C esptool fallback when running ESP32 lacks UART OTA support
+    monkeypatch.setattr(
+        LinuxRPiSystemControl,
+        "_flash_via_uart_ota",
+        staticmethod(lambda *args, **kwargs: (False, "ESP32 rejected OTA: unknown_cmd", True)),
+    )
+
+    ok_flash, msg_flash = ctrl.flash_esp32_firmware()
+    assert ok_flash is True and "/dev/ttyACM0" in msg_flash
+    assert recorded_cmds[-1][:6] == ["/usr/bin/esptool", "--chip", "esp32s3", "--port", "/dev/ttyACM0", "--baud"]
+    assert "write_flash" in recorded_cmds[-1] and "0x10000" in recorded_cmds[-1]
+
+    recorded_cmds.clear()
+    ok_upd, msg_upd = ctrl.update_app_and_flash_esp32()
+    assert ok_upd is True and "restarting" in msg_upd.lower()
+    assert any("checkout" in c and "logs/vitalsense5.log" in c for c in recorded_cmds)
+    assert any("pull" in c and "--ff-only" in c for c in recorded_cmds)
+    assert any("pip" in c and "--no-deps" in c for c in recorded_cmds)
+    assert any("write_flash" in c and "0x10000" in c for c in recorded_cmds)
+
+    # Error guard: missing USB port during fallback
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: None)
+    ok_no_port, msg_no_port = ctrl.flash_esp32_firmware()
+    assert ok_no_port is False and "one-time USB-C flash" in msg_no_port
+
+    # 2. UI SettingsCoordinator action wiring via DesktopMockSystemControl
+    store = InMemorySettingsStore()
+    mock_sys = DesktopMockSystemControl()
+    win = create_app(settings_store=store, system_control=mock_sys, dev_mode=True, kiosk=False, tick_ms=100)
+    try:
+        win.settings_coordinator.execute_action("hw.flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while "flash_esp32" not in mock_sys.actions_triggered and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "flash_esp32" in mock_sys.actions_triggered
+
+        win.settings_coordinator.execute_action("hw.update_and_flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while (
+            "update_and_flash_esp32" not in mock_sys.actions_triggered
+            or "restart_app" not in mock_sys.actions_triggered
+        ) and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "update_and_flash_esp32" in mock_sys.actions_triggered
+        assert "restart_app" in mock_sys.actions_triggered
+    finally:
+        win.close()
+
+
+
+def test_linux_rpi_wifi_nmcli_parsing_and_sudo_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify nmcli terse parsing (escaped colons), dedupe, saved reconnect, hidden connect, and sudo fallback."""
+    import subprocess
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    calls: list[list[str]] = []
+
+    def _fake_which(name: str) -> str | None:
+        if name == "nmcli":
+            return "/usr/bin/nmcli"
+        if name == "sudo":
+            return "/usr/bin/sudo"
+        return None
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        # Simulate Polkit denial when turning radio off without sudo
+        if cmd == ["/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(
+                cmd, returncode=10, stdout="", stderr="Error: Not authorized to control networking."
+            )
+        if cmd == ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+        if "radio" in cmd and "wifi" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="enabled\n", stderr="")
+        if cmd[-3:] == ["connection", "show"] or cmd[-2:] == ["connection", "show"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout="My\\:Home:802-11-wireless\nWired connection 1:802-3-ethernet\n",
+                stderr="",
+            )
+        if "list" in cmd and "IN-USE,SSID,SIGNAL,SECURITY" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout=(
+                    "*:My\\:Home:75:WPA2\n"
+                    " :My\\:Home:60:WPA2\n"
+                    " :Hospital-Guest:82:\n"
+                    " :Clinic-5G:90:WPA2\n"
+                    " ::40:WPA2\n"
+                ),
+                stderr="",
+            )
+        if "list" in cmd and "ACTIVE,SSID,SIGNAL" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="yes:My\\:Home:75\nno:Clinic-5G:90\n", stderr="")
+        if cmd[-2:] == ["dev", "status"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="wlan0:wifi:connected\n", stderr="")
+        if "IP4.ADDRESS" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="IP4.ADDRESS[1]:192.168.1.55/24\n", stderr="")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", _fake_which)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    ctrl = LinuxRPiSystemControl()
+
+    st = ctrl.get_wifi_status()
+    assert st.enabled is True
+    assert st.connected is True
+    assert st.ssid == "My:Home"
+    assert st.ip_address == "192.168.1.55"
+    assert st.signal == 75
+
+    ok_scan, nets, _ = ctrl.scan_wifi_networks()
+    assert ok_scan is True
+    assert [n.ssid for n in nets] == ["My:Home", "Clinic-5G", "Hospital-Guest"]
+    assert nets[0].in_use is True and nets[0].saved is True and nets[0].signal == 75
+    assert nets[2].security == ""
+
+    # Sudo fallback when nmcli returns permission error
+    ok_off, msg_off = ctrl.set_wifi_enabled(False)
+    assert ok_off is True and "OFF" in msg_off
+    assert ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"] in calls
+
+    # Saved reconnect without password uses `connection up id`
+    calls.clear()
+    ok_re, _ = ctrl.connect_wifi("My:Home", password="")
+    assert ok_re is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "up", "id", "My:Home"] for c in calls)
+
+    # Hidden connect with password passes `password` and `hidden yes`
+    calls.clear()
+    ok_hid, _ = ctrl.connect_wifi("HiddenLab", password="secret-value", hidden=True)
+    assert ok_hid is True
+    assert any(
+        c == ["/usr/bin/nmcli", "dev", "wifi", "connect", "HiddenLab", "password", "secret-value", "hidden", "yes"]
+        for c in calls
+    )
+
+    ok_disc, _ = ctrl.disconnect_wifi()
+    assert ok_disc is True
+    assert any(c == ["/usr/bin/nmcli", "dev", "disconnect", "wlan0"] for c in calls)
+
+    ok_fgt, _ = ctrl.forget_wifi("My:Home")
+    assert ok_fgt is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "delete", "id", "My:Home"] for c in calls)
+
+
+def test_desktop_mock_wifi_state_transitions() -> None:
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+
+    sc = DesktopMockSystemControl()
+    st0 = sc.get_wifi_status()
+    assert st0.enabled is True and st0.connected is True and st0.ssid == "VitalSense-Lab"
+
+    ok_s, nets, _ = sc.scan_wifi_networks()
+    assert ok_s is True and len(nets) >= 3
+
+    ok_c, _ = sc.connect_wifi("Phone-Hotspot", password="pw123")
+    assert ok_c is True
+    assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+    ok_d, _ = sc.disconnect_wifi()
+    assert ok_d is True
+    assert sc.get_wifi_status().connected is False
+
+    ok_f, _ = sc.forget_wifi("Phone-Hotspot")
+    assert ok_f is True
+
+    ok_off, _ = sc.set_wifi_enabled(False)
+    assert ok_off is True
+    assert sc.get_wifi_status().enabled is False
+    ok_scan_off, nets_off, _ = sc.scan_wifi_networks()
+    assert ok_scan_off is False and nets_off == []
+
+
+def test_settings_screen_network_wifi_manager_ui(qapp: QApplication, tmp_path: Path) -> None:
+    import json
+    import time
+    from PyQt6.QtWidgets import QLabel, QPushButton
+    from vitalsense5.adapters.settings_store import JsonSettingsStore
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+    from vitalsense5.screens.settings_screen import SettingsScreen
+
+    settings_path = tmp_path / "settings.json"
+    store = JsonSettingsStore(path=settings_path)
+    sc = DesktopMockSystemControl()
+    screen = SettingsScreen(settings_store=store, system_control=sc)
+    try:
+        screen.select_category("user.cloud")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            if screen.findChild(QPushButton, "wifi_net_Phone_Hotspot") is not None:
+                break
+            time.sleep(0.02)
+
+        btn_net = screen.findChild(QPushButton, "wifi_net_Phone_Hotspot")
+        assert btn_net is not None
+        assert screen.findChild(QPushButton, "wifi_btn_scan") is not None
+        assert screen.findChild(QPushButton, "wifi_btn_manual") is not None
+
+        # Cloud settings remain present below the Wi-Fi card
+        assert "cloud_server_url" in dict(screen.get_value_line_edits())
+
+        # Tapping a network opens the inline connect panel and registers inputs for virtual keyboard
+        btn_net.click()
+        QApplication.processEvents()
+        edits = dict(screen.get_value_line_edits())
+        assert "wifi.ssid" in edits and "wifi.password" in edits
+        edits["wifi.password"].setText("SuperSecretWifiPass!")
+
+        btn_connect = screen.findChild(QPushButton, "wifi_btn_connect")
+        assert btn_connect is not None
+        btn_connect.click()
+
+        deadline = time.monotonic() + 2.0
+        while sc.get_wifi_status().ssid != "Phone-Hotspot" and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        QApplication.processEvents()
+        assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+        lbl_status = screen.findChild(QLabel, "lbl_wifi_status")
+        assert lbl_status is not None and "Phone-Hotspot" in lbl_status.text()
+
+        # Verify Wi-Fi password is never persisted in settings.json
+        if settings_path.is_file():
+            raw = settings_path.read_text(encoding="utf-8")
+            assert "SuperSecretWifiPass!" not in raw
+            data = json.loads(raw)
+            assert "wifi.password" not in data.get("values", data)
+    finally:
+        screen.close()
 
 
 def test_hotswap_serial_on_connect_sync_and_missing_port_resilience(qapp: QApplication) -> None:
@@ -643,8 +1743,553 @@ def test_hotswap_serial_on_connect_sync_and_missing_port_resilience(qapp: QAppli
         assert win._poll_timer.isActive()  # noqa: SLF001
     finally:
         win.close()
-        for ad in created_serials:
-            ad.stop()
+
+
+
+def test_linux_rpi_wifi_nmcli_parsing_and_sudo_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify nmcli terse parsing (escaped colons), dedupe, saved reconnect, hidden connect, and sudo fallback."""
+    import subprocess
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    calls: list[list[str]] = []
+
+    def _fake_which(name: str) -> str | None:
+        if name == "nmcli":
+            return "/usr/bin/nmcli"
+        if name == "sudo":
+            return "/usr/bin/sudo"
+        return None
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        # Simulate Polkit denial when turning radio off without sudo
+        if cmd == ["/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(
+                cmd, returncode=10, stdout="", stderr="Error: Not authorized to control networking."
+            )
+        if cmd == ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+        if "radio" in cmd and "wifi" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="enabled\n", stderr="")
+        if cmd[-3:] == ["connection", "show"] or cmd[-2:] == ["connection", "show"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout="My\\:Home:802-11-wireless\nWired connection 1:802-3-ethernet\n",
+                stderr="",
+            )
+        if "list" in cmd and "IN-USE,SSID,SIGNAL,SECURITY" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout=(
+                    "*:My\\:Home:75:WPA2\n"
+                    " :My\\:Home:60:WPA2\n"
+                    " :Hospital-Guest:82:\n"
+                    " :Clinic-5G:90:WPA2\n"
+                    " ::40:WPA2\n"
+                ),
+                stderr="",
+            )
+        if "list" in cmd and "ACTIVE,SSID,SIGNAL" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="yes:My\\:Home:75\nno:Clinic-5G:90\n", stderr="")
+        if cmd[-2:] == ["dev", "status"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="wlan0:wifi:connected\n", stderr="")
+        if "IP4.ADDRESS" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="IP4.ADDRESS[1]:192.168.1.55/24\n", stderr="")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", _fake_which)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    ctrl = LinuxRPiSystemControl()
+
+    st = ctrl.get_wifi_status()
+    assert st.enabled is True
+    assert st.connected is True
+    assert st.ssid == "My:Home"
+    assert st.ip_address == "192.168.1.55"
+    assert st.signal == 75
+
+    ok_scan, nets, _ = ctrl.scan_wifi_networks()
+    assert ok_scan is True
+    assert [n.ssid for n in nets] == ["My:Home", "Clinic-5G", "Hospital-Guest"]
+    assert nets[0].in_use is True and nets[0].saved is True and nets[0].signal == 75
+    assert nets[2].security == ""
+
+    # Sudo fallback when nmcli returns permission error
+    ok_off, msg_off = ctrl.set_wifi_enabled(False)
+    assert ok_off is True and "OFF" in msg_off
+    assert ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"] in calls
+
+    # Saved reconnect without password uses `connection up id`
+    calls.clear()
+    ok_re, _ = ctrl.connect_wifi("My:Home", password="")
+    assert ok_re is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "up", "id", "My:Home"] for c in calls)
+
+    # Hidden connect with password passes `password` and `hidden yes`
+    calls.clear()
+    ok_hid, _ = ctrl.connect_wifi("HiddenLab", password="secret-value", hidden=True)
+    assert ok_hid is True
+    assert any(
+        c == ["/usr/bin/nmcli", "dev", "wifi", "connect", "HiddenLab", "password", "secret-value", "hidden", "yes"]
+        for c in calls
+    )
+
+    ok_disc, _ = ctrl.disconnect_wifi()
+    assert ok_disc is True
+    assert any(c == ["/usr/bin/nmcli", "dev", "disconnect", "wlan0"] for c in calls)
+
+    ok_fgt, _ = ctrl.forget_wifi("My:Home")
+    assert ok_fgt is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "delete", "id", "My:Home"] for c in calls)
+
+
+def test_desktop_mock_wifi_state_transitions() -> None:
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+
+    sc = DesktopMockSystemControl()
+    st0 = sc.get_wifi_status()
+    assert st0.enabled is True and st0.connected is True and st0.ssid == "VitalSense-Lab"
+
+    ok_s, nets, _ = sc.scan_wifi_networks()
+    assert ok_s is True and len(nets) >= 3
+
+    ok_c, _ = sc.connect_wifi("Phone-Hotspot", password="pw123")
+    assert ok_c is True
+    assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+    ok_d, _ = sc.disconnect_wifi()
+    assert ok_d is True
+    assert sc.get_wifi_status().connected is False
+
+    ok_f, _ = sc.forget_wifi("Phone-Hotspot")
+    assert ok_f is True
+
+    ok_off, _ = sc.set_wifi_enabled(False)
+    assert ok_off is True
+    assert sc.get_wifi_status().enabled is False
+    ok_scan_off, nets_off, _ = sc.scan_wifi_networks()
+    assert ok_scan_off is False and nets_off == []
+
+
+def test_settings_screen_network_wifi_manager_ui(qapp: QApplication, tmp_path: Path) -> None:
+    import json
+    import time
+    from PyQt6.QtWidgets import QLabel, QPushButton
+    from vitalsense5.adapters.settings_store import JsonSettingsStore
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+    from vitalsense5.screens.settings_screen import SettingsScreen
+
+    settings_path = tmp_path / "settings.json"
+    store = JsonSettingsStore(path=settings_path)
+    sc = DesktopMockSystemControl()
+    screen = SettingsScreen(settings_store=store, system_control=sc)
+    try:
+        screen.select_category("user.cloud")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            if screen.findChild(QPushButton, "wifi_net_Phone_Hotspot") is not None:
+                break
+            time.sleep(0.02)
+
+        btn_net = screen.findChild(QPushButton, "wifi_net_Phone_Hotspot")
+        assert btn_net is not None
+        assert screen.findChild(QPushButton, "wifi_btn_scan") is not None
+        assert screen.findChild(QPushButton, "wifi_btn_manual") is not None
+
+        # Cloud settings remain present below the Wi-Fi card
+        assert "cloud_server_url" in dict(screen.get_value_line_edits())
+
+        # Tapping a network opens the inline connect panel and registers inputs for virtual keyboard
+        btn_net.click()
+        QApplication.processEvents()
+        edits = dict(screen.get_value_line_edits())
+        assert "wifi.ssid" in edits and "wifi.password" in edits
+        edits["wifi.password"].setText("SuperSecretWifiPass!")
+
+        btn_connect = screen.findChild(QPushButton, "wifi_btn_connect")
+        assert btn_connect is not None
+        btn_connect.click()
+
+        deadline = time.monotonic() + 2.0
+        while sc.get_wifi_status().ssid != "Phone-Hotspot" and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        QApplication.processEvents()
+        assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+        lbl_status = screen.findChild(QLabel, "lbl_wifi_status")
+        assert lbl_status is not None and "Phone-Hotspot" in lbl_status.text()
+
+        # Verify Wi-Fi password is never persisted in settings.json
+        if settings_path.is_file():
+            raw = settings_path.read_text(encoding="utf-8")
+            assert "SuperSecretWifiPass!" not in raw
+            data = json.loads(raw)
+            assert "wifi.password" not in data.get("values", data)
+    finally:
+        screen.close()
+
+
+def test_prebuilt_firmware_and_esp32_flash_update_actions(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import json
+    import subprocess
+    import time
+    from pathlib import Path
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    repo_root = Path(__file__).resolve().parents[2]
+    fw_bin = repo_root / "firmware" / "prebuilt" / "firmware.bin"
+    meta_path = repo_root / "firmware" / "prebuilt" / "metadata.json"
+    assert fw_bin.is_file() and fw_bin.stat().st_size > 100_000
+    assert meta_path.is_file()
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["uart_ota"] is True
+    assert isinstance(meta.get("md5"), str) and len(meta["md5"]) == 32
+    assert meta["chip"] == "esp32s3"
+    assert meta["flash_offset"] == "0x10000"
+    assert meta["fifo_config"] == "0x3F"
+    assert hashlib.sha256(fw_bin.read_bytes()).hexdigest() == meta["sha256"]
+
+    # 1. LinuxRPiSystemControl.flash_esp32_firmware and update_app_and_flash_esp32 command verification
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok", stderr="")
+
+    ctrl = LinuxRPiSystemControl()
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: "/dev/ttyACM0")
+    monkeypatch.setattr("vitalsense5.adapters.system_control._find_esptool_cmd", lambda: ["/usr/bin/esptool"])
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", lambda name: "/usr/bin/git" if name == "git" else None)
+    monkeypatch.setattr(LinuxRPiSystemControl, "_resolve_uart_port_and_baud", staticmethod(lambda: ("/dev/ttyAMA0", 460800)))
+
+    # 1) Primary UART OTA success path (without calling esptool)
+    import io
+    import struct
+    import sys
+    import types
+    import zlib
+
+    class _FakeSerial:
+        def __init__(self, port, baudrate, timeout=0.5, write_timeout=2.0):
+            self.port = port
+            self.baudrate = baudrate
+            self._rx = io.BytesIO()
+            self._buf = bytearray()
+            self._expected_size = 0
+            self._received = 0
+            self._chunks = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def reset_input_buffer(self):
+            pass
+
+        def reset_output_buffer(self):
+            pass
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+        def _push_line(self, obj: dict):
+            pos = self._rx.tell()
+            rest = self._rx.read()
+            self._rx = io.BytesIO(rest + (json.dumps(obj) + "\n").encode("utf-8"))
+            self._rx.seek(0)
+
+        def write(self, data: bytes):
+            self._buf.extend(data)
+            # Parse JSON command lines
+            if b"\n" in self._buf and not self._buf.startswith(b"\xaa\x55"):
+                line, rest = bytes(self._buf).split(b"\n", 1)
+                self._buf = bytearray(rest)
+                cmd = json.loads(line.decode("utf-8"))
+                if cmd.get("cmd") == "ota_begin":
+                    self._expected_size = int(cmd["size"])
+                    self._push_line({"type": "ack", "cmd": "ota_begin", "ok": 1, "chunk_size": 512})
+                return len(data)
+
+            # Parse binary chunk frames: [0xAA, 0x55, len_le, payload, crc32_le]
+            while len(self._buf) >= 8 and self._buf[0] == 0xAA and self._buf[1] == 0x55:
+                length = struct.unpack_from("<H", self._buf, 2)[0]
+                total = 4 + length + 4
+                if len(self._buf) < total:
+                    break
+                payload = bytes(self._buf[4 : 4 + length])
+                crc_got = struct.unpack_from("<I", self._buf, 4 + length)[0]
+                assert crc_got == (zlib.crc32(payload) & 0xFFFFFFFF)
+                del self._buf[:total]
+                self._received += length
+                self._chunks += 1
+                self._push_line({"type": "ack", "cmd": "ota_chunk", "ok": 1, "offset": self._received})
+                if self._received == self._expected_size:
+                    self._push_line({"type": "ack", "cmd": "ota_end", "ok": 1, "size": self._received})
+            return len(data)
+
+        def readline(self):
+            return self._rx.readline()
+
+    fake_serial_mod = types.SimpleNamespace(Serial=_FakeSerial)
+    monkeypatch.setitem(sys.modules, "serial", fake_serial_mod)
+
+    ok_uart, msg_uart = ctrl.flash_esp32_firmware()
+    assert ok_uart is True and "UART OTA" in msg_uart and "/dev/ttyAMA0" in msg_uart
+    assert recorded_cmds == []
+
+    # 2) Automatic USB-C esptool fallback when running ESP32 lacks UART OTA support
+    monkeypatch.setattr(
+        LinuxRPiSystemControl,
+        "_flash_via_uart_ota",
+        staticmethod(lambda *args, **kwargs: (False, "ESP32 rejected OTA: unknown_cmd", True)),
+    )
+
+    ok_flash, msg_flash = ctrl.flash_esp32_firmware()
+    assert ok_flash is True and "/dev/ttyACM0" in msg_flash
+    assert recorded_cmds[-1][:6] == ["/usr/bin/esptool", "--chip", "esp32s3", "--port", "/dev/ttyACM0", "--baud"]
+    assert "write_flash" in recorded_cmds[-1] and "0x10000" in recorded_cmds[-1]
+
+    recorded_cmds.clear()
+    ok_upd, msg_upd = ctrl.update_app_and_flash_esp32()
+    assert ok_upd is True and "restarting" in msg_upd.lower()
+    assert any("checkout" in c and "logs/vitalsense5.log" in c for c in recorded_cmds)
+    assert any("pull" in c and "--ff-only" in c for c in recorded_cmds)
+    assert any("pip" in c and "--no-deps" in c for c in recorded_cmds)
+    assert any("write_flash" in c and "0x10000" in c for c in recorded_cmds)
+
+    # Error guard: missing USB port during fallback
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: None)
+    ok_no_port, msg_no_port = ctrl.flash_esp32_firmware()
+    assert ok_no_port is False and "one-time USB-C flash" in msg_no_port
+
+    # 2. UI SettingsCoordinator action wiring via DesktopMockSystemControl
+    store = InMemorySettingsStore()
+    mock_sys = DesktopMockSystemControl()
+    win = create_app(settings_store=store, system_control=mock_sys, dev_mode=True, kiosk=False, tick_ms=100)
+    try:
+        win.settings_coordinator.execute_action("hw.flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while "flash_esp32" not in mock_sys.actions_triggered and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "flash_esp32" in mock_sys.actions_triggered
+
+        win.settings_coordinator.execute_action("hw.update_and_flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while (
+            "update_and_flash_esp32" not in mock_sys.actions_triggered
+            or "restart_app" not in mock_sys.actions_triggered
+        ) and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "update_and_flash_esp32" in mock_sys.actions_triggered
+        assert "restart_app" in mock_sys.actions_triggered
+    finally:
+        win.close()
+
+
+
+def test_linux_rpi_wifi_nmcli_parsing_and_sudo_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify nmcli terse parsing (escaped colons), dedupe, saved reconnect, hidden connect, and sudo fallback."""
+    import subprocess
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    calls: list[list[str]] = []
+
+    def _fake_which(name: str) -> str | None:
+        if name == "nmcli":
+            return "/usr/bin/nmcli"
+        if name == "sudo":
+            return "/usr/bin/sudo"
+        return None
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        # Simulate Polkit denial when turning radio off without sudo
+        if cmd == ["/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(
+                cmd, returncode=10, stdout="", stderr="Error: Not authorized to control networking."
+            )
+        if cmd == ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+        if "radio" in cmd and "wifi" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="enabled\n", stderr="")
+        if cmd[-3:] == ["connection", "show"] or cmd[-2:] == ["connection", "show"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout="My\\:Home:802-11-wireless\nWired connection 1:802-3-ethernet\n",
+                stderr="",
+            )
+        if "list" in cmd and "IN-USE,SSID,SIGNAL,SECURITY" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout=(
+                    "*:My\\:Home:75:WPA2\n"
+                    " :My\\:Home:60:WPA2\n"
+                    " :Hospital-Guest:82:\n"
+                    " :Clinic-5G:90:WPA2\n"
+                    " ::40:WPA2\n"
+                ),
+                stderr="",
+            )
+        if "list" in cmd and "ACTIVE,SSID,SIGNAL" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="yes:My\\:Home:75\nno:Clinic-5G:90\n", stderr="")
+        if cmd[-2:] == ["dev", "status"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="wlan0:wifi:connected\n", stderr="")
+        if "IP4.ADDRESS" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="IP4.ADDRESS[1]:192.168.1.55/24\n", stderr="")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", _fake_which)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    ctrl = LinuxRPiSystemControl()
+
+    st = ctrl.get_wifi_status()
+    assert st.enabled is True
+    assert st.connected is True
+    assert st.ssid == "My:Home"
+    assert st.ip_address == "192.168.1.55"
+    assert st.signal == 75
+
+    ok_scan, nets, _ = ctrl.scan_wifi_networks()
+    assert ok_scan is True
+    assert [n.ssid for n in nets] == ["My:Home", "Clinic-5G", "Hospital-Guest"]
+    assert nets[0].in_use is True and nets[0].saved is True and nets[0].signal == 75
+    assert nets[2].security == ""
+
+    # Sudo fallback when nmcli returns permission error
+    ok_off, msg_off = ctrl.set_wifi_enabled(False)
+    assert ok_off is True and "OFF" in msg_off
+    assert ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"] in calls
+
+    # Saved reconnect without password uses `connection up id`
+    calls.clear()
+    ok_re, _ = ctrl.connect_wifi("My:Home", password="")
+    assert ok_re is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "up", "id", "My:Home"] for c in calls)
+
+    # Hidden connect with password passes `password` and `hidden yes`
+    calls.clear()
+    ok_hid, _ = ctrl.connect_wifi("HiddenLab", password="secret-value", hidden=True)
+    assert ok_hid is True
+    assert any(
+        c == ["/usr/bin/nmcli", "dev", "wifi", "connect", "HiddenLab", "password", "secret-value", "hidden", "yes"]
+        for c in calls
+    )
+
+    ok_disc, _ = ctrl.disconnect_wifi()
+    assert ok_disc is True
+    assert any(c == ["/usr/bin/nmcli", "dev", "disconnect", "wlan0"] for c in calls)
+
+    ok_fgt, _ = ctrl.forget_wifi("My:Home")
+    assert ok_fgt is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "delete", "id", "My:Home"] for c in calls)
+
+
+def test_desktop_mock_wifi_state_transitions() -> None:
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+
+    sc = DesktopMockSystemControl()
+    st0 = sc.get_wifi_status()
+    assert st0.enabled is True and st0.connected is True and st0.ssid == "VitalSense-Lab"
+
+    ok_s, nets, _ = sc.scan_wifi_networks()
+    assert ok_s is True and len(nets) >= 3
+
+    ok_c, _ = sc.connect_wifi("Phone-Hotspot", password="pw123")
+    assert ok_c is True
+    assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+    ok_d, _ = sc.disconnect_wifi()
+    assert ok_d is True
+    assert sc.get_wifi_status().connected is False
+
+    ok_f, _ = sc.forget_wifi("Phone-Hotspot")
+    assert ok_f is True
+
+    ok_off, _ = sc.set_wifi_enabled(False)
+    assert ok_off is True
+    assert sc.get_wifi_status().enabled is False
+    ok_scan_off, nets_off, _ = sc.scan_wifi_networks()
+    assert ok_scan_off is False and nets_off == []
+
+
+def test_settings_screen_network_wifi_manager_ui(qapp: QApplication, tmp_path: Path) -> None:
+    import json
+    import time
+    from PyQt6.QtWidgets import QLabel, QPushButton
+    from vitalsense5.adapters.settings_store import JsonSettingsStore
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+    from vitalsense5.screens.settings_screen import SettingsScreen
+
+    settings_path = tmp_path / "settings.json"
+    store = JsonSettingsStore(path=settings_path)
+    sc = DesktopMockSystemControl()
+    screen = SettingsScreen(settings_store=store, system_control=sc)
+    try:
+        screen.select_category("user.cloud")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            if screen.findChild(QPushButton, "wifi_net_Phone_Hotspot") is not None:
+                break
+            time.sleep(0.02)
+
+        btn_net = screen.findChild(QPushButton, "wifi_net_Phone_Hotspot")
+        assert btn_net is not None
+        assert screen.findChild(QPushButton, "wifi_btn_scan") is not None
+        assert screen.findChild(QPushButton, "wifi_btn_manual") is not None
+
+        # Cloud settings remain present below the Wi-Fi card
+        assert "cloud_server_url" in dict(screen.get_value_line_edits())
+
+        # Tapping a network opens the inline connect panel and registers inputs for virtual keyboard
+        btn_net.click()
+        QApplication.processEvents()
+        edits = dict(screen.get_value_line_edits())
+        assert "wifi.ssid" in edits and "wifi.password" in edits
+        edits["wifi.password"].setText("SuperSecretWifiPass!")
+
+        btn_connect = screen.findChild(QPushButton, "wifi_btn_connect")
+        assert btn_connect is not None
+        btn_connect.click()
+
+        deadline = time.monotonic() + 2.0
+        while sc.get_wifi_status().ssid != "Phone-Hotspot" and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        QApplication.processEvents()
+        assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+        lbl_status = screen.findChild(QLabel, "lbl_wifi_status")
+        assert lbl_status is not None and "Phone-Hotspot" in lbl_status.text()
+
+        # Verify Wi-Fi password is never persisted in settings.json
+        if settings_path.is_file():
+            raw = settings_path.read_text(encoding="utf-8")
+            assert "SuperSecretWifiPass!" not in raw
+            data = json.loads(raw)
+            assert "wifi.password" not in data.get("values", data)
+    finally:
+        screen.close()
 
 
 def test_custom_serial_port_editor_and_mock_mode_no_spurious_hotswap(qapp: QApplication) -> None:
@@ -726,6 +2371,553 @@ def test_custom_serial_port_editor_and_mock_mode_no_spurious_hotswap(qapp: QAppl
         win.close()
 
 
+
+def test_linux_rpi_wifi_nmcli_parsing_and_sudo_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify nmcli terse parsing (escaped colons), dedupe, saved reconnect, hidden connect, and sudo fallback."""
+    import subprocess
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    calls: list[list[str]] = []
+
+    def _fake_which(name: str) -> str | None:
+        if name == "nmcli":
+            return "/usr/bin/nmcli"
+        if name == "sudo":
+            return "/usr/bin/sudo"
+        return None
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        # Simulate Polkit denial when turning radio off without sudo
+        if cmd == ["/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(
+                cmd, returncode=10, stdout="", stderr="Error: Not authorized to control networking."
+            )
+        if cmd == ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+        if "radio" in cmd and "wifi" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="enabled\n", stderr="")
+        if cmd[-3:] == ["connection", "show"] or cmd[-2:] == ["connection", "show"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout="My\\:Home:802-11-wireless\nWired connection 1:802-3-ethernet\n",
+                stderr="",
+            )
+        if "list" in cmd and "IN-USE,SSID,SIGNAL,SECURITY" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout=(
+                    "*:My\\:Home:75:WPA2\n"
+                    " :My\\:Home:60:WPA2\n"
+                    " :Hospital-Guest:82:\n"
+                    " :Clinic-5G:90:WPA2\n"
+                    " ::40:WPA2\n"
+                ),
+                stderr="",
+            )
+        if "list" in cmd and "ACTIVE,SSID,SIGNAL" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="yes:My\\:Home:75\nno:Clinic-5G:90\n", stderr="")
+        if cmd[-2:] == ["dev", "status"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="wlan0:wifi:connected\n", stderr="")
+        if "IP4.ADDRESS" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="IP4.ADDRESS[1]:192.168.1.55/24\n", stderr="")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", _fake_which)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    ctrl = LinuxRPiSystemControl()
+
+    st = ctrl.get_wifi_status()
+    assert st.enabled is True
+    assert st.connected is True
+    assert st.ssid == "My:Home"
+    assert st.ip_address == "192.168.1.55"
+    assert st.signal == 75
+
+    ok_scan, nets, _ = ctrl.scan_wifi_networks()
+    assert ok_scan is True
+    assert [n.ssid for n in nets] == ["My:Home", "Clinic-5G", "Hospital-Guest"]
+    assert nets[0].in_use is True and nets[0].saved is True and nets[0].signal == 75
+    assert nets[2].security == ""
+
+    # Sudo fallback when nmcli returns permission error
+    ok_off, msg_off = ctrl.set_wifi_enabled(False)
+    assert ok_off is True and "OFF" in msg_off
+    assert ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"] in calls
+
+    # Saved reconnect without password uses `connection up id`
+    calls.clear()
+    ok_re, _ = ctrl.connect_wifi("My:Home", password="")
+    assert ok_re is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "up", "id", "My:Home"] for c in calls)
+
+    # Hidden connect with password passes `password` and `hidden yes`
+    calls.clear()
+    ok_hid, _ = ctrl.connect_wifi("HiddenLab", password="secret-value", hidden=True)
+    assert ok_hid is True
+    assert any(
+        c == ["/usr/bin/nmcli", "dev", "wifi", "connect", "HiddenLab", "password", "secret-value", "hidden", "yes"]
+        for c in calls
+    )
+
+    ok_disc, _ = ctrl.disconnect_wifi()
+    assert ok_disc is True
+    assert any(c == ["/usr/bin/nmcli", "dev", "disconnect", "wlan0"] for c in calls)
+
+    ok_fgt, _ = ctrl.forget_wifi("My:Home")
+    assert ok_fgt is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "delete", "id", "My:Home"] for c in calls)
+
+
+def test_desktop_mock_wifi_state_transitions() -> None:
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+
+    sc = DesktopMockSystemControl()
+    st0 = sc.get_wifi_status()
+    assert st0.enabled is True and st0.connected is True and st0.ssid == "VitalSense-Lab"
+
+    ok_s, nets, _ = sc.scan_wifi_networks()
+    assert ok_s is True and len(nets) >= 3
+
+    ok_c, _ = sc.connect_wifi("Phone-Hotspot", password="pw123")
+    assert ok_c is True
+    assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+    ok_d, _ = sc.disconnect_wifi()
+    assert ok_d is True
+    assert sc.get_wifi_status().connected is False
+
+    ok_f, _ = sc.forget_wifi("Phone-Hotspot")
+    assert ok_f is True
+
+    ok_off, _ = sc.set_wifi_enabled(False)
+    assert ok_off is True
+    assert sc.get_wifi_status().enabled is False
+    ok_scan_off, nets_off, _ = sc.scan_wifi_networks()
+    assert ok_scan_off is False and nets_off == []
+
+
+def test_settings_screen_network_wifi_manager_ui(qapp: QApplication, tmp_path: Path) -> None:
+    import json
+    import time
+    from PyQt6.QtWidgets import QLabel, QPushButton
+    from vitalsense5.adapters.settings_store import JsonSettingsStore
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+    from vitalsense5.screens.settings_screen import SettingsScreen
+
+    settings_path = tmp_path / "settings.json"
+    store = JsonSettingsStore(path=settings_path)
+    sc = DesktopMockSystemControl()
+    screen = SettingsScreen(settings_store=store, system_control=sc)
+    try:
+        screen.select_category("user.cloud")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            if screen.findChild(QPushButton, "wifi_net_Phone_Hotspot") is not None:
+                break
+            time.sleep(0.02)
+
+        btn_net = screen.findChild(QPushButton, "wifi_net_Phone_Hotspot")
+        assert btn_net is not None
+        assert screen.findChild(QPushButton, "wifi_btn_scan") is not None
+        assert screen.findChild(QPushButton, "wifi_btn_manual") is not None
+
+        # Cloud settings remain present below the Wi-Fi card
+        assert "cloud_server_url" in dict(screen.get_value_line_edits())
+
+        # Tapping a network opens the inline connect panel and registers inputs for virtual keyboard
+        btn_net.click()
+        QApplication.processEvents()
+        edits = dict(screen.get_value_line_edits())
+        assert "wifi.ssid" in edits and "wifi.password" in edits
+        edits["wifi.password"].setText("SuperSecretWifiPass!")
+
+        btn_connect = screen.findChild(QPushButton, "wifi_btn_connect")
+        assert btn_connect is not None
+        btn_connect.click()
+
+        deadline = time.monotonic() + 2.0
+        while sc.get_wifi_status().ssid != "Phone-Hotspot" and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        QApplication.processEvents()
+        assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+        lbl_status = screen.findChild(QLabel, "lbl_wifi_status")
+        assert lbl_status is not None and "Phone-Hotspot" in lbl_status.text()
+
+        # Verify Wi-Fi password is never persisted in settings.json
+        if settings_path.is_file():
+            raw = settings_path.read_text(encoding="utf-8")
+            assert "SuperSecretWifiPass!" not in raw
+            data = json.loads(raw)
+            assert "wifi.password" not in data.get("values", data)
+    finally:
+        screen.close()
+
+
+def test_prebuilt_firmware_and_esp32_flash_update_actions(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import json
+    import subprocess
+    import time
+    from pathlib import Path
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    repo_root = Path(__file__).resolve().parents[2]
+    fw_bin = repo_root / "firmware" / "prebuilt" / "firmware.bin"
+    meta_path = repo_root / "firmware" / "prebuilt" / "metadata.json"
+    assert fw_bin.is_file() and fw_bin.stat().st_size > 100_000
+    assert meta_path.is_file()
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["uart_ota"] is True
+    assert isinstance(meta.get("md5"), str) and len(meta["md5"]) == 32
+    assert meta["chip"] == "esp32s3"
+    assert meta["flash_offset"] == "0x10000"
+    assert meta["fifo_config"] == "0x3F"
+    assert hashlib.sha256(fw_bin.read_bytes()).hexdigest() == meta["sha256"]
+
+    # 1. LinuxRPiSystemControl.flash_esp32_firmware and update_app_and_flash_esp32 command verification
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok", stderr="")
+
+    ctrl = LinuxRPiSystemControl()
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: "/dev/ttyACM0")
+    monkeypatch.setattr("vitalsense5.adapters.system_control._find_esptool_cmd", lambda: ["/usr/bin/esptool"])
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", lambda name: "/usr/bin/git" if name == "git" else None)
+    monkeypatch.setattr(LinuxRPiSystemControl, "_resolve_uart_port_and_baud", staticmethod(lambda: ("/dev/ttyAMA0", 460800)))
+
+    # 1) Primary UART OTA success path (without calling esptool)
+    import io
+    import struct
+    import sys
+    import types
+    import zlib
+
+    class _FakeSerial:
+        def __init__(self, port, baudrate, timeout=0.5, write_timeout=2.0):
+            self.port = port
+            self.baudrate = baudrate
+            self._rx = io.BytesIO()
+            self._buf = bytearray()
+            self._expected_size = 0
+            self._received = 0
+            self._chunks = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def reset_input_buffer(self):
+            pass
+
+        def reset_output_buffer(self):
+            pass
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+        def _push_line(self, obj: dict):
+            pos = self._rx.tell()
+            rest = self._rx.read()
+            self._rx = io.BytesIO(rest + (json.dumps(obj) + "\n").encode("utf-8"))
+            self._rx.seek(0)
+
+        def write(self, data: bytes):
+            self._buf.extend(data)
+            # Parse JSON command lines
+            if b"\n" in self._buf and not self._buf.startswith(b"\xaa\x55"):
+                line, rest = bytes(self._buf).split(b"\n", 1)
+                self._buf = bytearray(rest)
+                cmd = json.loads(line.decode("utf-8"))
+                if cmd.get("cmd") == "ota_begin":
+                    self._expected_size = int(cmd["size"])
+                    self._push_line({"type": "ack", "cmd": "ota_begin", "ok": 1, "chunk_size": 512})
+                return len(data)
+
+            # Parse binary chunk frames: [0xAA, 0x55, len_le, payload, crc32_le]
+            while len(self._buf) >= 8 and self._buf[0] == 0xAA and self._buf[1] == 0x55:
+                length = struct.unpack_from("<H", self._buf, 2)[0]
+                total = 4 + length + 4
+                if len(self._buf) < total:
+                    break
+                payload = bytes(self._buf[4 : 4 + length])
+                crc_got = struct.unpack_from("<I", self._buf, 4 + length)[0]
+                assert crc_got == (zlib.crc32(payload) & 0xFFFFFFFF)
+                del self._buf[:total]
+                self._received += length
+                self._chunks += 1
+                self._push_line({"type": "ack", "cmd": "ota_chunk", "ok": 1, "offset": self._received})
+                if self._received == self._expected_size:
+                    self._push_line({"type": "ack", "cmd": "ota_end", "ok": 1, "size": self._received})
+            return len(data)
+
+        def readline(self):
+            return self._rx.readline()
+
+    fake_serial_mod = types.SimpleNamespace(Serial=_FakeSerial)
+    monkeypatch.setitem(sys.modules, "serial", fake_serial_mod)
+
+    ok_uart, msg_uart = ctrl.flash_esp32_firmware()
+    assert ok_uart is True and "UART OTA" in msg_uart and "/dev/ttyAMA0" in msg_uart
+    assert recorded_cmds == []
+
+    # 2) Automatic USB-C esptool fallback when running ESP32 lacks UART OTA support
+    monkeypatch.setattr(
+        LinuxRPiSystemControl,
+        "_flash_via_uart_ota",
+        staticmethod(lambda *args, **kwargs: (False, "ESP32 rejected OTA: unknown_cmd", True)),
+    )
+
+    ok_flash, msg_flash = ctrl.flash_esp32_firmware()
+    assert ok_flash is True and "/dev/ttyACM0" in msg_flash
+    assert recorded_cmds[-1][:6] == ["/usr/bin/esptool", "--chip", "esp32s3", "--port", "/dev/ttyACM0", "--baud"]
+    assert "write_flash" in recorded_cmds[-1] and "0x10000" in recorded_cmds[-1]
+
+    recorded_cmds.clear()
+    ok_upd, msg_upd = ctrl.update_app_and_flash_esp32()
+    assert ok_upd is True and "restarting" in msg_upd.lower()
+    assert any("checkout" in c and "logs/vitalsense5.log" in c for c in recorded_cmds)
+    assert any("pull" in c and "--ff-only" in c for c in recorded_cmds)
+    assert any("pip" in c and "--no-deps" in c for c in recorded_cmds)
+    assert any("write_flash" in c and "0x10000" in c for c in recorded_cmds)
+
+    # Error guard: missing USB port during fallback
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: None)
+    ok_no_port, msg_no_port = ctrl.flash_esp32_firmware()
+    assert ok_no_port is False and "one-time USB-C flash" in msg_no_port
+
+    # 2. UI SettingsCoordinator action wiring via DesktopMockSystemControl
+    store = InMemorySettingsStore()
+    mock_sys = DesktopMockSystemControl()
+    win = create_app(settings_store=store, system_control=mock_sys, dev_mode=True, kiosk=False, tick_ms=100)
+    try:
+        win.settings_coordinator.execute_action("hw.flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while "flash_esp32" not in mock_sys.actions_triggered and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "flash_esp32" in mock_sys.actions_triggered
+
+        win.settings_coordinator.execute_action("hw.update_and_flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while (
+            "update_and_flash_esp32" not in mock_sys.actions_triggered
+            or "restart_app" not in mock_sys.actions_triggered
+        ) and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "update_and_flash_esp32" in mock_sys.actions_triggered
+        assert "restart_app" in mock_sys.actions_triggered
+    finally:
+        win.close()
+
+
+
+def test_linux_rpi_wifi_nmcli_parsing_and_sudo_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify nmcli terse parsing (escaped colons), dedupe, saved reconnect, hidden connect, and sudo fallback."""
+    import subprocess
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    calls: list[list[str]] = []
+
+    def _fake_which(name: str) -> str | None:
+        if name == "nmcli":
+            return "/usr/bin/nmcli"
+        if name == "sudo":
+            return "/usr/bin/sudo"
+        return None
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        # Simulate Polkit denial when turning radio off without sudo
+        if cmd == ["/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(
+                cmd, returncode=10, stdout="", stderr="Error: Not authorized to control networking."
+            )
+        if cmd == ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+        if "radio" in cmd and "wifi" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="enabled\n", stderr="")
+        if cmd[-3:] == ["connection", "show"] or cmd[-2:] == ["connection", "show"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout="My\\:Home:802-11-wireless\nWired connection 1:802-3-ethernet\n",
+                stderr="",
+            )
+        if "list" in cmd and "IN-USE,SSID,SIGNAL,SECURITY" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout=(
+                    "*:My\\:Home:75:WPA2\n"
+                    " :My\\:Home:60:WPA2\n"
+                    " :Hospital-Guest:82:\n"
+                    " :Clinic-5G:90:WPA2\n"
+                    " ::40:WPA2\n"
+                ),
+                stderr="",
+            )
+        if "list" in cmd and "ACTIVE,SSID,SIGNAL" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="yes:My\\:Home:75\nno:Clinic-5G:90\n", stderr="")
+        if cmd[-2:] == ["dev", "status"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="wlan0:wifi:connected\n", stderr="")
+        if "IP4.ADDRESS" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="IP4.ADDRESS[1]:192.168.1.55/24\n", stderr="")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", _fake_which)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    ctrl = LinuxRPiSystemControl()
+
+    st = ctrl.get_wifi_status()
+    assert st.enabled is True
+    assert st.connected is True
+    assert st.ssid == "My:Home"
+    assert st.ip_address == "192.168.1.55"
+    assert st.signal == 75
+
+    ok_scan, nets, _ = ctrl.scan_wifi_networks()
+    assert ok_scan is True
+    assert [n.ssid for n in nets] == ["My:Home", "Clinic-5G", "Hospital-Guest"]
+    assert nets[0].in_use is True and nets[0].saved is True and nets[0].signal == 75
+    assert nets[2].security == ""
+
+    # Sudo fallback when nmcli returns permission error
+    ok_off, msg_off = ctrl.set_wifi_enabled(False)
+    assert ok_off is True and "OFF" in msg_off
+    assert ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"] in calls
+
+    # Saved reconnect without password uses `connection up id`
+    calls.clear()
+    ok_re, _ = ctrl.connect_wifi("My:Home", password="")
+    assert ok_re is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "up", "id", "My:Home"] for c in calls)
+
+    # Hidden connect with password passes `password` and `hidden yes`
+    calls.clear()
+    ok_hid, _ = ctrl.connect_wifi("HiddenLab", password="secret-value", hidden=True)
+    assert ok_hid is True
+    assert any(
+        c == ["/usr/bin/nmcli", "dev", "wifi", "connect", "HiddenLab", "password", "secret-value", "hidden", "yes"]
+        for c in calls
+    )
+
+    ok_disc, _ = ctrl.disconnect_wifi()
+    assert ok_disc is True
+    assert any(c == ["/usr/bin/nmcli", "dev", "disconnect", "wlan0"] for c in calls)
+
+    ok_fgt, _ = ctrl.forget_wifi("My:Home")
+    assert ok_fgt is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "delete", "id", "My:Home"] for c in calls)
+
+
+def test_desktop_mock_wifi_state_transitions() -> None:
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+
+    sc = DesktopMockSystemControl()
+    st0 = sc.get_wifi_status()
+    assert st0.enabled is True and st0.connected is True and st0.ssid == "VitalSense-Lab"
+
+    ok_s, nets, _ = sc.scan_wifi_networks()
+    assert ok_s is True and len(nets) >= 3
+
+    ok_c, _ = sc.connect_wifi("Phone-Hotspot", password="pw123")
+    assert ok_c is True
+    assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+    ok_d, _ = sc.disconnect_wifi()
+    assert ok_d is True
+    assert sc.get_wifi_status().connected is False
+
+    ok_f, _ = sc.forget_wifi("Phone-Hotspot")
+    assert ok_f is True
+
+    ok_off, _ = sc.set_wifi_enabled(False)
+    assert ok_off is True
+    assert sc.get_wifi_status().enabled is False
+    ok_scan_off, nets_off, _ = sc.scan_wifi_networks()
+    assert ok_scan_off is False and nets_off == []
+
+
+def test_settings_screen_network_wifi_manager_ui(qapp: QApplication, tmp_path: Path) -> None:
+    import json
+    import time
+    from PyQt6.QtWidgets import QLabel, QPushButton
+    from vitalsense5.adapters.settings_store import JsonSettingsStore
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+    from vitalsense5.screens.settings_screen import SettingsScreen
+
+    settings_path = tmp_path / "settings.json"
+    store = JsonSettingsStore(path=settings_path)
+    sc = DesktopMockSystemControl()
+    screen = SettingsScreen(settings_store=store, system_control=sc)
+    try:
+        screen.select_category("user.cloud")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            if screen.findChild(QPushButton, "wifi_net_Phone_Hotspot") is not None:
+                break
+            time.sleep(0.02)
+
+        btn_net = screen.findChild(QPushButton, "wifi_net_Phone_Hotspot")
+        assert btn_net is not None
+        assert screen.findChild(QPushButton, "wifi_btn_scan") is not None
+        assert screen.findChild(QPushButton, "wifi_btn_manual") is not None
+
+        # Cloud settings remain present below the Wi-Fi card
+        assert "cloud_server_url" in dict(screen.get_value_line_edits())
+
+        # Tapping a network opens the inline connect panel and registers inputs for virtual keyboard
+        btn_net.click()
+        QApplication.processEvents()
+        edits = dict(screen.get_value_line_edits())
+        assert "wifi.ssid" in edits and "wifi.password" in edits
+        edits["wifi.password"].setText("SuperSecretWifiPass!")
+
+        btn_connect = screen.findChild(QPushButton, "wifi_btn_connect")
+        assert btn_connect is not None
+        btn_connect.click()
+
+        deadline = time.monotonic() + 2.0
+        while sc.get_wifi_status().ssid != "Phone-Hotspot" and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        QApplication.processEvents()
+        assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+        lbl_status = screen.findChild(QLabel, "lbl_wifi_status")
+        assert lbl_status is not None and "Phone-Hotspot" in lbl_status.text()
+
+        # Verify Wi-Fi password is never persisted in settings.json
+        if settings_path.is_file():
+            raw = settings_path.read_text(encoding="utf-8")
+            assert "SuperSecretWifiPass!" not in raw
+            data = json.loads(raw)
+            assert "wifi.password" not in data.get("values", data)
+    finally:
+        screen.close()
+
+
 def test_settings_screen_mnemonic_escaping_and_untruncated_action_buttons(
     qapp: QApplication,
 ) -> None:
@@ -754,7 +2946,7 @@ def test_settings_screen_mnemonic_escaping_and_untruncated_action_buttons(
         action_defs = [
             d for d in store.list_settings() if d.control_type == SettingControlType.ACTION
         ]
-        assert len(action_defs) == 8
+        assert len(action_defs) == 11
         categories_with_actions = sorted({d.category for d in action_defs})
         checked_keys: set[str] = set()
         for cat_id in categories_with_actions:
@@ -779,3 +2971,1144 @@ def test_settings_screen_mnemonic_escaping_and_untruncated_action_buttons(
         assert checked_keys == {d.key for d in action_defs}
     finally:
         win.close()
+
+
+
+def test_linux_rpi_wifi_nmcli_parsing_and_sudo_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify nmcli terse parsing (escaped colons), dedupe, saved reconnect, hidden connect, and sudo fallback."""
+    import subprocess
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    calls: list[list[str]] = []
+
+    def _fake_which(name: str) -> str | None:
+        if name == "nmcli":
+            return "/usr/bin/nmcli"
+        if name == "sudo":
+            return "/usr/bin/sudo"
+        return None
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        # Simulate Polkit denial when turning radio off without sudo
+        if cmd == ["/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(
+                cmd, returncode=10, stdout="", stderr="Error: Not authorized to control networking."
+            )
+        if cmd == ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+        if "radio" in cmd and "wifi" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="enabled\n", stderr="")
+        if cmd[-3:] == ["connection", "show"] or cmd[-2:] == ["connection", "show"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout="My\\:Home:802-11-wireless\nWired connection 1:802-3-ethernet\n",
+                stderr="",
+            )
+        if "list" in cmd and "IN-USE,SSID,SIGNAL,SECURITY" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout=(
+                    "*:My\\:Home:75:WPA2\n"
+                    " :My\\:Home:60:WPA2\n"
+                    " :Hospital-Guest:82:\n"
+                    " :Clinic-5G:90:WPA2\n"
+                    " ::40:WPA2\n"
+                ),
+                stderr="",
+            )
+        if "list" in cmd and "ACTIVE,SSID,SIGNAL" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="yes:My\\:Home:75\nno:Clinic-5G:90\n", stderr="")
+        if cmd[-2:] == ["dev", "status"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="wlan0:wifi:connected\n", stderr="")
+        if "IP4.ADDRESS" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="IP4.ADDRESS[1]:192.168.1.55/24\n", stderr="")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", _fake_which)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    ctrl = LinuxRPiSystemControl()
+
+    st = ctrl.get_wifi_status()
+    assert st.enabled is True
+    assert st.connected is True
+    assert st.ssid == "My:Home"
+    assert st.ip_address == "192.168.1.55"
+    assert st.signal == 75
+
+    ok_scan, nets, _ = ctrl.scan_wifi_networks()
+    assert ok_scan is True
+    assert [n.ssid for n in nets] == ["My:Home", "Clinic-5G", "Hospital-Guest"]
+    assert nets[0].in_use is True and nets[0].saved is True and nets[0].signal == 75
+    assert nets[2].security == ""
+
+    # Sudo fallback when nmcli returns permission error
+    ok_off, msg_off = ctrl.set_wifi_enabled(False)
+    assert ok_off is True and "OFF" in msg_off
+    assert ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"] in calls
+
+    # Saved reconnect without password uses `connection up id`
+    calls.clear()
+    ok_re, _ = ctrl.connect_wifi("My:Home", password="")
+    assert ok_re is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "up", "id", "My:Home"] for c in calls)
+
+    # Hidden connect with password passes `password` and `hidden yes`
+    calls.clear()
+    ok_hid, _ = ctrl.connect_wifi("HiddenLab", password="secret-value", hidden=True)
+    assert ok_hid is True
+    assert any(
+        c == ["/usr/bin/nmcli", "dev", "wifi", "connect", "HiddenLab", "password", "secret-value", "hidden", "yes"]
+        for c in calls
+    )
+
+    ok_disc, _ = ctrl.disconnect_wifi()
+    assert ok_disc is True
+    assert any(c == ["/usr/bin/nmcli", "dev", "disconnect", "wlan0"] for c in calls)
+
+    ok_fgt, _ = ctrl.forget_wifi("My:Home")
+    assert ok_fgt is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "delete", "id", "My:Home"] for c in calls)
+
+
+def test_desktop_mock_wifi_state_transitions() -> None:
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+
+    sc = DesktopMockSystemControl()
+    st0 = sc.get_wifi_status()
+    assert st0.enabled is True and st0.connected is True and st0.ssid == "VitalSense-Lab"
+
+    ok_s, nets, _ = sc.scan_wifi_networks()
+    assert ok_s is True and len(nets) >= 3
+
+    ok_c, _ = sc.connect_wifi("Phone-Hotspot", password="pw123")
+    assert ok_c is True
+    assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+    ok_d, _ = sc.disconnect_wifi()
+    assert ok_d is True
+    assert sc.get_wifi_status().connected is False
+
+    ok_f, _ = sc.forget_wifi("Phone-Hotspot")
+    assert ok_f is True
+
+    ok_off, _ = sc.set_wifi_enabled(False)
+    assert ok_off is True
+    assert sc.get_wifi_status().enabled is False
+    ok_scan_off, nets_off, _ = sc.scan_wifi_networks()
+    assert ok_scan_off is False and nets_off == []
+
+
+def test_settings_screen_network_wifi_manager_ui(qapp: QApplication, tmp_path: Path) -> None:
+    import json
+    import time
+    from PyQt6.QtWidgets import QLabel, QPushButton
+    from vitalsense5.adapters.settings_store import JsonSettingsStore
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+    from vitalsense5.screens.settings_screen import SettingsScreen
+
+    settings_path = tmp_path / "settings.json"
+    store = JsonSettingsStore(path=settings_path)
+    sc = DesktopMockSystemControl()
+    screen = SettingsScreen(settings_store=store, system_control=sc)
+    try:
+        screen.select_category("user.cloud")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            if screen.findChild(QPushButton, "wifi_net_Phone_Hotspot") is not None:
+                break
+            time.sleep(0.02)
+
+        btn_net = screen.findChild(QPushButton, "wifi_net_Phone_Hotspot")
+        assert btn_net is not None
+        assert screen.findChild(QPushButton, "wifi_btn_scan") is not None
+        assert screen.findChild(QPushButton, "wifi_btn_manual") is not None
+
+        # Cloud settings remain present below the Wi-Fi card
+        assert "cloud_server_url" in dict(screen.get_value_line_edits())
+
+        # Tapping a network opens the inline connect panel and registers inputs for virtual keyboard
+        btn_net.click()
+        QApplication.processEvents()
+        edits = dict(screen.get_value_line_edits())
+        assert "wifi.ssid" in edits and "wifi.password" in edits
+        edits["wifi.password"].setText("SuperSecretWifiPass!")
+
+        btn_connect = screen.findChild(QPushButton, "wifi_btn_connect")
+        assert btn_connect is not None
+        btn_connect.click()
+
+        deadline = time.monotonic() + 2.0
+        while sc.get_wifi_status().ssid != "Phone-Hotspot" and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        QApplication.processEvents()
+        assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+        lbl_status = screen.findChild(QLabel, "lbl_wifi_status")
+        assert lbl_status is not None and "Phone-Hotspot" in lbl_status.text()
+
+        # Verify Wi-Fi password is never persisted in settings.json
+        if settings_path.is_file():
+            raw = settings_path.read_text(encoding="utf-8")
+            assert "SuperSecretWifiPass!" not in raw
+            data = json.loads(raw)
+            assert "wifi.password" not in data.get("values", data)
+    finally:
+        screen.close()
+
+
+def test_prebuilt_firmware_and_esp32_flash_update_actions(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import json
+    import subprocess
+    import time
+    from pathlib import Path
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    repo_root = Path(__file__).resolve().parents[2]
+    fw_bin = repo_root / "firmware" / "prebuilt" / "firmware.bin"
+    meta_path = repo_root / "firmware" / "prebuilt" / "metadata.json"
+    assert fw_bin.is_file() and fw_bin.stat().st_size > 100_000
+    assert meta_path.is_file()
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["uart_ota"] is True
+    assert isinstance(meta.get("md5"), str) and len(meta["md5"]) == 32
+    assert meta["chip"] == "esp32s3"
+    assert meta["flash_offset"] == "0x10000"
+    assert meta["fifo_config"] == "0x3F"
+    assert hashlib.sha256(fw_bin.read_bytes()).hexdigest() == meta["sha256"]
+
+    # 1. LinuxRPiSystemControl.flash_esp32_firmware and update_app_and_flash_esp32 command verification
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok", stderr="")
+
+    ctrl = LinuxRPiSystemControl()
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: "/dev/ttyACM0")
+    monkeypatch.setattr("vitalsense5.adapters.system_control._find_esptool_cmd", lambda: ["/usr/bin/esptool"])
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", lambda name: "/usr/bin/git" if name == "git" else None)
+    monkeypatch.setattr(LinuxRPiSystemControl, "_resolve_uart_port_and_baud", staticmethod(lambda: ("/dev/ttyAMA0", 460800)))
+
+    # 1) Primary UART OTA success path (without calling esptool)
+    import io
+    import struct
+    import sys
+    import types
+    import zlib
+
+    class _FakeSerial:
+        def __init__(self, port, baudrate, timeout=0.5, write_timeout=2.0):
+            self.port = port
+            self.baudrate = baudrate
+            self._rx = io.BytesIO()
+            self._buf = bytearray()
+            self._expected_size = 0
+            self._received = 0
+            self._chunks = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def reset_input_buffer(self):
+            pass
+
+        def reset_output_buffer(self):
+            pass
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+        def _push_line(self, obj: dict):
+            pos = self._rx.tell()
+            rest = self._rx.read()
+            self._rx = io.BytesIO(rest + (json.dumps(obj) + "\n").encode("utf-8"))
+            self._rx.seek(0)
+
+        def write(self, data: bytes):
+            self._buf.extend(data)
+            # Parse JSON command lines
+            if b"\n" in self._buf and not self._buf.startswith(b"\xaa\x55"):
+                line, rest = bytes(self._buf).split(b"\n", 1)
+                self._buf = bytearray(rest)
+                cmd = json.loads(line.decode("utf-8"))
+                if cmd.get("cmd") == "ota_begin":
+                    self._expected_size = int(cmd["size"])
+                    self._push_line({"type": "ack", "cmd": "ota_begin", "ok": 1, "chunk_size": 512})
+                return len(data)
+
+            # Parse binary chunk frames: [0xAA, 0x55, len_le, payload, crc32_le]
+            while len(self._buf) >= 8 and self._buf[0] == 0xAA and self._buf[1] == 0x55:
+                length = struct.unpack_from("<H", self._buf, 2)[0]
+                total = 4 + length + 4
+                if len(self._buf) < total:
+                    break
+                payload = bytes(self._buf[4 : 4 + length])
+                crc_got = struct.unpack_from("<I", self._buf, 4 + length)[0]
+                assert crc_got == (zlib.crc32(payload) & 0xFFFFFFFF)
+                del self._buf[:total]
+                self._received += length
+                self._chunks += 1
+                self._push_line({"type": "ack", "cmd": "ota_chunk", "ok": 1, "offset": self._received})
+                if self._received == self._expected_size:
+                    self._push_line({"type": "ack", "cmd": "ota_end", "ok": 1, "size": self._received})
+            return len(data)
+
+        def readline(self):
+            return self._rx.readline()
+
+    fake_serial_mod = types.SimpleNamespace(Serial=_FakeSerial)
+    monkeypatch.setitem(sys.modules, "serial", fake_serial_mod)
+
+    ok_uart, msg_uart = ctrl.flash_esp32_firmware()
+    assert ok_uart is True and "UART OTA" in msg_uart and "/dev/ttyAMA0" in msg_uart
+    assert recorded_cmds == []
+
+    # 2) Automatic USB-C esptool fallback when running ESP32 lacks UART OTA support
+    monkeypatch.setattr(
+        LinuxRPiSystemControl,
+        "_flash_via_uart_ota",
+        staticmethod(lambda *args, **kwargs: (False, "ESP32 rejected OTA: unknown_cmd", True)),
+    )
+
+    ok_flash, msg_flash = ctrl.flash_esp32_firmware()
+    assert ok_flash is True and "/dev/ttyACM0" in msg_flash
+    assert recorded_cmds[-1][:6] == ["/usr/bin/esptool", "--chip", "esp32s3", "--port", "/dev/ttyACM0", "--baud"]
+    assert "write_flash" in recorded_cmds[-1] and "0x10000" in recorded_cmds[-1]
+
+    recorded_cmds.clear()
+    ok_upd, msg_upd = ctrl.update_app_and_flash_esp32()
+    assert ok_upd is True and "restarting" in msg_upd.lower()
+    assert any("checkout" in c and "logs/vitalsense5.log" in c for c in recorded_cmds)
+    assert any("pull" in c and "--ff-only" in c for c in recorded_cmds)
+    assert any("pip" in c and "--no-deps" in c for c in recorded_cmds)
+    assert any("write_flash" in c and "0x10000" in c for c in recorded_cmds)
+
+    # Error guard: missing USB port during fallback
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: None)
+    ok_no_port, msg_no_port = ctrl.flash_esp32_firmware()
+    assert ok_no_port is False and "one-time USB-C flash" in msg_no_port
+
+    # 2. UI SettingsCoordinator action wiring via DesktopMockSystemControl
+    store = InMemorySettingsStore()
+    mock_sys = DesktopMockSystemControl()
+    win = create_app(settings_store=store, system_control=mock_sys, dev_mode=True, kiosk=False, tick_ms=100)
+    try:
+        win.settings_coordinator.execute_action("hw.flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while "flash_esp32" not in mock_sys.actions_triggered and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "flash_esp32" in mock_sys.actions_triggered
+
+        win.settings_coordinator.execute_action("hw.update_and_flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while (
+            "update_and_flash_esp32" not in mock_sys.actions_triggered
+            or "restart_app" not in mock_sys.actions_triggered
+        ) and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "update_and_flash_esp32" in mock_sys.actions_triggered
+        assert "restart_app" in mock_sys.actions_triggered
+    finally:
+        win.close()
+
+
+
+def test_linux_rpi_wifi_nmcli_parsing_and_sudo_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify nmcli terse parsing (escaped colons), dedupe, saved reconnect, hidden connect, and sudo fallback."""
+    import subprocess
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    calls: list[list[str]] = []
+
+    def _fake_which(name: str) -> str | None:
+        if name == "nmcli":
+            return "/usr/bin/nmcli"
+        if name == "sudo":
+            return "/usr/bin/sudo"
+        return None
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        # Simulate Polkit denial when turning radio off without sudo
+        if cmd == ["/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(
+                cmd, returncode=10, stdout="", stderr="Error: Not authorized to control networking."
+            )
+        if cmd == ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+        if "radio" in cmd and "wifi" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="enabled\n", stderr="")
+        if cmd[-3:] == ["connection", "show"] or cmd[-2:] == ["connection", "show"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout="My\\:Home:802-11-wireless\nWired connection 1:802-3-ethernet\n",
+                stderr="",
+            )
+        if "list" in cmd and "IN-USE,SSID,SIGNAL,SECURITY" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout=(
+                    "*:My\\:Home:75:WPA2\n"
+                    " :My\\:Home:60:WPA2\n"
+                    " :Hospital-Guest:82:\n"
+                    " :Clinic-5G:90:WPA2\n"
+                    " ::40:WPA2\n"
+                ),
+                stderr="",
+            )
+        if "list" in cmd and "ACTIVE,SSID,SIGNAL" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="yes:My\\:Home:75\nno:Clinic-5G:90\n", stderr="")
+        if cmd[-2:] == ["dev", "status"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="wlan0:wifi:connected\n", stderr="")
+        if "IP4.ADDRESS" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="IP4.ADDRESS[1]:192.168.1.55/24\n", stderr="")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", _fake_which)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    ctrl = LinuxRPiSystemControl()
+
+    st = ctrl.get_wifi_status()
+    assert st.enabled is True
+    assert st.connected is True
+    assert st.ssid == "My:Home"
+    assert st.ip_address == "192.168.1.55"
+    assert st.signal == 75
+
+    ok_scan, nets, _ = ctrl.scan_wifi_networks()
+    assert ok_scan is True
+    assert [n.ssid for n in nets] == ["My:Home", "Clinic-5G", "Hospital-Guest"]
+    assert nets[0].in_use is True and nets[0].saved is True and nets[0].signal == 75
+    assert nets[2].security == ""
+
+    # Sudo fallback when nmcli returns permission error
+    ok_off, msg_off = ctrl.set_wifi_enabled(False)
+    assert ok_off is True and "OFF" in msg_off
+    assert ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"] in calls
+
+    # Saved reconnect without password uses `connection up id`
+    calls.clear()
+    ok_re, _ = ctrl.connect_wifi("My:Home", password="")
+    assert ok_re is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "up", "id", "My:Home"] for c in calls)
+
+    # Hidden connect with password passes `password` and `hidden yes`
+    calls.clear()
+    ok_hid, _ = ctrl.connect_wifi("HiddenLab", password="secret-value", hidden=True)
+    assert ok_hid is True
+    assert any(
+        c == ["/usr/bin/nmcli", "dev", "wifi", "connect", "HiddenLab", "password", "secret-value", "hidden", "yes"]
+        for c in calls
+    )
+
+    ok_disc, _ = ctrl.disconnect_wifi()
+    assert ok_disc is True
+    assert any(c == ["/usr/bin/nmcli", "dev", "disconnect", "wlan0"] for c in calls)
+
+    ok_fgt, _ = ctrl.forget_wifi("My:Home")
+    assert ok_fgt is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "delete", "id", "My:Home"] for c in calls)
+
+
+def test_desktop_mock_wifi_state_transitions() -> None:
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+
+    sc = DesktopMockSystemControl()
+    st0 = sc.get_wifi_status()
+    assert st0.enabled is True and st0.connected is True and st0.ssid == "VitalSense-Lab"
+
+    ok_s, nets, _ = sc.scan_wifi_networks()
+    assert ok_s is True and len(nets) >= 3
+
+    ok_c, _ = sc.connect_wifi("Phone-Hotspot", password="pw123")
+    assert ok_c is True
+    assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+    ok_d, _ = sc.disconnect_wifi()
+    assert ok_d is True
+    assert sc.get_wifi_status().connected is False
+
+    ok_f, _ = sc.forget_wifi("Phone-Hotspot")
+    assert ok_f is True
+
+    ok_off, _ = sc.set_wifi_enabled(False)
+    assert ok_off is True
+    assert sc.get_wifi_status().enabled is False
+    ok_scan_off, nets_off, _ = sc.scan_wifi_networks()
+    assert ok_scan_off is False and nets_off == []
+
+
+def test_settings_screen_network_wifi_manager_ui(qapp: QApplication, tmp_path: Path) -> None:
+    import json
+    import time
+    from PyQt6.QtWidgets import QLabel, QPushButton
+    from vitalsense5.adapters.settings_store import JsonSettingsStore
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+    from vitalsense5.screens.settings_screen import SettingsScreen
+
+    settings_path = tmp_path / "settings.json"
+    store = JsonSettingsStore(path=settings_path)
+    sc = DesktopMockSystemControl()
+    screen = SettingsScreen(settings_store=store, system_control=sc)
+    try:
+        screen.select_category("user.cloud")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            if screen.findChild(QPushButton, "wifi_net_Phone_Hotspot") is not None:
+                break
+            time.sleep(0.02)
+
+        btn_net = screen.findChild(QPushButton, "wifi_net_Phone_Hotspot")
+        assert btn_net is not None
+        assert screen.findChild(QPushButton, "wifi_btn_scan") is not None
+        assert screen.findChild(QPushButton, "wifi_btn_manual") is not None
+
+        # Cloud settings remain present below the Wi-Fi card
+        assert "cloud_server_url" in dict(screen.get_value_line_edits())
+
+        # Tapping a network opens the inline connect panel and registers inputs for virtual keyboard
+        btn_net.click()
+        QApplication.processEvents()
+        edits = dict(screen.get_value_line_edits())
+        assert "wifi.ssid" in edits and "wifi.password" in edits
+        edits["wifi.password"].setText("SuperSecretWifiPass!")
+
+        btn_connect = screen.findChild(QPushButton, "wifi_btn_connect")
+        assert btn_connect is not None
+        btn_connect.click()
+
+        deadline = time.monotonic() + 2.0
+        while sc.get_wifi_status().ssid != "Phone-Hotspot" and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        QApplication.processEvents()
+        assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+        lbl_status = screen.findChild(QLabel, "lbl_wifi_status")
+        assert lbl_status is not None and "Phone-Hotspot" in lbl_status.text()
+
+        # Verify Wi-Fi password is never persisted in settings.json
+        if settings_path.is_file():
+            raw = settings_path.read_text(encoding="utf-8")
+            assert "SuperSecretWifiPass!" not in raw
+            data = json.loads(raw)
+            assert "wifi.password" not in data.get("values", data)
+    finally:
+        screen.close()
+
+
+def test_prv_output_setting_updates_main_screen_column(qapp: QApplication) -> None:
+    from vitalsense5.contracts import PRV_OUTPUT_OPTIONS, SettingScope, VitalSnapshot
+
+    store = InMemorySettingsStore()
+    defn = store.get_definition("display.prv_output")
+    assert defn.category == "user.waveform"
+    assert defn.scope == SettingScope.USER
+    assert defn.default == "RMSSD (ms)"
+    assert tuple(defn.options) == PRV_OUTPUT_OPTIONS
+    assert len(PRV_OUTPUT_OPTIONS) == 7
+
+    win = create_app(settings_store=store, dev_mode=False, kiosk=False, tick_ms=100)
+    try:
+        win.show()
+        QApplication.processEvents()
+        snap = VitalSnapshot(
+            prv_mean_ms=820.4,
+            prv_sdnn_ms=48.7,
+            prv_rmssd_ms=42.2,
+            prv_pnn50_pct=18.6,
+            prv_lf_ms2=310.2,
+            prv_hf_ms2=245.8,
+            prv_lf_hf_ratio=1.26,
+            rr_brpm=15.0,
+            pi_percent=2.5,
+            spo2_percent=98.0,
+            bp_sys_mmhg=120,
+            bp_dia_mmhg=80,
+            bpm=73,
+        )
+        win.main_screen.update_vitals(snap)
+        assert win.main_screen.vital_prv.lbl_sublabel.text() == "RMSSD"  # type: ignore[union-attr]
+        assert win.main_screen.vital_prv.lbl_value.text() == "42"
+
+        win.settings_coordinator.handle_setting_changed("display.prv_output", "pNN50 (%)")
+        assert win.main_screen.vital_prv.lbl_sublabel.text() == "pNN50"  # type: ignore[union-attr]
+        assert win.main_screen.vital_prv.lbl_unit.text() == "%"
+        assert win.main_screen.vital_prv.lbl_value.text() == "18.6"
+
+        win.settings_coordinator.handle_setting_changed("display.prv_output", "LF/HF Ratio")
+        assert win.main_screen.vital_prv.lbl_sublabel.text() == "LF/HF"  # type: ignore[union-attr]
+        assert win.main_screen.vital_prv.lbl_unit.text() == ""
+        assert not win.main_screen.vital_prv.lbl_unit.isVisible()
+        assert win.main_screen.vital_prv.lbl_value.text() == "1.26"
+    finally:
+        win.close()
+
+
+
+def test_linux_rpi_wifi_nmcli_parsing_and_sudo_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify nmcli terse parsing (escaped colons), dedupe, saved reconnect, hidden connect, and sudo fallback."""
+    import subprocess
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    calls: list[list[str]] = []
+
+    def _fake_which(name: str) -> str | None:
+        if name == "nmcli":
+            return "/usr/bin/nmcli"
+        if name == "sudo":
+            return "/usr/bin/sudo"
+        return None
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        # Simulate Polkit denial when turning radio off without sudo
+        if cmd == ["/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(
+                cmd, returncode=10, stdout="", stderr="Error: Not authorized to control networking."
+            )
+        if cmd == ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+        if "radio" in cmd and "wifi" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="enabled\n", stderr="")
+        if cmd[-3:] == ["connection", "show"] or cmd[-2:] == ["connection", "show"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout="My\\:Home:802-11-wireless\nWired connection 1:802-3-ethernet\n",
+                stderr="",
+            )
+        if "list" in cmd and "IN-USE,SSID,SIGNAL,SECURITY" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout=(
+                    "*:My\\:Home:75:WPA2\n"
+                    " :My\\:Home:60:WPA2\n"
+                    " :Hospital-Guest:82:\n"
+                    " :Clinic-5G:90:WPA2\n"
+                    " ::40:WPA2\n"
+                ),
+                stderr="",
+            )
+        if "list" in cmd and "ACTIVE,SSID,SIGNAL" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="yes:My\\:Home:75\nno:Clinic-5G:90\n", stderr="")
+        if cmd[-2:] == ["dev", "status"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="wlan0:wifi:connected\n", stderr="")
+        if "IP4.ADDRESS" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="IP4.ADDRESS[1]:192.168.1.55/24\n", stderr="")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", _fake_which)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    ctrl = LinuxRPiSystemControl()
+
+    st = ctrl.get_wifi_status()
+    assert st.enabled is True
+    assert st.connected is True
+    assert st.ssid == "My:Home"
+    assert st.ip_address == "192.168.1.55"
+    assert st.signal == 75
+
+    ok_scan, nets, _ = ctrl.scan_wifi_networks()
+    assert ok_scan is True
+    assert [n.ssid for n in nets] == ["My:Home", "Clinic-5G", "Hospital-Guest"]
+    assert nets[0].in_use is True and nets[0].saved is True and nets[0].signal == 75
+    assert nets[2].security == ""
+
+    # Sudo fallback when nmcli returns permission error
+    ok_off, msg_off = ctrl.set_wifi_enabled(False)
+    assert ok_off is True and "OFF" in msg_off
+    assert ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"] in calls
+
+    # Saved reconnect without password uses `connection up id`
+    calls.clear()
+    ok_re, _ = ctrl.connect_wifi("My:Home", password="")
+    assert ok_re is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "up", "id", "My:Home"] for c in calls)
+
+    # Hidden connect with password passes `password` and `hidden yes`
+    calls.clear()
+    ok_hid, _ = ctrl.connect_wifi("HiddenLab", password="secret-value", hidden=True)
+    assert ok_hid is True
+    assert any(
+        c == ["/usr/bin/nmcli", "dev", "wifi", "connect", "HiddenLab", "password", "secret-value", "hidden", "yes"]
+        for c in calls
+    )
+
+    ok_disc, _ = ctrl.disconnect_wifi()
+    assert ok_disc is True
+    assert any(c == ["/usr/bin/nmcli", "dev", "disconnect", "wlan0"] for c in calls)
+
+    ok_fgt, _ = ctrl.forget_wifi("My:Home")
+    assert ok_fgt is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "delete", "id", "My:Home"] for c in calls)
+
+
+def test_desktop_mock_wifi_state_transitions() -> None:
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+
+    sc = DesktopMockSystemControl()
+    st0 = sc.get_wifi_status()
+    assert st0.enabled is True and st0.connected is True and st0.ssid == "VitalSense-Lab"
+
+    ok_s, nets, _ = sc.scan_wifi_networks()
+    assert ok_s is True and len(nets) >= 3
+
+    ok_c, _ = sc.connect_wifi("Phone-Hotspot", password="pw123")
+    assert ok_c is True
+    assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+    ok_d, _ = sc.disconnect_wifi()
+    assert ok_d is True
+    assert sc.get_wifi_status().connected is False
+
+    ok_f, _ = sc.forget_wifi("Phone-Hotspot")
+    assert ok_f is True
+
+    ok_off, _ = sc.set_wifi_enabled(False)
+    assert ok_off is True
+    assert sc.get_wifi_status().enabled is False
+    ok_scan_off, nets_off, _ = sc.scan_wifi_networks()
+    assert ok_scan_off is False and nets_off == []
+
+
+def test_settings_screen_network_wifi_manager_ui(qapp: QApplication, tmp_path: Path) -> None:
+    import json
+    import time
+    from PyQt6.QtWidgets import QLabel, QPushButton
+    from vitalsense5.adapters.settings_store import JsonSettingsStore
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+    from vitalsense5.screens.settings_screen import SettingsScreen
+
+    settings_path = tmp_path / "settings.json"
+    store = JsonSettingsStore(path=settings_path)
+    sc = DesktopMockSystemControl()
+    screen = SettingsScreen(settings_store=store, system_control=sc)
+    try:
+        screen.select_category("user.cloud")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            if screen.findChild(QPushButton, "wifi_net_Phone_Hotspot") is not None:
+                break
+            time.sleep(0.02)
+
+        btn_net = screen.findChild(QPushButton, "wifi_net_Phone_Hotspot")
+        assert btn_net is not None
+        assert screen.findChild(QPushButton, "wifi_btn_scan") is not None
+        assert screen.findChild(QPushButton, "wifi_btn_manual") is not None
+
+        # Cloud settings remain present below the Wi-Fi card
+        assert "cloud_server_url" in dict(screen.get_value_line_edits())
+
+        # Tapping a network opens the inline connect panel and registers inputs for virtual keyboard
+        btn_net.click()
+        QApplication.processEvents()
+        edits = dict(screen.get_value_line_edits())
+        assert "wifi.ssid" in edits and "wifi.password" in edits
+        edits["wifi.password"].setText("SuperSecretWifiPass!")
+
+        btn_connect = screen.findChild(QPushButton, "wifi_btn_connect")
+        assert btn_connect is not None
+        btn_connect.click()
+
+        deadline = time.monotonic() + 2.0
+        while sc.get_wifi_status().ssid != "Phone-Hotspot" and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        QApplication.processEvents()
+        assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+        lbl_status = screen.findChild(QLabel, "lbl_wifi_status")
+        assert lbl_status is not None and "Phone-Hotspot" in lbl_status.text()
+
+        # Verify Wi-Fi password is never persisted in settings.json
+        if settings_path.is_file():
+            raw = settings_path.read_text(encoding="utf-8")
+            assert "SuperSecretWifiPass!" not in raw
+            data = json.loads(raw)
+            assert "wifi.password" not in data.get("values", data)
+    finally:
+        screen.close()
+
+
+def test_prebuilt_firmware_and_esp32_flash_update_actions(
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+    import json
+    import subprocess
+    import time
+    from pathlib import Path
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    repo_root = Path(__file__).resolve().parents[2]
+    fw_bin = repo_root / "firmware" / "prebuilt" / "firmware.bin"
+    meta_path = repo_root / "firmware" / "prebuilt" / "metadata.json"
+    assert fw_bin.is_file() and fw_bin.stat().st_size > 100_000
+    assert meta_path.is_file()
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["uart_ota"] is True
+    assert isinstance(meta.get("md5"), str) and len(meta["md5"]) == 32
+    assert meta["chip"] == "esp32s3"
+    assert meta["flash_offset"] == "0x10000"
+    assert meta["fifo_config"] == "0x3F"
+    assert hashlib.sha256(fw_bin.read_bytes()).hexdigest() == meta["sha256"]
+
+    # 1. LinuxRPiSystemControl.flash_esp32_firmware and update_app_and_flash_esp32 command verification
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="ok", stderr="")
+
+    ctrl = LinuxRPiSystemControl()
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: "/dev/ttyACM0")
+    monkeypatch.setattr("vitalsense5.adapters.system_control._find_esptool_cmd", lambda: ["/usr/bin/esptool"])
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", lambda name: "/usr/bin/git" if name == "git" else None)
+    monkeypatch.setattr(LinuxRPiSystemControl, "_resolve_uart_port_and_baud", staticmethod(lambda: ("/dev/ttyAMA0", 460800)))
+
+    # 1) Primary UART OTA success path (without calling esptool)
+    import io
+    import struct
+    import sys
+    import types
+    import zlib
+
+    class _FakeSerial:
+        def __init__(self, port, baudrate, timeout=0.5, write_timeout=2.0):
+            self.port = port
+            self.baudrate = baudrate
+            self._rx = io.BytesIO()
+            self._buf = bytearray()
+            self._expected_size = 0
+            self._received = 0
+            self._chunks = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def reset_input_buffer(self):
+            pass
+
+        def reset_output_buffer(self):
+            pass
+
+        def flush(self):
+            pass
+
+        def close(self):
+            pass
+
+        def _push_line(self, obj: dict):
+            pos = self._rx.tell()
+            rest = self._rx.read()
+            self._rx = io.BytesIO(rest + (json.dumps(obj) + "\n").encode("utf-8"))
+            self._rx.seek(0)
+
+        def write(self, data: bytes):
+            self._buf.extend(data)
+            # Parse JSON command lines
+            if b"\n" in self._buf and not self._buf.startswith(b"\xaa\x55"):
+                line, rest = bytes(self._buf).split(b"\n", 1)
+                self._buf = bytearray(rest)
+                cmd = json.loads(line.decode("utf-8"))
+                if cmd.get("cmd") == "ota_begin":
+                    self._expected_size = int(cmd["size"])
+                    self._push_line({"type": "ack", "cmd": "ota_begin", "ok": 1, "chunk_size": 512})
+                return len(data)
+
+            # Parse binary chunk frames: [0xAA, 0x55, len_le, payload, crc32_le]
+            while len(self._buf) >= 8 and self._buf[0] == 0xAA and self._buf[1] == 0x55:
+                length = struct.unpack_from("<H", self._buf, 2)[0]
+                total = 4 + length + 4
+                if len(self._buf) < total:
+                    break
+                payload = bytes(self._buf[4 : 4 + length])
+                crc_got = struct.unpack_from("<I", self._buf, 4 + length)[0]
+                assert crc_got == (zlib.crc32(payload) & 0xFFFFFFFF)
+                del self._buf[:total]
+                self._received += length
+                self._chunks += 1
+                self._push_line({"type": "ack", "cmd": "ota_chunk", "ok": 1, "offset": self._received})
+                if self._received == self._expected_size:
+                    self._push_line({"type": "ack", "cmd": "ota_end", "ok": 1, "size": self._received})
+            return len(data)
+
+        def readline(self):
+            return self._rx.readline()
+
+    fake_serial_mod = types.SimpleNamespace(Serial=_FakeSerial)
+    monkeypatch.setitem(sys.modules, "serial", fake_serial_mod)
+
+    ok_uart, msg_uart = ctrl.flash_esp32_firmware()
+    assert ok_uart is True and "UART OTA" in msg_uart and "/dev/ttyAMA0" in msg_uart
+    assert recorded_cmds == []
+
+    # 2) Automatic USB-C esptool fallback when running ESP32 lacks UART OTA support
+    monkeypatch.setattr(
+        LinuxRPiSystemControl,
+        "_flash_via_uart_ota",
+        staticmethod(lambda *args, **kwargs: (False, "ESP32 rejected OTA: unknown_cmd", True)),
+    )
+
+    ok_flash, msg_flash = ctrl.flash_esp32_firmware()
+    assert ok_flash is True and "/dev/ttyACM0" in msg_flash
+    assert recorded_cmds[-1][:6] == ["/usr/bin/esptool", "--chip", "esp32s3", "--port", "/dev/ttyACM0", "--baud"]
+    assert "write_flash" in recorded_cmds[-1] and "0x10000" in recorded_cmds[-1]
+
+    recorded_cmds.clear()
+    ok_upd, msg_upd = ctrl.update_app_and_flash_esp32()
+    assert ok_upd is True and "restarting" in msg_upd.lower()
+    assert any("checkout" in c and "logs/vitalsense5.log" in c for c in recorded_cmds)
+    assert any("pull" in c and "--ff-only" in c for c in recorded_cmds)
+    assert any("pip" in c and "--no-deps" in c for c in recorded_cmds)
+    assert any("write_flash" in c and "0x10000" in c for c in recorded_cmds)
+
+    # Error guard: missing USB port during fallback
+    monkeypatch.setattr("vitalsense5.adapters.system_control._detect_esp32_usb_port", lambda: None)
+    ok_no_port, msg_no_port = ctrl.flash_esp32_firmware()
+    assert ok_no_port is False and "one-time USB-C flash" in msg_no_port
+
+    # 2. UI SettingsCoordinator action wiring via DesktopMockSystemControl
+    store = InMemorySettingsStore()
+    mock_sys = DesktopMockSystemControl()
+    win = create_app(settings_store=store, system_control=mock_sys, dev_mode=True, kiosk=False, tick_ms=100)
+    try:
+        win.settings_coordinator.execute_action("hw.flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while "flash_esp32" not in mock_sys.actions_triggered and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "flash_esp32" in mock_sys.actions_triggered
+
+        win.settings_coordinator.execute_action("hw.update_and_flash_esp32")
+        deadline = time.monotonic() + 2.0
+        while (
+            "update_and_flash_esp32" not in mock_sys.actions_triggered
+            or "restart_app" not in mock_sys.actions_triggered
+        ) and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        assert "update_and_flash_esp32" in mock_sys.actions_triggered
+        assert "restart_app" in mock_sys.actions_triggered
+    finally:
+        win.close()
+
+
+def test_linux_rpi_wifi_nmcli_parsing_and_sudo_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify nmcli terse parsing (escaped colons), dedupe, saved reconnect, hidden connect, and sudo fallback."""
+    import subprocess
+    from vitalsense5.adapters.system_control import LinuxRPiSystemControl
+
+    calls: list[list[str]] = []
+
+    def _fake_which(name: str) -> str | None:
+        if name == "nmcli":
+            return "/usr/bin/nmcli"
+        if name == "sudo":
+            return "/usr/bin/sudo"
+        return None
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        # Simulate Polkit denial when turning radio off without sudo
+        if cmd == ["/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(
+                cmd, returncode=10, stdout="", stderr="Error: Not authorized to control networking."
+            )
+        if cmd == ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+        if "radio" in cmd and "wifi" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="enabled\n", stderr="")
+        if cmd[-3:] == ["connection", "show"] or cmd[-2:] == ["connection", "show"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout="My\\:Home:802-11-wireless\nWired connection 1:802-3-ethernet\n",
+                stderr="",
+            )
+        if "list" in cmd and "IN-USE,SSID,SIGNAL,SECURITY" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                returncode=0,
+                stdout=(
+                    "*:My\\:Home:75:WPA2\n"
+                    " :My\\:Home:60:WPA2\n"
+                    " :Hospital-Guest:82:\n"
+                    " :Clinic-5G:90:WPA2\n"
+                    " ::40:WPA2\n"
+                ),
+                stderr="",
+            )
+        if "list" in cmd and "ACTIVE,SSID,SIGNAL" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="yes:My\\:Home:75\nno:Clinic-5G:90\n", stderr="")
+        if cmd[-2:] == ["dev", "status"]:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="wlan0:wifi:connected\n", stderr="")
+        if "IP4.ADDRESS" in cmd:
+            return subprocess.CompletedProcess(cmd, returncode=0, stdout="IP4.ADDRESS[1]:192.168.1.55/24\n", stderr="")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("vitalsense5.adapters.system_control.shutil.which", _fake_which)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    ctrl = LinuxRPiSystemControl()
+
+    st = ctrl.get_wifi_status()
+    assert st.enabled is True
+    assert st.connected is True
+    assert st.ssid == "My:Home"
+    assert st.ip_address == "192.168.1.55"
+    assert st.signal == 75
+
+    ok_scan, nets, _ = ctrl.scan_wifi_networks()
+    assert ok_scan is True
+    assert [n.ssid for n in nets] == ["My:Home", "Clinic-5G", "Hospital-Guest"]
+    assert nets[0].in_use is True and nets[0].saved is True and nets[0].signal == 75
+    assert nets[2].security == ""
+
+    # Sudo fallback when nmcli returns permission error
+    ok_off, msg_off = ctrl.set_wifi_enabled(False)
+    assert ok_off is True and "OFF" in msg_off
+    assert ["/usr/bin/sudo", "-n", "/usr/bin/nmcli", "radio", "wifi", "off"] in calls
+
+    # Saved reconnect without password uses `connection up id`
+    calls.clear()
+    ok_re, _ = ctrl.connect_wifi("My:Home", password="")
+    assert ok_re is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "up", "id", "My:Home"] for c in calls)
+
+    # Hidden connect with password passes `password` and `hidden yes`
+    calls.clear()
+    ok_hid, _ = ctrl.connect_wifi("HiddenLab", password="secret-value", hidden=True)
+    assert ok_hid is True
+    assert any(
+        c == ["/usr/bin/nmcli", "dev", "wifi", "connect", "HiddenLab", "password", "secret-value", "hidden", "yes"]
+        for c in calls
+    )
+
+    ok_disc, _ = ctrl.disconnect_wifi()
+    assert ok_disc is True
+    assert any(c == ["/usr/bin/nmcli", "dev", "disconnect", "wlan0"] for c in calls)
+
+    ok_fgt, _ = ctrl.forget_wifi("My:Home")
+    assert ok_fgt is True
+    assert any(c == ["/usr/bin/nmcli", "connection", "delete", "id", "My:Home"] for c in calls)
+
+
+def test_desktop_mock_wifi_state_transitions() -> None:
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+
+    sc = DesktopMockSystemControl()
+    st0 = sc.get_wifi_status()
+    assert st0.enabled is True and st0.connected is True and st0.ssid == "VitalSense-Lab"
+
+    ok_s, nets, _ = sc.scan_wifi_networks()
+    assert ok_s is True and len(nets) >= 3
+
+    ok_c, _ = sc.connect_wifi("Phone-Hotspot", password="pw123")
+    assert ok_c is True
+    assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+    ok_d, _ = sc.disconnect_wifi()
+    assert ok_d is True
+    assert sc.get_wifi_status().connected is False
+
+    ok_f, _ = sc.forget_wifi("Phone-Hotspot")
+    assert ok_f is True
+
+    ok_off, _ = sc.set_wifi_enabled(False)
+    assert ok_off is True
+    assert sc.get_wifi_status().enabled is False
+    ok_scan_off, nets_off, _ = sc.scan_wifi_networks()
+    assert ok_scan_off is False and nets_off == []
+
+
+def test_settings_screen_network_wifi_manager_ui(qapp: QApplication, tmp_path: Path) -> None:
+    import json
+    import time
+    from PyQt6.QtWidgets import QLabel, QPushButton
+    from vitalsense5.adapters.settings_store import JsonSettingsStore
+    from vitalsense5.adapters.system_control import DesktopMockSystemControl
+    from vitalsense5.screens.settings_screen import SettingsScreen
+
+    settings_path = tmp_path / "settings.json"
+    store = JsonSettingsStore(path=settings_path)
+    sc = DesktopMockSystemControl()
+    screen = SettingsScreen(settings_store=store, system_control=sc)
+    try:
+        screen.select_category("user.cloud")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            QApplication.processEvents()
+            if screen.findChild(QPushButton, "wifi_net_Phone_Hotspot") is not None:
+                break
+            time.sleep(0.02)
+
+        btn_net = screen.findChild(QPushButton, "wifi_net_Phone_Hotspot")
+        assert btn_net is not None
+        assert screen.findChild(QPushButton, "wifi_btn_scan") is not None
+        assert screen.findChild(QPushButton, "wifi_btn_manual") is not None
+
+        # Cloud settings remain present below the Wi-Fi card
+        assert "cloud_server_url" in dict(screen.get_value_line_edits())
+
+        # Tapping a network opens the inline connect panel and registers inputs for virtual keyboard
+        btn_net.click()
+        QApplication.processEvents()
+        edits = dict(screen.get_value_line_edits())
+        assert "wifi.ssid" in edits and "wifi.password" in edits
+        edits["wifi.password"].setText("SuperSecretWifiPass!")
+
+        btn_connect = screen.findChild(QPushButton, "wifi_btn_connect")
+        assert btn_connect is not None
+        btn_connect.click()
+
+        deadline = time.monotonic() + 2.0
+        while sc.get_wifi_status().ssid != "Phone-Hotspot" and time.monotonic() < deadline:
+            QApplication.processEvents()
+            time.sleep(0.02)
+        QApplication.processEvents()
+        assert sc.get_wifi_status().ssid == "Phone-Hotspot"
+
+        lbl_status = screen.findChild(QLabel, "lbl_wifi_status")
+        assert lbl_status is not None and "Phone-Hotspot" in lbl_status.text()
+
+        # Verify Wi-Fi password is never persisted in settings.json
+        if settings_path.is_file():
+            raw = settings_path.read_text(encoding="utf-8")
+            assert "SuperSecretWifiPass!" not in raw
+            data = json.loads(raw)
+            assert "wifi.password" not in data.get("values", data)
+    finally:
+        screen.close()

@@ -44,7 +44,8 @@ enum class CommandType : uint8_t {
     SET_LED_CURRENT  = 2, // {"cmd":"set_led_current","red":0..255,"ir":0..255}
     SET_IR_THRESHOLD = 3, // {"cmd":"set_ir_threshold","threshold":10000..200000}
     RESET_SENSOR     = 4, // {"cmd":"reset_sensor"}
-    GET_STATUS       = 5  // {"cmd":"get_status"}
+    GET_STATUS       = 5, // {"cmd":"get_status"}
+    OTA_BEGIN        = 6  // {"cmd":"ota_begin","size":<bytes>,"md5":"<32hex>"}
 };
 
 /**
@@ -74,6 +75,13 @@ struct PowerHealthTelemetry {
     uint8_t  active_source;     // 0 = ONBOARD, 1 = CLIP, 2 = NONE
     uint8_t  finger_detected;   // 1 = finger present on active sensor, 0 = finger off
     uint32_t queue_drops;       // Cumulative dropped PPG frames if UART queue ever fills
+    uint32_t i2c0_errors;       // Cumulative I2C Bus 0 errors (On-Board MAX30102 + INA219)
+    uint32_t i2c1_errors;       // Cumulative I2C Bus 1 errors (Finger Clip MAX30102)
+    uint32_t i2c0_recoveries;   // Cumulative 9-clock recovery cycles on Bus 0 post-boot
+    uint32_t i2c1_recoveries;   // Cumulative 9-clock recovery cycles on Bus 1 post-boot
+    uint32_t fifo_overflows;    // Cumulative MAX30102 hardware FIFO overflow samples
+    uint32_t brownout_resets;   // Cumulative MAX30102 PWR_RDY brownout re-initializations
+    uint32_t free_heap_bytes;   // ESP32-S3 free heap memory in bytes
 };
 
 /**
@@ -85,6 +93,8 @@ struct FirmwareCommand {
     uint8_t          led_red_pa;
     uint8_t          led_ir_pa;
     uint32_t         ir_threshold;
+    uint32_t         ota_size;
+    char             ota_md5[33];
 };
 
 /**
@@ -280,7 +290,9 @@ inline int formatTelemetryNdjson(char* buf, size_t buf_size, const PowerHealthTe
         buf,
         buf_size,
         "{\"type\":\"t\",\"up\":%lu,\"src\":\"%s\",\"clip\":%u,\"ob\":%u,\"f\":%u,"
-        "\"v\":%.2f,\"i\":%.1f,\"soc\":%u,\"chg\":%u,\"drp\":%lu}\n",
+        "\"v\":%.2f,\"i\":%.1f,\"soc\":%u,\"chg\":%u,\"drp\":%lu,"
+        "\"ina\":%u,\"i2c0e\":%lu,\"i2c1e\":%lu,\"i2c0r\":%lu,\"i2c1r\":%lu,"
+        "\"ovf\":%lu,\"brn\":%lu,\"heap\":%lu}\n",
         static_cast<unsigned long>(t.uptime_s),
         src_str,
         static_cast<unsigned int>(t.clip_present ? 1U : 0U),
@@ -290,7 +302,15 @@ inline int formatTelemetryNdjson(char* buf, size_t buf_size, const PowerHealthTe
         static_cast<double>(t.current_ma),
         static_cast<unsigned int>(t.battery_percent),
         static_cast<unsigned int>(t.is_charging ? 1U : 0U),
-        static_cast<unsigned long>(t.queue_drops)
+        static_cast<unsigned long>(t.queue_drops),
+        static_cast<unsigned int>(t.ina219_ok ? 1U : 0U),
+        static_cast<unsigned long>(t.i2c0_errors),
+        static_cast<unsigned long>(t.i2c1_errors),
+        static_cast<unsigned long>(t.i2c0_recoveries),
+        static_cast<unsigned long>(t.i2c1_recoveries),
+        static_cast<unsigned long>(t.fifo_overflows),
+        static_cast<unsigned long>(t.brownout_resets),
+        static_cast<unsigned long>(t.free_heap_bytes)
     );
     if (written < 0 || static_cast<size_t>(written) >= buf_size) {
         return 0;

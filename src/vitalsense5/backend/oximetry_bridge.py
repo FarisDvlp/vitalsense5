@@ -86,47 +86,51 @@ class OximetryWindowEstimator:
         ir_raw: np.ndarray,
         red_raw: np.ndarray,
         ts_ms: np.ndarray | None = None,
+        *,
+        fs: float | None = None,
     ) -> tuple[float | None, float | None]:
         """Compute (pi_percent, spo2_percent) from paired raw IR & Red arrays.
 
         Returns ``(None, None)`` when the window is shorter than 10s, invalid, or gated.
         """
         try:
+            eff_fs = float(fs) if fs is not None and math.isfinite(fs) and fs > 0.0 else self._fs
+            win_samples = max(1, int(round(eff_fs * self._window_seconds)))
             ir_arr = np.asarray(ir_raw, dtype=np.float64)
             red_arr = np.asarray(red_raw, dtype=np.float64)
             if (
                 ir_arr.ndim != 1
                 or red_arr.ndim != 1
                 or ir_arr.size != red_arr.size
-                or ir_arr.size < self._window_samples
+                or ir_arr.size < win_samples
             ):
                 return None, None
 
-            ir_win = ir_arr[-self._window_samples :]
-            red_win = red_arr[-self._window_samples :]
+            ir_win = ir_arr[-win_samples :]
+            red_win = red_arr[-win_samples :]
             if not (np.all(np.isfinite(ir_win)) and np.all(np.isfinite(red_win))):
                 return None, None
 
             if ts_ms is not None:
                 ts_arr = np.asarray(ts_ms, dtype=np.int64)
-                if ts_arr.ndim == 1 and ts_arr.size >= self._window_samples:
-                    ts_win = ts_arr[-self._window_samples :]
+                if ts_arr.ndim == 1 and ts_arr.size >= win_samples:
+                    ts_win = ts_arr[-win_samples :]
                 else:
-                    step_ms = max(1, int(round(1000.0 / self._fs)))
-                    ts_win = np.arange(self._window_samples, dtype=np.int64) * step_ms
+                    step_ms = max(1, int(round(1000.0 / eff_fs)))
+                    ts_win = np.arange(win_samples, dtype=np.int64) * step_ms
             else:
-                step_ms = max(1, int(round(1000.0 / self._fs)))
-                ts_win = np.arange(self._window_samples, dtype=np.int64) * step_ms
+                step_ms = max(1, int(round(1000.0 / eff_fs)))
+                ts_win = np.arange(win_samples, dtype=np.int64) * step_ms
 
             lpf = self._mods["lowpass_filter"].StreamingPPGLowPass(
-                sample_rate_hz=self._fs,
+                sample_rate_hz=eff_fs,
                 cutoff_hz=8.0,
                 order=2,
             )
             ir_filt, red_filt = lpf.process(ir_win, red_win)
 
             acdc = self._mods["ac_dc_extraction"].StreamingACDCExtractor(
-                sample_rate_hz=self._fs,
+                sample_rate_hz=eff_fs,
                 dc_cutoff_hz=0.3,
                 order=2,
             )
@@ -139,7 +143,7 @@ class OximetryWindowEstimator:
                 ir_dc=acdc_res.ir_dc,
                 red_ac=acdc_res.red_ac,
                 red_dc=acdc_res.red_dc,
-                sample_rate_hz=self._fs,
+                sample_rate_hz=eff_fs,
             )
             if not metrics.valid:
                 return None, None
@@ -152,7 +156,7 @@ class OximetryWindowEstimator:
                 red_ac=acdc_res.red_ac,
                 red_dc=acdc_res.red_dc,
                 ts_ms=ts_win,
-                fs=self._fs,
+                fs=eff_fs,
                 window_seconds=self._window_seconds,
             )
 

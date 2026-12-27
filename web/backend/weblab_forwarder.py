@@ -70,6 +70,12 @@ class WebLabForwarder:
             },
             "metrics": {
                 "prv_ms": meas.get("prv_ms"),
+                "prv_mean_ms": meas.get("prv_mean_ms"),
+                "prv_sdnn_ms": meas.get("prv_sdnn_ms"),
+                "prv_pnn50_pct": meas.get("prv_pnn50_pct"),
+                "prv_lf_ms2": meas.get("prv_lf_ms2"),
+                "prv_hf_ms2": meas.get("prv_hf_ms2"),
+                "prv_lf_hf_ratio": meas.get("prv_lf_hf_ratio"),
                 "rr_brpm": meas.get("rr_brpm"),
                 "pi_percent": meas.get("pi_percent"),
                 "spo2_percent": meas.get("spo2_percent"),

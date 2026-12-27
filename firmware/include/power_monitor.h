@@ -202,7 +202,8 @@ public:
      */
     void populateTelemetry(PowerHealthTelemetry* out_telemetry) const;
 
-    bool isHealthy() const { return ina219_ok_; }
+    bool     isHealthy() const { return ina219_ok_; }
+    uint32_t errorCount() const { return ina219_errors_; }
 
 private:
     bool probeIna219_() const;
@@ -212,6 +213,7 @@ private:
     Adafruit_INA219  ina219_;
     PowerFilterState filter_;
     bool             ina219_ok_;
+    uint32_t         ina219_errors_;
 };
 #endif // ARDUINO
 

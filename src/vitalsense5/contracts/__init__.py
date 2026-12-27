@@ -14,6 +14,7 @@ from .models import (
     DiagnosticsSnapshot,
     Gender,
     MeasurementSessionRecord,
+    PRV_OUTPUT_OPTIONS,
     PatientRecord,
     SavedMeasurementRecord,
     SensorState,
@@ -23,6 +24,8 @@ from .models import (
     UserRecord,
     VitalSnapshot,
     WaveformBatch,
+    WifiNetworkInfo,
+    WifiStatus,
     thresholds_from_settings,
 )
 from .ports import (
@@ -53,6 +56,7 @@ __all__ = [
     "Gender",
     "HardwareCommandPort",
     "MeasurementSessionRecord",
+    "PRV_OUTPUT_OPTIONS",
     "PatientRecord",
     "PatientStorePort",
     "SETTINGS_CATEGORIES",
@@ -69,5 +73,7 @@ __all__ = [
     "VitalDataPort",
     "VitalSnapshot",
     "WaveformBatch",
+    "WifiNetworkInfo",
+    "WifiStatus",
     "thresholds_from_settings",
 ]

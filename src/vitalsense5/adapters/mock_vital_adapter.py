@@ -470,6 +470,13 @@ class MockVitalDataAdapter:
             bp_dia = round(spec.bp_dia_base + 2.0 * math.sin(0.25 * t + 0.5))
             bpm = round(spec.bpm_base + 2.0 * math.sin(0.40 * t))
 
+            prv_mean = round(60000.0 / max(bpm, 30), 1)
+            prv_sdnn = round(prv * 1.15, 1)
+            prv_pnn50 = round(min(100.0, max(0.0, prv * 0.45)), 1)
+            prv_lf = round(350.0 + 60.0 * math.sin(0.28 * t), 1)
+            prv_hf = round(280.0 + 50.0 * math.cos(0.31 * t), 1)
+            prv_lf_hf = round(prv_lf / max(prv_hf, 1.0), 2)
+
             alarms = compute_vital_alarms(
                 prv_rmssd_ms=prv,
                 rr_brpm=rr,
@@ -481,6 +488,12 @@ class MockVitalDataAdapter:
             )
             return VitalSnapshot(
                 prv_rmssd_ms=prv,
+                prv_mean_ms=prv_mean,
+                prv_sdnn_ms=prv_sdnn,
+                prv_pnn50_pct=prv_pnn50,
+                prv_lf_ms2=prv_lf,
+                prv_hf_ms2=prv_hf,
+                prv_lf_hf_ratio=prv_lf_hf,
                 rr_brpm=rr,
                 pi_percent=pi,
                 spo2_percent=spo2,

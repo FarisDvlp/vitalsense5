@@ -30,7 +30,13 @@ SensorManager::SensorManager()
       led_ir_pa_(config::DEFAULT_LED_IR_PA),
       ir_threshold_(config::DEFAULT_IR_FINGER_THRESHOLD),
       sample_seq_(0),
-      last_finger_detected_(0) {}
+      last_finger_detected_(0),
+      i2c0_errors_(0),
+      i2c1_errors_(0),
+      i2c0_recoveries_(0),
+      i2c1_recoveries_(0),
+      fifo_overflows_(0),
+      brownout_resets_(0) {}
 
 void SensorManager::recoverI2cBus(int sda_pin, int scl_pin) {
     pinMode(sda_pin, INPUT_PULLUP);
@@ -449,6 +455,7 @@ bool SensorManager::checkAndClearBrownout_(TwoWire* bus) {
     // If PWR_RDY (bit 0) is set, the sensor experienced a power-on reset or brownout
     // and reverted to its default halted state. Re-apply the 200 Hz configuration immediately.
     if ((int_status & config::BIT_PWR_RDY) != 0U) {
+        ++brownout_resets_;
         return configureMax30102For200Hz_(bus);
     }
     return true;
@@ -497,6 +504,7 @@ void SensorManager::transitionToSource_(SensorSource target_source) {
 
 void SensorManager::handleActiveBusFailure_() {
     if (active_source_ == SensorSource::CLIP) {
+        ++i2c1_errors_;
         ++bus1_fail_count_;
         if (bus1_fail_count_ >= config::I2C_MAX_CONSECUTIVE_FAILURES) {
             clip_present_ = false;
@@ -505,6 +513,7 @@ void SensorManager::handleActiveBusFailure_() {
 
             // Recover Bus 1 in case SDA was pulled low during cable disconnect
             resetI2cBus_(bus1_, config::PIN_I2C1_SDA, config::PIN_I2C1_SCL, bus1_freq_hz_);
+            ++i2c1_recoveries_;
 
             // Immediate seamless failover to On-Board sensor (<50 ms)
             if (!onboard_present_) {
@@ -518,6 +527,7 @@ void SensorManager::handleActiveBusFailure_() {
             transitionToSource_(fallback);
         }
     } else if (active_source_ == SensorSource::ONBOARD) {
+        ++i2c0_errors_;
         ++bus0_fail_count_;
         if (bus0_fail_count_ >= config::I2C_MAX_CONSECUTIVE_FAILURES) {
             onboard_present_ = false;
@@ -525,6 +535,7 @@ void SensorManager::handleActiveBusFailure_() {
             bus0_fail_count_ = 0;
 
             resetI2cBus_(bus0_, config::PIN_I2C0_SDA, config::PIN_I2C0_SCL, config::I2C0_FREQ_HZ);
+            ++i2c0_recoveries_;
 
             const SensorSource fallback = selectActiveSensorSource(
                 mode_policy_,
@@ -549,12 +560,25 @@ void SensorManager::checkHotPlugAndArbitrate(uint32_t now_ms) {
 
     // 1. Probe Bus 1 (Finger Clip) if not currently active
     if (active_source_ != SensorSource::CLIP) {
-        const bool bus1_ack = probeBus1WithSpeedFallback(
-            bus1_,
-            &bus1_freq_hz_,
-            &bus1_err,
-            &bus1_id
-        );
+        bool bus1_ack = false;
+        if (active_source_ == SensorSource::ONBOARD && !clip_present_) {
+            bus1_ack = probeMax30102AtSpeed(bus1_, &bus1_err, &bus1_id);
+            if (!bus1_ack && bus1_err != 2U) {
+                bus1_ack = probeBus1WithSpeedFallback(
+                    bus1_,
+                    &bus1_freq_hz_,
+                    &bus1_err,
+                    &bus1_id
+                );
+            }
+        } else {
+            bus1_ack = probeBus1WithSpeedFallback(
+                bus1_,
+                &bus1_freq_hz_,
+                &bus1_err,
+                &bus1_id
+            );
+        }
         if (bus1_ack && (!clip_present_ || !clip_configured_)) {
             clip_present_ = true;
             clip_configured_ = configureMax30102For200Hz_(bus1_);
@@ -609,9 +633,6 @@ void SensorManager::checkHotPlugAndArbitrate(uint32_t now_ms) {
             static_cast<unsigned long>(bus1_freq_hz_),
             static_cast<unsigned int>(last_finger_detected_)
         );
-        if (!clip_present_) {
-            logBus1PinAndAddressScan(bus1_, bus1_freq_hz_);
-        }
     }
 }
 
@@ -642,6 +663,10 @@ size_t SensorManager::drainActiveFifo(
         !readRegister_(active_bus, config::REG_FIFO_RD_PTR, &rd_ptr)) {
         handleActiveBusFailure_();
         return 0;
+    }
+
+    if (ovf_cnt > 0U) {
+        fifo_overflows_ += static_cast<uint32_t>(ovf_cnt);
     }
 
     const uint8_t available_samples = computeMax30102FifoAvailable(wr_ptr, rd_ptr, ovf_cnt);
@@ -683,8 +708,9 @@ size_t SensorManager::drainActiveFifo(
         last_finger_detected_ = finger;
 
         PpgSampleFrame& frame = out_frames[count];
+        const uint32_t sample_offset_ms = static_cast<uint32_t>((samples_to_read - 1U - i) * 5U);
         frame.seq          = sample_seq_++;
-        frame.timestamp_ms = now_ms;
+        frame.timestamp_ms = (now_ms >= sample_offset_ms) ? (now_ms - sample_offset_ms) : now_ms;
         frame.red          = raw_red;
         frame.ir           = raw_ir;
         frame.source       = src_code;
@@ -769,6 +795,12 @@ void SensorManager::populateTelemetry(PowerHealthTelemetry* out_telemetry) const
     out_telemetry->finger_detected = (active_source_ != SensorSource::NONE)
                                          ? last_finger_detected_
                                          : 0U;
+    out_telemetry->i2c0_errors     = i2c0_errors_;
+    out_telemetry->i2c1_errors     = i2c1_errors_;
+    out_telemetry->i2c0_recoveries = i2c0_recoveries_;
+    out_telemetry->i2c1_recoveries = i2c1_recoveries_;
+    out_telemetry->fifo_overflows  = fifo_overflows_;
+    out_telemetry->brownout_resets = brownout_resets_;
 }
 
 } // namespace vs5

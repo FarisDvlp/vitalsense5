@@ -70,11 +70,28 @@ class Gender(Enum):
     FEMALE = "Female"
 
 
+PRV_OUTPUT_OPTIONS: tuple[str, ...] = (
+    "Mean (ms)",
+    "SDNN (ms)",
+    "RMSSD (ms)",
+    "pNN50 (%)",
+    "LF Power (ms^2)",
+    "HF Power (ms^2)",
+    "LF/HF Ratio",
+)
+
+
 @dataclass(frozen=True)
 class VitalSnapshot:
     """Latest vital sign measurements and per-parameter alarm states."""
 
     prv_rmssd_ms: float | None = None
+    prv_mean_ms: float | None = None
+    prv_sdnn_ms: float | None = None
+    prv_pnn50_pct: float | None = None
+    prv_lf_ms2: float | None = None
+    prv_hf_ms2: float | None = None
+    prv_lf_hf_ratio: float | None = None
     rr_brpm: float | None = None
     pi_percent: float | None = None
     spo2_percent: float | None = None
@@ -199,6 +216,22 @@ class DiagnosticsSnapshot:
     sqi_score: float = 0.0
     last_inference_ms: float = 0.0
     ui_fps: float = 0.0
+    sample_rx_count: int = 0
+    telemetry_rx_count: int = 0
+    malformed_json_count: int = 0
+    uart_reconnect_count: int = 0
+    esp32_reboot_count: int = 0
+    effective_sample_rate_hz: float = 0.0
+    max_packet_gap_ms: float = 0.0
+    ina219_ok: bool | None = None
+    i2c0_errors: int = 0
+    i2c1_errors: int = 0
+    i2c0_recoveries: int = 0
+    i2c1_recoveries: int = 0
+    fifo_overflows: int = 0
+    brownout_resets: int = 0
+    esp32_free_heap_bytes: int = 0
+    sensor_switch_count: int = 0
 
 
 # Ordered (category_id, display_label, scope)
@@ -367,6 +400,12 @@ class SavedMeasurementRecord:
     operator_user_id: str | None = None
     record_type: str = "manual_save"
     prv_ms: float | None = None
+    prv_mean_ms: float | None = None
+    prv_sdnn_ms: float | None = None
+    prv_pnn50_pct: float | None = None
+    prv_lf_ms2: float | None = None
+    prv_hf_ms2: float | None = None
+    prv_lf_hf_ratio: float | None = None
     rr_brpm: float | None = None
     pi_percent: float | None = None
     spo2_percent: float | None = None
@@ -402,6 +441,29 @@ def verify_pin(entered_pin: str, stored_secret: str) -> bool:
     return hmac.compare_digest(entered, stored)
 
 
+@dataclass(frozen=True)
+class WifiNetworkInfo:
+    """Nearby Wi-Fi network discovered via NetworkManager (`nmcli`)."""
+
+    ssid: str
+    signal: int
+    security: str
+    in_use: bool = False
+    saved: bool = False
+
+
+@dataclass(frozen=True)
+class WifiStatus:
+    """Current Wi-Fi radio and connection status."""
+
+    enabled: bool
+    connected: bool
+    ssid: str | None = None
+    ip_address: str | None = None
+    signal: int | None = None
+    message: str = ""
+
+
 __all__ = [
     "AlarmLevel",
     "AlarmThresholds",
@@ -413,6 +475,7 @@ __all__ = [
     "DiagnosticsSnapshot",
     "Gender",
     "MeasurementSessionRecord",
+    "PRV_OUTPUT_OPTIONS",
     "PatientRecord",
     "SETTINGS_CATEGORIES",
     "SavedMeasurementRecord",
@@ -423,6 +486,8 @@ __all__ = [
     "UserRecord",
     "VitalSnapshot",
     "WaveformBatch",
+    "WifiNetworkInfo",
+    "WifiStatus",
     "hash_pin",
     "thresholds_from_settings",
     "verify_pin",

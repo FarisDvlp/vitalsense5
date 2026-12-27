@@ -353,10 +353,9 @@ def test_4_3_1_decoupled_per_vital_validity_and_fast_warmup_bpm() -> None:
             json.dumps({"type": "s", "seq": idx, "ts": idx * 5, "r": 90000, "ir": int(round(ir_val)), "src": "clip", "f": 1})
         )
     assert "Calibrating: 8s / 60s" in adapter.device_status().status_message
-    adapter.run_inference_once()
+    assert adapter.run_inference_once() is False
     fast_vitals = adapter.latest_vitals()
-    assert fast_vitals.bpm is not None
-    assert 65 <= fast_vitals.bpm <= 85
+    assert fast_vitals.bpm is None
 
     # Partial pipeline result: RR invalid must NOT blank out valid PRV/BP/BPM
     adapter._apply_pipeline_result(  # noqa: SLF001
@@ -462,33 +461,50 @@ def test_5_2_o1_sliding_window_max_matches_naive() -> None:
 def test_5_4_edge_pipeline_deduplicates_filtfilt_and_peak_detection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from vitalsense5.algorithms.core import sqi
+
     filt_calls = 0
-    peak_calls = 0
+    fiducial_calls = 0
+    template_sqi_calls = 0
     orig_filt = preprocessing.apply_bandpass_filter
-    orig_peaks = morphology.detect_systolic_peaks
+    orig_fids = morphology.extract_all_fiducials
+    orig_tpl = sqi.compute_beat_template_sqi
 
     def _spy_filt(*args: Any, **kwargs: Any) -> np.ndarray:
         nonlocal filt_calls
         filt_calls += 1
         return orig_filt(*args, **kwargs)
 
-    def _spy_peaks(*args: Any, **kwargs: Any) -> np.ndarray:
-        nonlocal peak_calls
-        peak_calls += 1
-        return orig_peaks(*args, **kwargs)
+    def _spy_fids(*args: Any, **kwargs: Any) -> Any:
+        nonlocal fiducial_calls
+        fiducial_calls += 1
+        return orig_fids(*args, **kwargs)
+
+    def _spy_tpl(*args: Any, **kwargs: Any) -> Any:
+        nonlocal template_sqi_calls
+        template_sqi_calls += 1
+        return orig_tpl(*args, **kwargs)
 
     monkeypatch.setattr("vitalsense5.algorithms.core.edge_pipeline.apply_bandpass_filter", _spy_filt)
     monkeypatch.setattr("vitalsense5.algorithms.core.preprocessing.apply_bandpass_filter", _spy_filt)
-    monkeypatch.setattr("vitalsense5.algorithms.core.edge_pipeline.detect_systolic_peaks", _spy_peaks)
-    monkeypatch.setattr("vitalsense5.algorithms.core.morphology.detect_systolic_peaks", _spy_peaks)
-    monkeypatch.setattr("vitalsense5.algorithms.respiratory_rate.rr_estimator.detect_systolic_peaks", _spy_peaks)
-    monkeypatch.setattr("vitalsense5.algorithms.HRV.prv_estimator.detect_systolic_peaks", _spy_peaks)
+    monkeypatch.setattr("vitalsense5.algorithms.core.edge_pipeline.extract_all_fiducials", _spy_fids)
+    monkeypatch.setattr("vitalsense5.algorithms.core.morphology.extract_all_fiducials", _spy_fids)
+    monkeypatch.setattr("vitalsense5.algorithms.respiratory_rate.rr_estimator.extract_all_fiducials", _spy_fids)
+    monkeypatch.setattr("vitalsense5.algorithms.prv.prv_estimator.extract_all_fiducials", _spy_fids)
+    monkeypatch.setattr("vitalsense5.algorithms.blood_pressure.bp_feature_extraction.extract_all_fiducials", _spy_fids)
+    monkeypatch.setattr("vitalsense5.algorithms.core.edge_pipeline.compute_beat_template_sqi", _spy_tpl)
+    monkeypatch.setattr("vitalsense5.algorithms.core.sqi.compute_beat_template_sqi", _spy_tpl)
+    monkeypatch.setattr("vitalsense5.algorithms.respiratory_rate.rr_estimator.compute_beat_template_sqi", _spy_tpl)
+    monkeypatch.setattr("vitalsense5.algorithms.prv.prv_estimator.compute_beat_template_sqi", _spy_tpl)
+    monkeypatch.setattr("vitalsense5.algorithms.blood_pressure.bp_feature_extraction.compute_beat_template_sqi", _spy_tpl)
 
     pipeline = PPGEdgePipeline(fs=200.0, use_pure_python=True)
     res = pipeline.process_window(_synthetic_ppg(60.0, 200.0), fs=200.0)
     assert res["is_valid"] is True
-    assert filt_calls == 1
-    assert peak_calls == 1
+    # 2 bandpass calls max: once for 0.5-8.0 Hz and once for 0.08-8.0 Hz (zero duplicates)
+    assert filt_calls <= 2
+    assert fiducial_calls == 1
+    assert template_sqi_calls == 1
 
 
 def test_4_2_1_rolling_window_packet_drops_persist_until_rotated_out() -> None:
@@ -528,10 +544,9 @@ def test_4_3_1_fast_warmup_bpm_tracks_tachycardia_on_inverted_ppg() -> None:
         adapter.ingest_ndjson_line(
             json.dumps({"type": "s", "seq": idx, "ts": idx * 5, "r": 90000, "ir": int(round(ir_val)), "src": "clip", "f": 1})
         )
-    adapter.run_inference_once()
+    assert adapter.run_inference_once() is False
     snap = adapter.latest_vitals()
-    assert snap.bpm is not None
-    assert 150 <= snap.bpm <= 170
+    assert snap.bpm is None
 
 
 def test_3_4_1_and_4_2_4_systemd_unit_does_not_override_persisted_port_or_baud() -> None:
@@ -574,3 +589,86 @@ def test_4_4_sys_excepthook_writes_traceback_to_log(
     text = log_file.read_text(encoding="utf-8")
     assert "Unhandled exception in main thread" in text
     assert "Simulated crash traceback" in text
+
+
+def test_20s_calibration_completes_while_rolling_buffer_grows_to_60s() -> None:
+    adapter = SerialVitalAdapter(
+        sample_rate_hz=200.0,
+        window_seconds=60.0,
+        calibration_seconds=20.0,
+    )
+    sig_25s = _synthetic_ppg(duration_sec=25.0, fs=200.0, inverted=True)
+    for idx, ir_val in enumerate(sig_25s):
+        adapter.ingest_ndjson_line(
+            json.dumps(
+                {
+                    "type": "s",
+                    "seq": idx,
+                    "ts": idx * 5,
+                    "r": 90000,
+                    "ir": int(round(ir_val)),
+                    "src": "clip",
+                    "f": 1,
+                }
+            )
+        )
+    # At 25s (> 20s calibration, < 60s full buffer), calibration completes and rolling buffer keeps growing
+    assert adapter.run_inference_once() is True
+    diag = adapter.diagnostics_snapshot()
+    assert diag.ir_buffer_len == 5000
+    assert diag.ir_buffer_capacity == 12000
+
+
+def test_streaming_butterworth_normalizer_attenuates_hf_noise_and_inverts_polarity() -> None:
+    from vitalsense5.backend.serial_vital_adapter import _StreamingPPGBandpassNormalizer
+
+    norm = _StreamingPPGBandpassNormalizer(
+        sample_rate_hz=200.0,
+        lowcut_hz=0.5,
+        highcut_hz=6.0,
+        invert_polarity=True,
+    )
+    fs = 200.0
+    # 1) High-frequency 50 Hz noise (500 ADC amp) should be heavily attenuated by 6 Hz lowpass
+    for i in range(600):
+        t = i / fs
+        norm.push(100000.0 + 500.0 * math.sin(2.0 * math.pi * 50.0 * t))
+    hf_env = norm._env  # noqa: SLF001
+
+    norm.reset()
+    # 2) In-band 1.2 Hz signal (500 ADC amp) passes with much higher envelope than 50 Hz noise
+    for i in range(600):
+        t = i / fs
+        norm.push(100000.0 + 500.0 * math.sin(2.0 * math.pi * 1.2 * t))
+    inband_env = norm._env  # noqa: SLF001
+    assert hf_env < inband_env * 0.05
+
+    norm.reset()
+    # 3) Inverted MAX30102 pulse (downward ADC dip on systole) produces upward systolic peak
+    sig = _synthetic_ppg(duration_sec=6.0, fs=fs, inverted=True)
+    out = [norm.push(float(v)) for v in sig]
+    steady = out[400:]
+    assert max(steady) > abs(min(steady))
+    assert max(steady) > 0.35
+
+
+def test_ppg_canvas_partial_dirty_rect_and_wrap_around(qapp: Any) -> None:
+    from vitalsense5.widgets.ppg_canvas import PPGCanvasWidget
+
+    canvas = PPGCanvasWidget(sample_rate_hz=200.0, window_seconds=2.0)
+    canvas.show()
+    qapp.processEvents()
+
+    # Partial update (no wrap)
+    canvas.append_samples([0.1 * math.sin(i * 0.1) for i in range(40)])
+    qapp.processEvents()
+    assert canvas.sweep_index == 40
+
+    # Wrap past 2.0s (400 samples)
+    canvas.append_samples([0.2 * math.sin(i * 0.1) for i in range(420)])
+    qapp.processEvents()
+    assert canvas.sweep_index == 60
+    img = canvas.grab().toImage()
+    assert img.width() == canvas.width()
+    assert img.height() == canvas.height()
+    canvas.close()

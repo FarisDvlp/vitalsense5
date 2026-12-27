@@ -15,8 +15,4 @@ Thumbs.db
 artifacts/
 data/
 data/*.db*
-.agent/
-.agents/
-.claude/
-.gemini/
-skills-lock.json
+.agents/skills/docx/

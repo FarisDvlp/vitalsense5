@@ -28,6 +28,16 @@ _DEFAULT_VALUE_SCALE_STEPS: tuple[int, ...] = (96, 76, 62, 50, 42)
 _BP_VALUE_SCALE_STEPS: tuple[int, ...] = (64, 54, 46, 38)
 _PR_VALUE_SCALE_STEPS: tuple[int, ...] = (36, 30, 24)
 
+_PRV_MODE_META: dict[str, tuple[str, str, str]] = {
+    "Mean (ms)": ("prv_mean_ms", "MEAN", "ms"),
+    "SDNN (ms)": ("prv_sdnn_ms", "SDNN", "ms"),
+    "RMSSD (ms)": ("prv_rmssd_ms", "RMSSD", "ms"),
+    "pNN50 (%)": ("prv_pnn50_pct", "pNN50", "%"),
+    "LF Power (ms^2)": ("prv_lf_ms2", "LF", "ms\u00b2"),
+    "HF Power (ms^2)": ("prv_hf_ms2", "HF", "ms\u00b2"),
+    "LF/HF Ratio": ("prv_lf_hf_ratio", "LF/HF", ""),
+}
+
 
 def _is_finite_number(val: object) -> bool:
     if val is None or isinstance(val, bool):
@@ -193,6 +203,9 @@ class VitalColumnWidget(QFrame):
         self._last_rendered_alarm: AlarmLevel = AlarmLevel.NORMAL
         self._last_rendered_text: str = "--"
         self._last_rendered_bpm_text: str = "HR -- BPM"
+        self._prv_output_mode: str = "RMSSD (ms)"
+        self._last_snapshot: VitalSnapshot | None = None
+        self._last_status: DeviceStatus | None = None
         self._layout_value_and_unit("--")
 
     def set_visual_alarms_enabled(self, enabled: bool) -> None:
@@ -205,6 +218,22 @@ class VitalColumnWidget(QFrame):
             self.lbl_value.setStyleSheet(
                 f"color: {_alarm_value_fg(effective)}; background: transparent;"
             )
+
+    def set_prv_output_mode(self, mode: str) -> None:
+        """Select which PRV metric is displayed on the MainScreen PRV column."""
+        resolved = mode if mode in _PRV_MODE_META else "RMSSD (ms)"
+        self._prv_output_mode = resolved
+        _, sublabel, unit = _PRV_MODE_META[resolved]
+        if self.lbl_sublabel is not None:
+            self.lbl_sublabel.setText(sublabel)
+        self.lbl_unit.setText(unit)
+        self._last_rendered_text = ""
+        if self._last_snapshot is not None:
+            self.update_from_snapshot(self._last_snapshot, self._last_status)
+        else:
+            self._last_rendered_text = "--"
+            self.lbl_value.setText("--")
+            self._layout_value_and_unit("--")
 
     def set_value(
         self,
@@ -224,6 +253,10 @@ class VitalColumnWidget(QFrame):
                     text = f"{int(round(numeric)):02d}"
                 else:
                     text = f"{numeric:.1f}"
+            elif self.vital_key == "PRV" and self._prv_output_mode == "LF/HF Ratio":
+                text = f"{numeric:.2f}"
+            elif self.vital_key == "PRV" and self._prv_output_mode == "pNN50 (%)":
+                text = f"{numeric:.1f}"
             else:
                 text = f"{round(numeric)}"
             raw_alarm = alarm
@@ -265,25 +298,44 @@ class VitalColumnWidget(QFrame):
         snapshot: VitalSnapshot,
         status: DeviceStatus | None = None,
     ) -> None:
+        self._last_snapshot = snapshot
+        self._last_status = status
         stale = _is_device_stale(status)
         if self.vital_key == "PRV":
-            val = snapshot.prv_rmssd_ms
+            field_name, _, _ = _PRV_MODE_META.get(
+                self._prv_output_mode, _PRV_MODE_META["RMSSD (ms)"]
+            )
+            val = getattr(snapshot, field_name, None)
+            alarm = (
+                snapshot.alarms.get(self.vital_key, AlarmLevel.NORMAL)
+                if self._prv_output_mode == "RMSSD (ms)"
+                else AlarmLevel.NORMAL
+            )
         elif self.vital_key == "RR":
             val = snapshot.rr_brpm
+            alarm = snapshot.alarms.get(self.vital_key, AlarmLevel.NORMAL)
         elif self.vital_key == "PI":
             val = snapshot.pi_percent
+            alarm = snapshot.alarms.get(self.vital_key, AlarmLevel.NORMAL)
         elif self.vital_key == "SpO2":
             val = snapshot.spo2_percent
+            alarm = snapshot.alarms.get(self.vital_key, AlarmLevel.NORMAL)
         else:
             val = None
-        alarm = snapshot.alarms.get(self.vital_key, AlarmLevel.NORMAL)
+            alarm = AlarmLevel.NORMAL
         self.set_value(val, alarm=alarm, stale=stale, bpm=snapshot.bpm)
 
     def _layout_value_and_unit(self, text: str) -> None:
         unit_txt = self.lbl_unit.text().strip()
-        unit_w = max(24, self.lbl_unit.fontMetrics().horizontalAdvance(unit_txt) + 6)
+        if unit_txt:
+            self.lbl_unit.show()
+            unit_w = max(24, self.lbl_unit.fontMetrics().horizontalAdvance(unit_txt) + 6)
+            gap = 4
+        else:
+            self.lbl_unit.hide()
+            unit_w = 0
+            gap = 0
         right_pad = 4
-        gap = 4
         left_x = 8
         max_val_w = max(48, self.width() - left_x - right_pad - unit_w - gap)
 
@@ -302,8 +354,9 @@ class VitalColumnWidget(QFrame):
         val_y = 73 if self.lbl_sublabel is not None else 63
         val_h = 96 if self.lbl_sublabel is not None else 106
         self.lbl_value.setGeometry(left_x, val_y, val_w, val_h)
-        unit_x = min(self.width() - unit_w - right_pad, left_x + val_w + gap)
-        self.lbl_unit.setGeometry(unit_x, 128, unit_w, 38)
+        if unit_txt:
+            unit_x = min(self.width() - unit_w - right_pad, left_x + val_w + gap)
+            self.lbl_unit.setGeometry(unit_x, 128, unit_w, 38)
 
 
 class BPColumnWidget(QFrame):

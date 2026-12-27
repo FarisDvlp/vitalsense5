@@ -183,6 +183,13 @@ private:
     uint32_t         ir_threshold_;
     uint32_t         sample_seq_;
     uint8_t          last_finger_detected_;
+
+    uint32_t         i2c0_errors_;
+    uint32_t         i2c1_errors_;
+    uint32_t         i2c0_recoveries_;
+    uint32_t         i2c1_recoveries_;
+    uint32_t         fifo_overflows_;
+    uint32_t         brownout_resets_;
 };
 #endif // ARDUINO
 
