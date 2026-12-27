@@ -281,68 +281,73 @@ def test_app_base_qss_keeps_child_label_transparent_on_card_surface(qapp: QAppli
 
 
 def test_container_qss_does_not_cascade_to_child_labels(qapp: QApplication) -> None:
-    load_bundled_fonts()
+    prev_qss = qapp.styleSheet()
+    qapp.setStyleSheet("")
+    try:
+        load_bundled_fonts()
 
-    # 1. Selected patient card QFrame has #226DAA border, child QLabel must NOT inherit border
-    host = QWidget()
-    host.setFixedSize(440, 111)
-    host.setStyleSheet(app_base_qss())
+        # 1. Selected patient card QFrame has #226DAA border, child QLabel must NOT inherit border
+        host = QWidget()
+        host.setFixedSize(440, 111)
+        host.setStyleSheet(app_base_qss())
 
-    card = QFrame(host)
-    card.setGeometry(20, 20, 400, 71)
-    card.setStyleSheet(patient_card_qss(selected=True))
+        card = QFrame(host)
+        card.setGeometry(20, 20, 400, 71)
+        card.setStyleSheet(patient_card_qss(selected=True))
 
-    lbl = QLabel("Patient Number 1", card)
-    lbl.setGeometry(20, 15, 240, 40)
+        lbl = QLabel("Patient Number 1", card)
+        lbl.setGeometry(20, 15, 240, 40)
 
-    img = host.grab().toImage()
-    # Outer border of QFrame renders #226DAA
-    assert img.pixelColor(220, 21).name(QColor.NameFormat.HexRgb).lower() == COLORS.BRAND_BLUE.lower()
-    # Child QLabel area must contain zero #226DAA border pixels
-    for y in range(35, 75):
-        for x in range(40, 280):
-            px = img.pixelColor(x, y).name(QColor.NameFormat.HexRgb).lower()
-            assert px != COLORS.BRAND_BLUE.lower(), f"Unexpected #226DAA cascade at ({x}, {y})"
-    assert img.pixelColor(42, 36).name(QColor.NameFormat.HexRgb).lower() == COLORS.SURFACE_CARD.lower()
+        img = host.grab().toImage()
+        # Outer border of QFrame renders #226DAA
+        assert img.pixelColor(220, 21).name(QColor.NameFormat.HexRgb).lower() == COLORS.BRAND_BLUE.lower()
+        # Child QLabel area must contain zero #226DAA border pixels
+        for y in range(35, 75):
+            for x in range(40, 280):
+                px = img.pixelColor(x, y).name(QColor.NameFormat.HexRgb).lower()
+                assert px != COLORS.BRAND_BLUE.lower(), f"Unexpected #226DAA cascade at ({x}, {y})"
+        assert img.pixelColor(42, 36).name(QColor.NameFormat.HexRgb).lower() == COLORS.SURFACE_CARD.lower()
 
-    # 2. Modal scrim + modal card + settings pill + vital accent bar do not cascade onto child QLabel
-    scrim = QWidget()
-    scrim.setFixedSize(400, 260)
-    scrim.setStyleSheet(modal_scrim_qss())
+        # 2. Modal scrim + modal card + settings pill + vital accent bar do not cascade onto child QLabel
+        scrim = QWidget()
+        scrim.setFixedSize(400, 260)
+        scrim.setStyleSheet(modal_scrim_qss())
 
-    modal = QFrame(scrim)
-    modal.setGeometry(30, 30, 340, 200)
-    modal.setStyleSheet(modal_card_qss())
+        modal = QFrame(scrim)
+        modal.setGeometry(30, 30, 340, 200)
+        modal.setStyleSheet(modal_card_qss())
 
-    modal_lbl = QLabel("SETTINGS", modal)
-    modal_lbl.setGeometry(20, 15, 160, 30)
+        modal_lbl = QLabel("SETTINGS", modal)
+        modal_lbl.setGeometry(20, 15, 160, 30)
 
-    pill = QFrame(modal)
-    pill.setGeometry(20, 60, 160, 31)
-    pill.setStyleSheet(settings_pill_qss())
-    pill_lbl = QLabel("VALUE", pill)
-    pill_lbl.setGeometry(8, 4, 80, 22)
-    pill_lbl.setAutoFillBackground(True)
-    pill_pal = pill_lbl.palette()
-    pill_pal.setColor(QPalette.ColorRole.Window, QColor("#FFFFFF"))
-    pill_lbl.setPalette(pill_pal)
+        pill = QFrame(modal)
+        pill.setGeometry(20, 60, 160, 31)
+        pill.setStyleSheet(settings_pill_qss())
+        pill_lbl = QLabel("VALUE", pill)
+        pill_lbl.setGeometry(8, 4, 80, 22)
+        pill_lbl.setAutoFillBackground(True)
+        pill_pal = pill_lbl.palette()
+        pill_pal.setColor(QPalette.ColorRole.Window, QColor("#FFFFFF"))
+        pill_lbl.setPalette(pill_pal)
 
-    accent = QFrame(modal)
-    accent.setGeometry(20, 110, 80, 40)
-    accent.setStyleSheet(vital_accent_bar_qss(COLORS.ACCENT_PRV))
-    accent_lbl = QLabel("", accent)
-    accent_lbl.setGeometry(10, 5, 40, 20)
-    accent_lbl.setAutoFillBackground(True)
-    accent_pal = accent_lbl.palette()
-    accent_pal.setColor(QPalette.ColorRole.Window, QColor("#FFFFFF"))
-    accent_lbl.setPalette(accent_pal)
+        accent = QFrame(modal)
+        accent.setGeometry(20, 110, 80, 40)
+        accent.setStyleSheet(vital_accent_bar_qss(COLORS.ACCENT_PRV))
+        accent_lbl = QLabel("", accent)
+        accent_lbl.setGeometry(10, 5, 40, 20)
+        accent_lbl.setAutoFillBackground(True)
+        accent_pal = accent_lbl.palette()
+        accent_pal.setColor(QPalette.ColorRole.Window, QColor("#FFFFFF"))
+        accent_lbl.setPalette(accent_pal)
 
-    scrim_img = scrim.grab().toImage()
-    # Modal label background shows #D9D9D9 card (not darkened scrim)
-    assert scrim_img.pixelColor(52, 46).name(QColor.NameFormat.HexRgb).lower() == COLORS.SURFACE_CARD.lower()
-    # Child QLabels inside settings_pill_qss and vital_accent_bar_qss keep their own #FFFFFF palette
-    assert scrim_img.pixelColor(60, 96).name(QColor.NameFormat.HexRgb).lower() == "#ffffff"
-    assert scrim_img.pixelColor(65, 150).name(QColor.NameFormat.HexRgb).lower() == "#ffffff"
+        scrim_img = scrim.grab().toImage()
+        # Modal label background shows #D9D9D9 card (not darkened scrim)
+        assert scrim_img.pixelColor(52, 46).name(QColor.NameFormat.HexRgb).lower() == COLORS.SURFACE_CARD.lower()
+        # Child QLabels inside settings_pill_qss and vital_accent_bar_qss keep their own #FFFFFF palette
+        assert scrim_img.pixelColor(60, 96).name(QColor.NameFormat.HexRgb).lower() == "#ffffff"
+        assert scrim_img.pixelColor(65, 150).name(QColor.NameFormat.HexRgb).lower() == "#ffffff"
+    finally:
+        qapp.setStyleSheet(prev_qss)
 
 
 def test_apply_input_placeholder_palette_sets_and_renders_919191(qapp: QApplication) -> None:

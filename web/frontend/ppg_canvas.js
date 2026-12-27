@@ -1,13 +1,19 @@
-/* Real-time ICU sweep PPG waveform HTML5 Canvas renderer (HiDPI & responsive) */
+/* Real-time ICU sweep PPG waveform HTML5 Canvas renderer (HiDPI, labeled axes & responsive) */
 
 (function (global) {
   "use strict";
 
-  const BG_COLOR = "#E4E4E4";
-  const GRID_COLOR = "#C9C9C9";
-  const TRACE_COLOR = "#313131";
-  const V_SPACING = 34;
-  const H_SPACING = 41.766;
+  const BG_COLOR = "#FFFFFF";
+  const GRID_COLOR = "#E4E4E4";
+  const AXIS_BORDER_COLOR = "#E2E8F0";
+  const AXIS_TEXT_COLOR = "#475569";
+  const TRACE_COLOR = "#1B75BC";
+  const LEAD_DOT_COLOR = "#27AAE1";
+
+  const PAD_TOP = 24;
+  const PAD_LEFT = 48;
+  const PAD_RIGHT = 16;
+  const PAD_BOTTOM = 28;
 
   class PPGCanvasRenderer {
     constructor(canvas, opts = {}) {
@@ -40,12 +46,18 @@
 
     resize() {
       const parent = this.canvas.parentElement;
-      const cssW = parent ? parent.clientWidth : 1124;
-      const cssH = parent ? parent.clientHeight : 250;
+      if (!parent) return;
+      const rect = parent.getBoundingClientRect();
+      const cssW = Math.floor(rect.width);
+      const cssH = Math.floor(rect.height);
       if (cssW <= 0 || cssH <= 0) return;
       const dpr = Math.max(1, global.devicePixelRatio || 1);
-      this.canvas.width = Math.round(cssW * dpr);
-      this.canvas.height = Math.round(cssH * dpr);
+      const targetW = Math.round(cssW * dpr);
+      const targetH = Math.round(cssH * dpr);
+      if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+        this.canvas.width = targetW;
+        this.canvas.height = targetH;
+      }
       this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       this._width = cssW;
       this._height = cssH;
@@ -66,7 +78,7 @@
         }
         this.hasData = true;
       }
-      // Blank ahead for ICU sweep erase bar
+      // Blank ahead for clinical sweep erase bar
       for (let g = 0; g < this.gapCount; g++) {
         this.ring[(this.writeIdx + g) % this.capacity] = null;
       }
@@ -113,29 +125,90 @@
       const h = this._height;
       if (!ctx || w <= 0 || h <= 0) return;
 
-      // 1. Background & Grid
+      const plotX = PAD_LEFT;
+      const plotY = PAD_TOP;
+      const plotW = Math.max(40, w - PAD_LEFT - PAD_RIGHT);
+      const plotH = Math.max(40, h - PAD_TOP - PAD_BOTTOM);
+
+      // 1. Clean Clinical White Background
       ctx.fillStyle = BG_COLOR;
       ctx.fillRect(0, 0, w, h);
 
+      // 2. Y-Axis Title
+      ctx.fillStyle = AXIS_TEXT_COLOR;
+      ctx.font = '12px "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText("Amplitude (a.u.)", plotX, 12);
+
+      // 3. Plot Grid (#E4E4E4): 10 horizontal seconds x 4 vertical divisions
+      const xDivs = Math.max(1, Math.round(this.windowSeconds));
+      const yDivs = 4;
+
       ctx.strokeStyle = GRID_COLOR;
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 1;
       ctx.beginPath();
-      for (let x = V_SPACING; x < w; x += V_SPACING) {
-        ctx.moveTo(x, 0);
-        ctx.lineTo(x, h);
+      for (let i = 1; i < xDivs; i++) {
+        const px = Math.floor(plotX + (plotW * i) / xDivs) + 0.5;
+        ctx.moveTo(px, plotY);
+        ctx.lineTo(px, plotY + plotH);
       }
-      for (let y = H_SPACING; y < h; y += H_SPACING) {
-        ctx.moveTo(0, y);
-        ctx.lineTo(w, y);
+      for (let j = 1; j < yDivs; j++) {
+        const py = Math.floor(plotY + (plotH * j) / yDivs) + 0.5;
+        ctx.moveTo(plotX, py);
+        ctx.lineTo(plotX + plotW, py);
       }
       ctx.stroke();
 
+      // Subtle plot frame
+      ctx.strokeStyle = AXIS_BORDER_COLOR;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(
+        Math.floor(plotX) + 0.5,
+        Math.floor(plotY) + 0.5,
+        Math.floor(plotW),
+        Math.floor(plotH)
+      );
+
+      // 4. Y-Axis Tick Labels (1.00 .. 0.00)
+      ctx.fillStyle = AXIS_TEXT_COLOR;
+      ctx.font = '12px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+      ctx.textAlign = "right";
+      ctx.textBaseline = "middle";
+      const yLabels = ["1.00", "0.75", "0.50", "0.25", "0.00"];
+      for (let j = 0; j < yLabels.length; j++) {
+        const py = plotY + (plotH * j) / yDivs;
+        ctx.fillText(yLabels[j], plotX - 8, py);
+      }
+
+      // 5. X-Axis Tick Labels (0 s .. 10 s; every 2 s on narrow viewports)
+      const labelStep = w < 520 ? 2 : 1;
+      ctx.textBaseline = "top";
+      for (let i = 0; i <= xDivs; i += labelStep) {
+        const px = plotX + (plotW * i) / xDivs;
+        if (i === 0) {
+          ctx.textAlign = "left";
+        } else if (i === xDivs) {
+          ctx.textAlign = "right";
+        } else {
+          ctx.textAlign = "center";
+        }
+        ctx.fillText(i + " s", px, plotY + plotH + 8);
+      }
+
       if (!this.hasData) return;
 
-      // 2. Waveform Trace (segmented across erase gap)
-      const midY = h * 0.5;
-      const ampY = h * 0.42;
-      const xStep = w / Math.max(1, this.capacity - 1);
+      // 6. Clipped Waveform Trace (VitalSense Blue, segmented across erase gap)
+      const innerTop = plotY + 8;
+      const innerBottom = plotY + plotH - 8;
+      const midY = (innerTop + innerBottom) * 0.5;
+      const ampY = (innerBottom - innerTop) * 0.5;
+      const xStep = plotW / Math.max(1, this.capacity - 1);
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(plotX, plotY, plotW, plotH);
+      ctx.clip();
 
       ctx.strokeStyle = TRACE_COLOR;
       ctx.lineWidth = 2;
@@ -154,7 +227,7 @@
           }
           continue;
         }
-        const x = i * xStep;
+        const x = plotX + i * xStep;
         const y = midY - val * ampY;
         if (!drawingSegment) {
           ctx.moveTo(x, y);
@@ -167,15 +240,17 @@
         ctx.stroke();
       }
 
-      // 3. Leading Sweep Dot
+      // 7. Leading Sweep Dot (VitalSense Cyan)
       const leadIdx = (this.writeIdx - 1 + this.capacity) % this.capacity;
       const leadVal = this.ring[leadIdx];
       if (leadVal !== null) {
-        ctx.fillStyle = TRACE_COLOR;
+        ctx.fillStyle = LEAD_DOT_COLOR;
         ctx.beginPath();
-        ctx.arc(leadIdx * xStep, midY - leadVal * ampY, 3.5, 0, Math.PI * 2);
+        ctx.arc(plotX + leadIdx * xStep, midY - leadVal * ampY, 3.5, 0, Math.PI * 2);
         ctx.fill();
       }
+
+      ctx.restore();
     }
   }
 

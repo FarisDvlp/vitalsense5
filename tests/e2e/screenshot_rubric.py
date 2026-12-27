@@ -359,6 +359,7 @@ def run_screenshot_rubric(output_dir: Path | str, window: Any = None) -> RubricR
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     app = ensure_offscreen_app()
+    prev_qss = app.styleSheet()
 
     owns_window = window is None
     if window is None:
@@ -409,16 +410,21 @@ def run_screenshot_rubric(output_dir: Path | str, window: Any = None) -> RubricR
             "lbl_finger_status",
             "ppg_canvas",
             "btn_patient",
-            "btn_settings",
             "btn_record",
         ]
         main_items: list[tuple[str, Any]] = []
+        main_screen = _find_widget(window, "main_screen")
         for name in main_names:
             w = _find_widget(window, name)
             if w is None or not w.isVisible():
                 main_res.errors.append(f"MainScreen widget {name!r} missing or not visible")
             else:
                 main_items.append((name, _global_rect(w, window)))
+        header_gear = _find_widget(main_screen, "btn_header_settings") if main_screen is not None else None
+        if header_gear is None or not header_gear.isVisible():
+            main_res.errors.append("MainScreen widget 'btn_header_settings' missing or not visible")
+        else:
+            main_items.append(("btn_header_settings", _global_rect(header_gear, window)))
 
         header_names = ["lbl_active_patient", "lbl_datetime", "lbl_uart_status", "lbl_battery_pct"]
         header_items: list[tuple[str, Any]] = []
@@ -439,10 +445,14 @@ def run_screenshot_rubric(output_dir: Path | str, window: Any = None) -> RubricR
                 main_res.errors.append(
                     f"ppg_canvas size {ppg.width()}x{ppg.height()} smaller than expected >=1000x200"
                 )
-        for btn_name in ("btn_patient", "btn_settings", "btn_record"):
+        for btn_name in ("btn_patient", "btn_record"):
             btn = _find_widget(window, btn_name)
             if btn is not None and btn.height() < 44:
                 main_res.errors.append(f"{btn_name} height {btn.height()} < 44px touch target")
+        if header_gear is not None and header_gear.height() < 44:
+            main_res.errors.append(
+                f"btn_header_settings height {header_gear.height()} < 44px touch target"
+            )
 
         main_res.passed = len(main_res.errors) == 0
         results.append(main_res)
@@ -513,7 +523,7 @@ def run_screenshot_rubric(output_dir: Path | str, window: Any = None) -> RubricR
         btn_back = _find_widget(window, "btn_back")
         if btn_back is not None and btn_back.isVisible():
             _click(btn_back, wait_ms=100)
-        btn_settings = _find_widget(window, "btn_settings")
+        btn_settings = _find_widget(main_screen, "btn_header_settings") if main_screen is not None else None
         if btn_settings is not None:
             _click(btn_settings, wait_ms=120)
 
@@ -532,7 +542,7 @@ def run_screenshot_rubric(output_dir: Path | str, window: Any = None) -> RubricR
         s_screen = _find_widget(window, "settings_screen")
         if s_screen is None or not s_screen.isVisible():
             settings_user_res.errors.append(
-                "settings_screen is not visible after clicking btn_settings"
+                "settings_screen is not visible after clicking btn_header_settings"
             )
         else:
             s_sidebar = _find_widget(s_screen, "settings_sidebar_scroll")
@@ -733,6 +743,7 @@ def run_screenshot_rubric(output_dir: Path | str, window: Any = None) -> RubricR
             except RuntimeError:
                 pass
             app.processEvents()
+        app.setStyleSheet(prev_qss)
 
 
 def main(argv: list[str] | None = None) -> int:

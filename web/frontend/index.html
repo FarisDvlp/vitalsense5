@@ -3,411 +3,781 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>VitalSense5 — PPG Vital Sign Monitor</title>
+  <meta name="description" content="VitalSense 5 clinical PPG monitoring and multi-device vital signs platform." />
+  <title>VitalSense5: Clinical PPG Monitoring Platform</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/static/tokens.css" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <!-- 1. LOGIN SCREEN -->
+  <!-- 1. LOGIN VIEW (Admin-provisioned accounts only; no Sign Up) -->
   <section id="login_screen" class="login-shell">
     <div class="login-brand">
       <img src="/assets/icons/vs5_logo.svg" alt="VitalSense5" class="login-brand__logo" />
       <div>
-        <h1 class="login-brand__title">VitalSense5</h1>
-        <p class="login-brand__sub">Clinical PPG Monitor &amp; Multi-Device Dashboard</p>
+        <h1 class="login-brand__title">VitalSense 5</h1>
+        <p class="login-brand__sub">Clinical PPG Monitoring &amp; Multi-Device Platform</p>
       </div>
     </div>
 
     <form id="login_form" class="login-card" autocomplete="on">
       <h2 class="login-card__heading">Operator Sign In</h2>
-      <input
-        id="login_username"
-        class="pill-input"
-        type="text"
-        placeholder="Username"
-        autocomplete="username"
-        required
-      />
-      <div class="password-row">
+
+      <div class="field">
+        <label for="login_username" class="field-label">Username</label>
         <input
-          id="login_password"
-          class="pill-input"
-          type="password"
-          placeholder="Password"
-          autocomplete="current-password"
+          id="login_username"
+          class="input"
+          type="text"
+          placeholder="Enter your username"
+          autocomplete="username"
           required
         />
-        <button id="btn_toggle_pw" type="button" class="btn-toggle-pw">SHOW</button>
       </div>
 
-      <label class="remember-row">
+      <div class="field">
+        <label for="login_password" class="field-label">Password</label>
+        <div class="password-wrap">
+          <input
+            id="login_password"
+            class="input"
+            type="password"
+            placeholder="Enter your password"
+            autocomplete="current-password"
+            required
+          />
+          <button
+            id="btn_toggle_pw"
+            type="button"
+            class="pw-toggle-btn"
+            aria-label="Show password"
+            title="Show password"
+          >
+            <svg id="icon_pw_show" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+              <circle cx="12" cy="12" r="3" />
+            </svg>
+            <svg id="icon_pw_hide" class="hidden" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
+              <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+              <line x1="1" y1="1" x2="23" y2="23" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <label class="checkbox-row" for="chk_remember_me">
         <input id="chk_remember_me" type="checkbox" checked />
         <span>Remember Me</span>
       </label>
 
-      <div id="login_error" class="error-msg"></div>
+      <div id="login_error" class="field-error" role="alert"></div>
 
-      <button id="btn_login" type="submit" class="action-btn action-btn--success">
-        LOGIN
+      <button id="btn_login" type="submit" class="btn btn--primary btn--block">
+        Sign In
       </button>
     </form>
+
+    <p class="login-footer-note">Accounts are provisioned by a VitalSense 5 administrator.</p>
   </section>
 
-  <!-- 2. MAIN DASHBOARD SCREEN -->
-  <main id="dashboard_screen" class="dashboard-shell hidden">
-    <header class="header-bar">
-      <div class="header-left">
-        <img src="/assets/icons/vs5_logo.svg" alt="VitalSense5" class="header-logo" />
-        <div class="header-identity">
-          <div id="lbl_active_patient" class="header-patient">No Active Patient</div>
-          <div class="header-time-row">
-            <div id="lbl_datetime" class="header-datetime">--/-- --- --:--</div>
-            <div id="cloud_indicator" class="cloud-badge online" title="Server / WebSocket status">
-              <img src="/assets/icons/cloud.svg" alt="Cloud" class="cloud-badge__icon" />
-              <span id="lbl_cloud_status" class="cloud-badge__text">Online</span>
-            </div>
-          </div>
+  <!-- 2. APPLICATION SHELL -->
+  <div id="dashboard_screen" class="app-shell hidden">
+    <div id="sidebar_scrim" class="sidebar-scrim hidden"></div>
+
+    <!-- Collapsible Left Sidebar -->
+    <aside id="app_sidebar" class="sidebar" aria-label="Primary Navigation">
+      <div class="sidebar-brand">
+        <img src="/assets/icons/vs5_logo.svg" alt="VitalSense5" class="sidebar-brand__logo" />
+        <div class="sidebar-brand__info">
+          <span class="sidebar-brand__text">VitalSense 5</span>
+          <span class="sidebar-brand__sub">CLINICAL PPG PLATFORM</span>
         </div>
       </div>
 
-      <div class="header-right">
-        <div class="device-picker">
-          <select id="device_selector" aria-label="Select Device"></select>
-          <button id="btn_refresh_devices" type="button" class="device-refresh-btn" title="Refresh Devices">
-            ↻
+      <nav class="sidebar-nav">
+        <div class="nav-group">
+          <div class="nav-group__label">Monitoring</div>
+          <button
+            type="button"
+            class="nav-item active"
+            data-view="monitor"
+            title="Live Monitor"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+            </svg>
+            <span class="nav-item__label">Live Monitor</span>
+            <span class="nav-item__dot" aria-hidden="true"></span>
           </button>
-          <span id="lbl_device_badge" class="device-status-pill offline">OFFLINE</span>
-        </div>
 
-        <div id="lbl_hw_status" class="hw-status disconnected">Disconnected:  UART&#10;Disconnected: ESP32</div>
-
-        <div class="battery-box">
-          <span id="lbl_battery_pct">--%</span>
-          <img src="/assets/icons/battery.svg" alt="Battery" class="battery-box__icon" />
-        </div>
-      </div>
-
-      <button id="btn_settings" type="button" class="icon-btn header-gear-btn" title="Settings">
-        <img src="/assets/icons/settings.svg" alt="Settings" />
-      </button>
-    </header>
-
-    <!-- 5-Column Real-Time Vital Signs -->
-    <section class="vitals-grid" aria-label="Real-Time Physiological Metrics">
-      <div class="vital-col vital-col--prv">
-        <div>
-          <div class="vital-col__title">PRV</div>
-          <div class="vital-col__sub">RMSSD</div>
-        </div>
-        <div class="vital-col__val-row">
-          <span id="val_prv" class="vital-col__value">--</span>
-          <span class="vital-col__unit">ms</span>
-        </div>
-      </div>
-
-      <div class="vital-col vital-col--rr">
-        <div>
-          <div class="vital-col__title">RR</div>
-        </div>
-        <div class="vital-col__val-row">
-          <span id="val_rr" class="vital-col__value">--</span>
-          <span class="vital-col__unit">brpm</span>
-        </div>
-      </div>
-
-      <div class="vital-col vital-col--pi">
-        <div>
-          <div class="vital-col__title">PI</div>
-        </div>
-        <div class="vital-col__val-row">
-          <span id="val_pi" class="vital-col__value">--</span>
-          <span class="vital-col__unit">%</span>
-        </div>
-      </div>
-
-      <div class="vital-col vital-col--spo2">
-        <div>
-          <div class="vital-col__title">SpO2</div>
-        </div>
-        <div class="vital-col__val-row">
-          <span id="val_spo2" class="vital-col__value">--</span>
-          <span class="vital-col__unit">%</span>
-        </div>
-      </div>
-
-      <div class="vital-col vital-col--bp">
-        <div class="bp-header-row">
-          <div class="vital-col__title">BP</div>
-          <div class="pr-inline">
-            <span class="pr-inline__label">PR</span>
-            <span id="val_pr" class="pr-inline__value">--</span>
-            <span class="pr-inline__unit">bpm</span>
-          </div>
-        </div>
-        <div class="bp-values-row">
-          <div>
-            <div class="bp-part__sub">SYS</div>
-            <div>
-              <span id="val_bp_sys" class="bp-part__val">--</span>
-              <span class="bp-part__unit">mmHg</span>
-            </div>
-          </div>
-          <div>
-            <div class="bp-part__sub">DIA</div>
-            <div>
-              <span id="val_bp_dia" class="bp-part__val">--</span>
-              <span class="bp-part__unit">mmHg</span>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Live PPG Waveform Area -->
-    <section class="ppg-section">
-      <div class="ppg-meta-bar">
-        <span id="lbl_source_status">Source: --</span>
-        <span id="lbl_finger_status">Finger: --</span>
-      </div>
-      <div class="ppg-canvas-wrap">
-        <canvas id="ppg_canvas"></canvas>
-        <div id="ppg_offline_overlay" class="ppg-offline-overlay">
-          DEVICE OFFLINE / DISCONNECTED
-        </div>
-      </div>
-    </section>
-
-    <div id="toast_banner" class="toast-banner hidden"></div>
-
-    <!-- Footer Action Controls -->
-    <footer class="footer-bar">
-      <div class="footer-left">
-        <button id="btn_patient" type="button" class="action-btn">PATIENT</button>
-        <button id="btn_history" type="button" class="action-btn">HISTORY</button>
-        <button id="btn_cancel" type="button" class="action-btn action-btn--danger hidden">
-          CANCEL
-        </button>
-      </div>
-      <div class="footer-center">
-        <span id="lbl_recording_timer" class="recording-timer hidden">00:00:00.000</span>
-      </div>
-      <div class="footer-right">
-        <button id="btn_record" type="button" class="action-btn action-btn--danger">
-          RECORD
-        </button>
-      </div>
-    </footer>
-  </main>
-
-  <!-- 3. MODAL SCRIM & DIALOGS -->
-  <div id="modal_scrim" class="modal-scrim hidden">
-    <!-- A. Save Measurement Notes Dialog -->
-    <div id="save_measurement_modal" class="modal-card modal-card--narrow hidden">
-      <div class="modal-header">
-        <h3 class="modal-title">Save Measurement</h3>
-      </div>
-      <div class="modal-body">
-        <div id="lbl_save_summary" class="patient-item__meta"></div>
-        <label for="input_measurement_notes">Notes / Catatan (Opsional)</label>
-        <input
-          id="input_measurement_notes"
-          class="pill-input"
-          type="text"
-          placeholder="Misal: pasien menggunakan cat kuku, tangan dingin, dll."
-        />
-      </div>
-      <div class="modal-footer">
-        <button id="btn_measurement_discard" type="button" class="action-btn action-btn--danger">
-          DISCARD
-        </button>
-        <button id="btn_measurement_save" type="button" class="action-btn action-btn--success">
-          SAVE
-        </button>
-      </div>
-    </div>
-
-    <!-- B. Patient Management Modal -->
-    <div id="patient_modal" class="modal-card hidden">
-      <div class="modal-header">
-        <h3 class="modal-title">Patient Management</h3>
-        <button id="btn_close_patient_modal" type="button" class="action-btn action-btn--sm">
-          CLOSE
-        </button>
-      </div>
-      <div class="modal-body">
-        <div id="patient_list" class="patient-list"></div>
-
-        <form id="patient_form" class="card-panel">
-          <strong id="patient_form_title">Add / Edit Patient</strong>
-          <input id="pat_edit_id" type="hidden" />
-          <div class="form-grid">
-            <input id="pat_name" class="pill-input" type="text" placeholder="Patient Name" required />
-            <select id="pat_gender" class="pill-select">
-              <option value="Male">Male</option>
-              <option value="Female">Female</option>
-            </select>
-            <input id="pat_age" class="pill-input" type="number" min="1" max="120" placeholder="Age (yr)" required />
-            <input id="pat_height" class="pill-input" type="number" min="30" max="250" placeholder="Height (cm)" required />
-            <input id="pat_weight" class="pill-input" type="number" min="1" max="300" placeholder="Weight (kg)" required />
-          </div>
-          <div id="pat_form_error" class="error-msg"></div>
-          <div class="modal-footer">
-            <button id="btn_pat_reset" type="button" class="action-btn action-btn--sm">NEW</button>
-            <div style="display:flex;gap:8px;">
-              <button id="btn_pat_delete" type="button" class="action-btn action-btn--danger action-btn--sm hidden">
-                DELETE
-              </button>
-              <button id="btn_pat_save" type="submit" class="action-btn action-btn--success action-btn--sm">
-                SAVE PATIENT
-              </button>
-            </div>
-          </div>
-        </form>
-      </div>
-    </div>
-
-    <!-- C. Measurement History & CSV Export Modal -->
-    <div id="history_modal" class="modal-card modal-card--wide hidden">
-      <div class="modal-header">
-        <h3 class="modal-title">Measurement History</h3>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button id="btn_export_csv" type="button" class="action-btn action-btn--success action-btn--sm">
-            EXPORT CSV
+          <button
+            type="button"
+            class="nav-item"
+            data-view="patients"
+            title="Patients"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+              <circle cx="9" cy="7" r="4" />
+              <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+              <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+            </svg>
+            <span class="nav-item__label">Patients</span>
+            <span class="nav-item__dot" aria-hidden="true"></span>
           </button>
-          <button id="btn_close_history_modal" type="button" class="action-btn action-btn--sm">
-            CLOSE
+
+          <button
+            type="button"
+            class="nav-item"
+            data-view="history"
+            title="History"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" />
+              <polyline points="12 7 12 12 15 15" />
+            </svg>
+            <span class="nav-item__label">History</span>
+            <span class="nav-item__dot" aria-hidden="true"></span>
           </button>
         </div>
-      </div>
-      <div class="modal-body">
-        <div class="form-grid">
-          <select id="hist_filter_patient" class="pill-select">
-            <option value="">All Patients</option>
-          </select>
-          <select id="hist_filter_device" class="pill-select">
-            <option value="">All Devices</option>
-          </select>
+
+        <div class="nav-group">
+          <div class="nav-group__label">System</div>
+          <button
+            type="button"
+            class="nav-item"
+            data-view="devices"
+            title="Devices"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="4" y="4" width="16" height="16" rx="2" />
+              <rect x="9" y="9" width="6" height="6" />
+              <line x1="9" y1="1" x2="9" y2="4" />
+              <line x1="15" y1="1" x2="15" y2="4" />
+              <line x1="9" y1="20" x2="9" y2="23" />
+              <line x1="15" y1="20" x2="15" y2="23" />
+            </svg>
+            <span class="nav-item__label">Devices</span>
+            <span class="nav-item__dot" aria-hidden="true"></span>
+          </button>
+
+          <button
+            type="button"
+            class="nav-item"
+            data-view="settings"
+            title="Settings"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09c-.66 0-1.25.4-1.51 1z" />
+            </svg>
+            <span class="nav-item__label">Settings</span>
+            <span class="nav-item__dot" aria-hidden="true"></span>
+          </button>
         </div>
-        <div class="table-scroll">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Date / Time</th>
-                <th>Patient</th>
-                <th>Device ID</th>
-                <th>PRV (ms)</th>
-                <th>RR (brpm)</th>
-                <th>PI (%)</th>
-                <th>SpO2 (%)</th>
-                <th>BP (SYS/DIA)</th>
-                <th>PR (bpm)</th>
-                <th>Notes</th>
-              </tr>
-            </thead>
-            <tbody id="history_table_body"></tbody>
-          </table>
+      </nav>
+
+      <div class="sidebar-footer" title="Server WebSocket connection status">
+        <span id="sidebar_sys_dot" class="sidebar-sys-dot neutral" aria-hidden="true"></span>
+        <span id="lbl_sidebar_sys_status" class="sidebar-footer__text">Disconnected</span>
+      </div>
+    </aside>
+
+    <!-- Main Workspace Column -->
+    <div class="workspace-column">
+      <!-- Top Header Bar (Zero Duplicate Badges) -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <button
+            id="btn_sidebar_toggle"
+            type="button"
+            class="btn btn--secondary btn--icon"
+            aria-label="Toggle navigation menu"
+            title="Toggle navigation menu"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="3" y1="6" x2="21" y2="6" />
+              <line x1="3" y1="12" x2="21" y2="12" />
+              <line x1="3" y1="18" x2="21" y2="18" />
+            </svg>
+          </button>
+          <h1 id="lbl_page_title" class="topbar-title">Live Monitor</h1>
+          <span id="lbl_user_role" class="badge badge--neutral">OPERATOR</span>
         </div>
-      </div>
-    </div>
 
-    <!-- D. Settings Modal (Account + Admin User Mgmt + Admin Web Lab Sync) -->
-    <div id="settings_modal" class="modal-card modal-card--wide hidden">
-      <div class="modal-header">
-        <h3 class="modal-title">Settings</h3>
-        <button id="btn_close_settings_modal" type="button" class="action-btn action-btn--sm">
-          DONE
-        </button>
-      </div>
-
-      <div class="tabs-row">
-        <button id="tab_btn_account" type="button" class="tab-btn active" data-tab="account">
-          Account
-        </button>
-        <button id="tab_btn_users" type="button" class="tab-btn hidden" data-tab="users">
-          User Management
-        </button>
-        <button id="tab_btn_weblab" type="button" class="tab-btn hidden" data-tab="weblab">
-          Web Lab Sync
-        </button>
-      </div>
-
-      <div class="modal-body">
-        <!-- Tab 1: Account -->
-        <div id="tab_panel_account" class="card-panel">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
-            <div>
-              <div id="acc_full_name" class="patient-item__name">--</div>
-              <div id="acc_meta" class="patient-item__meta">--</div>
+        <div class="topbar-right">
+          <div class="device-control-group">
+            <div class="device-cluster">
+              <svg class="device-cluster__icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="2" y="3" width="20" height="14" rx="2" />
+                <line x1="8" y1="21" x2="16" y2="21" />
+                <line x1="12" y1="17" x2="12" y2="21" />
+              </svg>
+              <select
+                id="device_selector"
+                class="device-cluster__select"
+                aria-label="Select Device"
+              ></select>
+              <span class="device-cluster__sep" aria-hidden="true"></span>
+              <span id="lbl_device_badge" class="device-inline-status offline">
+                <span class="device-inline-dot" aria-hidden="true"></span>
+                <span id="lbl_device_badge_text">Offline</span>
+              </span>
+              <span class="device-cluster__sep" aria-hidden="true"></span>
+              <span class="device-cluster__battery" title="Device battery">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="2" y="7" width="16" height="10" rx="2" />
+                  <line x1="22" y1="11" x2="22" y2="13" />
+                </svg>
+                <span id="lbl_battery_pct">--%</span>
+              </span>
+              <span class="device-cluster__sep device-cluster__uart-sep" aria-hidden="true"></span>
+              <span id="lbl_uart_badge" class="device-inline-uart" title="UART connection status">UART: --</span>
             </div>
-            <button id="btn_logout" type="button" class="action-btn action-btn--danger action-btn--sm">
-              LOGOUT
+
+            <button
+              id="btn_refresh_devices"
+              type="button"
+              class="btn btn--secondary btn--icon"
+              aria-label="Refresh devices"
+              title="Refresh devices"
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-9-9c2.5 0 4.8 1 6.4 2.6L21 8" />
+                <polyline points="21 3 21 8 16 8" />
+              </svg>
             </button>
           </div>
-        </div>
 
-        <!-- Tab 2: User Management (Admin Only) -->
-        <div id="tab_panel_users" class="card-panel hidden">
-          <form id="add_user_form" class="card-panel">
-            <strong>+ ADD USER</strong>
-            <div class="form-grid">
-              <input id="new_user_username" class="pill-input" type="text" placeholder="Username" required />
-              <input id="new_user_fullname" class="pill-input" type="text" placeholder="Full Name" required />
-              <input id="new_user_password" class="pill-input" type="password" placeholder="Password" required />
-              <select id="new_user_role" class="pill-select">
-                <option value="operator">operator</option>
-                <option value="admin">admin</option>
-              </select>
-            </div>
-            <div id="add_user_error" class="error-msg"></div>
-            <div>
-              <button type="submit" class="action-btn action-btn--success action-btn--sm">
-                CREATE USER
+          <button
+            id="btn_quick_patient"
+            type="button"
+            class="patient-quick-btn"
+            title="Switch active patient"
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+              <circle cx="12" cy="7" r="4" />
+            </svg>
+            <span id="lbl_active_patient" class="patient-quick-btn__name">No Active Patient</span>
+            <span class="patient-quick-btn__action">Change</span>
+          </button>
+
+          <span
+            id="cloud_indicator"
+            class="cloud-icon-btn offline"
+            title="Server WebSocket: Offline"
+            aria-label="Server WebSocket status"
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />
+            </svg>
+            <span class="cloud-status-dot" aria-hidden="true"></span>
+            <span id="lbl_cloud_status" class="sr-only">Offline</span>
+          </span>
+
+          <div class="profile-menu-wrap">
+            <button
+              id="btn_profile_menu"
+              type="button"
+              class="profile-avatar-btn"
+              aria-haspopup="menu"
+              aria-expanded="false"
+              aria-label="Account menu"
+            >
+              <span id="lbl_user_initials">OP</span>
+            </button>
+
+            <div id="profile_dropdown" class="profile-dropdown hidden" role="menu">
+              <div class="profile-dropdown__header">
+                <div id="menu_user_name" class="profile-dropdown__name">--</div>
+                <div id="menu_user_meta" class="profile-dropdown__meta">--</div>
+              </div>
+              <button id="btn_menu_account" type="button" class="dropdown-item" role="menuitem">
+                Account Settings
+              </button>
+              <button id="btn_top_logout" type="button" class="dropdown-item dropdown-item--danger" role="menuitem">
+                Logout
               </button>
             </div>
-          </form>
-
-          <div id="admin_users_list" class="patient-list"></div>
-        </div>
-
-        <!-- Tab 3: Web Lab Sync (Admin Only) -->
-        <div id="tab_panel_weblab" class="card-panel hidden">
-          <form id="weblab_form" class="card-panel">
-            <strong>Web Lab Forwarder Configuration</strong>
-            <label class="remember-row">
-              <input id="weblab_enabled" type="checkbox" />
-              <span>Enable automatic forwarding to Web Lab</span>
-            </label>
-            <div class="form-grid">
-              <input id="weblab_target_url" class="pill-input" type="url" placeholder="https://weblab.example/api/ingest" />
-              <input id="weblab_api_key" class="pill-input" type="password" placeholder="Bearer API Key" />
-            </div>
-            <div id="weblab_status_msg" class="patient-item__meta"></div>
-            <div>
-              <button type="submit" class="action-btn action-btn--success action-btn--sm">
-                SAVE WEBLAB CONFIG
-              </button>
-            </div>
-          </form>
-
-          <div class="table-scroll">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Time</th>
-                  <th>Session ID</th>
-                  <th>Target URL</th>
-                  <th>Status</th>
-                  <th>HTTP</th>
-                  <th>Attempts</th>
-                  <th>Action</th>
-                </tr>
-              </thead>
-              <tbody id="weblab_logs_body"></tbody>
-            </table>
           </div>
         </div>
+      </header>
+
+      <!-- Main Workspace Views -->
+      <main class="workspace-content">
+        <!-- VIEW 1: LIVE MONITOR -->
+        <section id="view_monitor" class="view-section" aria-label="Live Monitor">
+          <div class="vitals-header">
+            <div>
+              <div class="vitals-context">PATIENT MONITORING</div>
+              <h2 class="vitals-heading">Vitals overview</h2>
+            </div>
+            <span id="lbl_acq_status" class="badge badge--neutral">
+              <span class="badge-dot" aria-hidden="true"></span>
+              <span id="lbl_acq_status_text">Device offline</span>
+            </span>
+          </div>
+
+          <div class="kpi-grid" aria-label="Real-Time Physiological Metrics">
+            <article class="kpi-card kpi-card--prv">
+              <span class="kpi-label">PRV (RMSSD)</span>
+              <div class="kpi-value-row">
+                <span id="val_prv" class="kpi-value">--</span>
+                <span class="kpi-unit">ms</span>
+              </div>
+              <span class="kpi-desc">Pulse rate variability</span>
+            </article>
+
+            <article class="kpi-card kpi-card--rr">
+              <span class="kpi-label">RR</span>
+              <div class="kpi-value-row">
+                <span id="val_rr" class="kpi-value">--</span>
+                <span class="kpi-unit">brpm</span>
+              </div>
+              <span class="kpi-desc">Respiratory rate</span>
+            </article>
+
+            <article class="kpi-card kpi-card--pi">
+              <span class="kpi-label">PI</span>
+              <div class="kpi-value-row">
+                <span id="val_pi" class="kpi-value">--</span>
+                <span class="kpi-unit">%</span>
+              </div>
+              <span class="kpi-desc">Perfusion index</span>
+            </article>
+
+            <article class="kpi-card kpi-card--spo2">
+              <span class="kpi-label">SpO2</span>
+              <div class="kpi-value-row">
+                <span id="val_spo2" class="kpi-value">--</span>
+                <span class="kpi-unit">%</span>
+              </div>
+              <span class="kpi-desc">Oxygen saturation</span>
+            </article>
+
+            <article class="kpi-card kpi-card--bp">
+              <span class="kpi-label">BP (SYS/DIA)</span>
+              <div class="kpi-value-row">
+                <span class="kpi-value kpi-value--bp"><span id="val_bp_sys">--</span> / <span id="val_bp_dia">--</span></span>
+                <span class="kpi-unit">mmHg</span>
+              </div>
+              <span class="kpi-desc">Blood pressure</span>
+            </article>
+
+            <article class="kpi-card kpi-card--pr">
+              <span class="kpi-label">PR</span>
+              <div class="kpi-value-row">
+                <span id="val_pr" class="kpi-value">--</span>
+                <span class="kpi-unit">bpm</span>
+              </div>
+              <span class="kpi-desc">Pulse rate</span>
+            </article>
+          </div>
+
+          <div class="panel panel--flush ppg-panel">
+            <div class="ppg-meta-bar">
+              <div>
+                <h3 class="panel-title">Live PPG Waveform</h3>
+                <p class="ppg-subtitle">Photoplethysmography signal from the selected device</p>
+              </div>
+              <div class="ppg-meta-badges">
+                <span id="lbl_source_status" class="badge badge--neutral">Source: --</span>
+                <span id="lbl_finger_status" class="badge badge--neutral">Finger: --</span>
+              </div>
+            </div>
+
+            <div class="ppg-canvas-wrap">
+              <canvas id="ppg_canvas"></canvas>
+              <div id="ppg_offline_overlay" class="ppg-offline-overlay">
+                <span class="ppg-offline-overlay__title">DEVICE OFFLINE / DISCONNECTED</span>
+                <span class="ppg-offline-overlay__sub">Select an online device or wait for stream reconnection.</span>
+              </div>
+            </div>
+
+            <div class="ppg-legend-bar">
+              <span class="ppg-legend-item">
+                <span class="ppg-legend-swatch" aria-hidden="true"></span>
+                PPG signal
+              </span>
+              <span class="ppg-legend-window">Display window <strong class="tabular-nums">10 s</strong></span>
+            </div>
+          </div>
+
+          <!-- Separate Bottom Recording Control Panel -->
+          <div class="panel recording-panel">
+            <div class="recording-bar__status">
+              <span id="lbl_rec_badge" class="badge badge--neutral">
+                <span class="badge-dot" aria-hidden="true"></span>
+                <span id="lbl_rec_badge_text">Idle</span>
+              </span>
+              <span class="recording-timer-wrap">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="13" r="8" />
+                  <path d="M12 9v4l2 2" />
+                  <path d="M9 2h6" />
+                </svg>
+                <span id="lbl_recording_timer" class="recording-timer">00:00:00.000</span>
+              </span>
+            </div>
+
+            <div class="recording-bar__actions">
+              <button id="btn_cancel" type="button" class="btn btn--secondary hidden">
+                Cancel
+              </button>
+              <button id="btn_record" type="button" class="btn btn--destructive">
+                RECORD
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 2: PATIENTS -->
+        <section id="view_patients" class="view-section hidden" aria-label="Patients">
+          <div class="patients-layout">
+            <div class="panel panel--flush">
+              <div class="panel-header">
+                <h2 class="panel-title">Patient Directory</h2>
+                <span id="lbl_patients_count" class="badge badge--neutral">0 patients</span>
+              </div>
+              <div class="patients-toolbar">
+                <div class="search-wrap">
+                  <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="11" cy="11" r="8" />
+                    <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                  </svg>
+                  <input
+                    id="patient_search"
+                    class="input"
+                    type="search"
+                    placeholder="Search patient by name, gender, or age..."
+                    aria-label="Search patients"
+                  />
+                </div>
+              </div>
+              <div id="patient_list" class="patient-list"></div>
+            </div>
+
+            <form id="patient_form" class="panel">
+              <h2 id="patient_form_title" class="panel-title" style="margin-bottom: var(--space-4);">
+                Add New Patient
+              </h2>
+              <input id="pat_edit_id" type="hidden" />
+              <div class="form-grid">
+                <div class="field col-span-12">
+                  <label for="pat_name" class="field-label">Patient Name</label>
+                  <input id="pat_name" class="input" type="text" placeholder="Full name" required />
+                </div>
+
+                <div class="field col-span-6">
+                  <label for="pat_gender" class="field-label">Gender</label>
+                  <select id="pat_gender" class="select">
+                    <option value="Male">Male</option>
+                    <option value="Female">Female</option>
+                  </select>
+                </div>
+
+                <div class="field col-span-6">
+                  <label for="pat_age" class="field-label">Age (yr)</label>
+                  <input id="pat_age" class="input input--mono" type="number" min="1" max="120" placeholder="35" required />
+                </div>
+
+                <div class="field col-span-6">
+                  <label for="pat_height" class="field-label">Height (cm)</label>
+                  <input id="pat_height" class="input input--mono" type="number" min="30" max="250" placeholder="170" required />
+                </div>
+
+                <div class="field col-span-6">
+                  <label for="pat_weight" class="field-label">Weight (kg)</label>
+                  <input id="pat_weight" class="input input--mono" type="number" min="1" max="300" placeholder="65" required />
+                </div>
+
+                <div class="col-span-12">
+                  <div id="pat_form_error" class="field-error" role="alert"></div>
+                </div>
+              </div>
+
+              <div class="form-actions">
+                <button id="btn_pat_reset" type="button" class="btn btn--secondary btn--sm">
+                  New Patient
+                </button>
+                <div class="form-actions__right">
+                  <button id="btn_pat_delete" type="button" class="btn btn--destructive btn--sm hidden">
+                    Delete
+                  </button>
+                  <button id="btn_pat_save" type="submit" class="btn btn--primary btn--sm">
+                    Save Patient
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </section>
+
+        <!-- VIEW 3: HISTORY -->
+        <section id="view_history" class="view-section hidden" aria-label="History">
+          <div class="panel panel--flush">
+            <div class="panel-header">
+              <h2 class="panel-title">Measurement History</h2>
+              <div class="toolbar-filters">
+                <select id="hist_filter_patient" class="select select--sm" aria-label="Filter by patient">
+                  <option value="">All Patients</option>
+                </select>
+                <select id="hist_filter_device" class="select select--sm" aria-label="Filter by device">
+                  <option value="">All Devices</option>
+                </select>
+                <button id="btn_refresh_history" type="button" class="btn btn--secondary btn--sm">
+                  Refresh
+                </button>
+                <button id="btn_export_csv" type="button" class="btn btn--primary btn--sm">
+                  Export CSV
+                </button>
+              </div>
+            </div>
+
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Date / Time</th>
+                    <th>Patient</th>
+                    <th>Device ID</th>
+                    <th>PRV (ms)</th>
+                    <th>RR (brpm)</th>
+                    <th>PI (%)</th>
+                    <th>SpO2 (%)</th>
+                    <th>BP (SYS/DIA)</th>
+                    <th>PR (bpm)</th>
+                    <th>Notes</th>
+                  </tr>
+                </thead>
+                <tbody id="history_table_body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 4: DEVICES -->
+        <section id="view_devices" class="view-section hidden" aria-label="Devices">
+          <div class="panel panel--flush">
+            <div class="panel-header">
+              <h2 class="panel-title">Connected Devices</h2>
+              <div class="toolbar-filters">
+                <span id="lbl_devices_count" class="badge badge--neutral">0 devices</span>
+                <button id="btn_devices_view_refresh" type="button" class="btn btn--secondary btn--sm">
+                  Refresh
+                </button>
+              </div>
+            </div>
+
+            <div class="table-scroll">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Device ID</th>
+                    <th>Type</th>
+                    <th>Status</th>
+                    <th>Hardware (UART / ESP32)</th>
+                    <th>Battery</th>
+                    <th>Last Seen</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="devices_table_body"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 5: SETTINGS (TABBED) -->
+        <section id="view_settings" class="view-section hidden" aria-label="Settings">
+          <div class="tabs-bar" role="tablist" aria-label="Settings sections">
+            <button id="tab_btn_account" type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="account">
+              Account
+            </button>
+            <button id="tab_btn_users" type="button" class="tab-btn hidden" role="tab" aria-selected="false" data-tab="users">
+              User Management
+            </button>
+            <button id="tab_btn_weblab" type="button" class="tab-btn hidden" role="tab" aria-selected="false" data-tab="weblab">
+              Web Lab Sync
+            </button>
+          </div>
+
+          <!-- Tab 1: Account -->
+          <div id="tab_panel_account" class="panel" role="tabpanel">
+            <div class="account-row">
+              <div>
+                <div id="acc_full_name" class="account-name">--</div>
+                <div id="acc_meta" class="account-meta">--</div>
+              </div>
+              <button id="btn_logout" type="button" class="btn btn--destructive btn--sm">
+                Logout
+              </button>
+            </div>
+          </div>
+
+          <!-- Tab 2: User Management (Admin Only) -->
+          <div id="tab_panel_users" class="panel hidden" role="tabpanel">
+            <form id="add_user_form">
+              <h2 class="panel-title" style="margin-bottom: var(--space-4);">Add User</h2>
+              <div class="form-grid">
+                <div class="field col-span-3">
+                  <label for="new_user_username" class="field-label">Username</label>
+                  <input id="new_user_username" class="input" type="text" placeholder="operator1" required />
+                </div>
+                <div class="field col-span-3">
+                  <label for="new_user_fullname" class="field-label">Full Name</label>
+                  <input id="new_user_fullname" class="input" type="text" placeholder="Full Name" required />
+                </div>
+                <div class="field col-span-3">
+                  <label for="new_user_password" class="field-label">Password</label>
+                  <input id="new_user_password" class="input" type="password" placeholder="Password" required />
+                </div>
+                <div class="field col-span-3">
+                  <label for="new_user_role" class="field-label">Role</label>
+                  <select id="new_user_role" class="select">
+                    <option value="operator">operator</option>
+                    <option value="admin">admin</option>
+                  </select>
+                </div>
+              </div>
+              <div id="add_user_error" class="field-error" role="alert" style="margin-top: var(--space-2);"></div>
+              <div style="margin-top: var(--space-3);">
+                <button type="submit" class="btn btn--primary btn--sm">Create User</button>
+              </div>
+            </form>
+
+            <hr class="panel-divider" />
+
+            <h2 class="panel-title" style="margin-bottom: var(--space-2);">Registered Accounts</h2>
+            <div id="admin_users_list" class="users-list"></div>
+          </div>
+
+          <!-- Tab 3: Web Lab Sync (Admin Only) -->
+          <div id="tab_panel_weblab" class="panel hidden" role="tabpanel">
+            <form id="weblab_form">
+              <h2 class="panel-title" style="margin-bottom: var(--space-3);">Web Lab Forwarder Configuration</h2>
+              <label class="checkbox-row" for="weblab_enabled" style="margin-bottom: var(--space-3);">
+                <input id="weblab_enabled" type="checkbox" />
+                <span>Enable automatic forwarding to Web Lab</span>
+              </label>
+
+              <div class="form-grid">
+                <div class="field col-span-6">
+                  <label for="weblab_target_url" class="field-label">Target URL</label>
+                  <input id="weblab_target_url" class="input input--mono" type="url" placeholder="https://weblab.example/api/ingest" />
+                </div>
+                <div class="field col-span-6">
+                  <label for="weblab_api_key" class="field-label">Bearer API Key</label>
+                  <input id="weblab_api_key" class="input input--mono" type="password" placeholder="Enter API key" />
+                </div>
+              </div>
+
+              <div id="weblab_status_msg" class="field-hint" style="margin-top: var(--space-3);"></div>
+              <div style="margin-top: var(--space-3);">
+                <button type="submit" class="btn btn--primary btn--sm">Save Configuration</button>
+              </div>
+            </form>
+
+            <div class="weblab-logs-wrap">
+              <h3 class="panel-title">Forwarding Logs</h3>
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Time</th>
+                      <th>Session ID</th>
+                      <th>Target URL</th>
+                      <th>Status</th>
+                      <th>HTTP</th>
+                      <th>Attempts</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody id="weblab_logs_body"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- 3. COMPLETE RECORDING MODAL -->
+  <div id="modal_scrim" class="modal-scrim hidden" role="dialog" aria-modal="true" aria-labelledby="complete_rec_title">
+    <div id="save_measurement_modal" class="modal-dialog hidden">
+      <div class="modal-header">
+        <h3 id="complete_rec_title" class="modal-title">Complete Recording</h3>
+        <button id="btn_close_save_modal" type="button" class="btn btn--ghost btn--icon-sm" aria-label="Close modal">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="modal-summary">
+        <div id="lbl_save_summary" class="modal-summary__meta"></div>
+        <div class="modal-snapshot-grid" aria-label="Vital signs snapshot">
+          <div class="snapshot-cell">
+            <span class="snapshot-cell__label">PRV</span>
+            <span id="modal_snap_prv" class="snapshot-cell__val">--</span>
+          </div>
+          <div class="snapshot-cell">
+            <span class="snapshot-cell__label">RR</span>
+            <span id="modal_snap_rr" class="snapshot-cell__val">--</span>
+          </div>
+          <div class="snapshot-cell">
+            <span class="snapshot-cell__label">PI</span>
+            <span id="modal_snap_pi" class="snapshot-cell__val">--</span>
+          </div>
+          <div class="snapshot-cell">
+            <span class="snapshot-cell__label">SpO2</span>
+            <span id="modal_snap_spo2" class="snapshot-cell__val">--</span>
+          </div>
+          <div class="snapshot-cell">
+            <span class="snapshot-cell__label">BP</span>
+            <span id="modal_snap_bp" class="snapshot-cell__val">--</span>
+          </div>
+          <div class="snapshot-cell">
+            <span class="snapshot-cell__label">PR</span>
+            <span id="modal_snap_pr" class="snapshot-cell__val">--</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-body">
+        <div class="field">
+          <label for="input_measurement_notes" class="field-label">Notes / Catatan (Opsional)</label>
+          <textarea
+            id="input_measurement_notes"
+            class="textarea"
+            placeholder="Misal: pasien menggunakan cat kuku, tangan dingin, atau artefak gerak."
+          ></textarea>
+          <span class="field-hint">Saved with the measurement record and synced to Web Lab when enabled.</span>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="btn_measurement_discard" type="button" class="btn btn--destructive">
+          Discard
+        </button>
+        <button id="btn_measurement_save" type="button" class="btn btn--primary">
+          Save Measurement
+        </button>
       </div>
     </div>
   </div>
+
+  <!-- 4. TOAST NOTIFICATION -->
+  <div id="toast_banner" class="toast-banner hidden" role="status" aria-live="polite"></div>
 
   <script src="/static/api.js"></script>
   <script src="/static/ppg_canvas.js"></script>

@@ -38,7 +38,7 @@ def test_c01_patient_switch_while_recording_active(make_app: object) -> None:
 
     # Recording can still be stopped cleanly afterward, then patient switch succeeds
     if not any(active is False for active, _ in ah.command_handler.record_calls):
-        h.click_widget(h.find_widget(ms, "btn_record"))
+        h.stop_recording_via_save_dialog(ah)
         h.pump_events(50)
         assert any(active is False for active, _ in ah.command_handler.record_calls)
 
@@ -80,7 +80,7 @@ def test_c02_edit_selected_patient_syncs_main_screen_header(harness: h.AppHarnes
 
 def test_c03_settings_persistence_across_screen_close_and_navigation(harness: h.AppHarness) -> None:
     harness.window.unlock_developer_mode()
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
     screen = h.find_widget(harness.window, "settings_screen")
     assert screen is not None and screen.isVisible()
 
@@ -106,7 +106,7 @@ def test_c03_settings_persistence_across_screen_close_and_navigation(harness: h.
 
     h.click_widget(h.find_widget(harness.window, "btn_patient"))
     h.click_widget(h.find_widget(harness.window, "btn_back"))
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
 
     h.click_widget(h.find_widget(screen, "settings_cat_user_sensor"))
     assert h.find_widget(screen, "settings_dropdown_sensor_mode").text() == "Finger Clip"
@@ -144,7 +144,7 @@ def test_c04_virtual_keyboard_switches_qwerty_and_numpad_across_fields(harness: 
     h.click_widget(h.find_widget(dlg, "btn_patient_cancel"))
     h.click_widget(h.find_widget(harness.window, "btn_back"))
     harness.window.unlock_developer_mode()
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
     screen = h.find_widget(harness.window, "settings_screen")
     h.click_widget(h.find_widget(screen, "settings_cat_dev_commissioning"))
     h.click_widget(h.find_widget(screen, "settings_value_dev_pin_code"))
@@ -163,7 +163,7 @@ def test_c05_kiosk_toggle_with_modals_and_keyboard_positioning(make_app: object)
             h.pump_events(80)
             assert ah.window.isFullScreen()
 
-        h.click_widget(h.find_widget(ah.window, "btn_settings"))
+        h.click_widget(h.find_settings_button(ah))
         s_screen = h.find_widget(ah.window, "settings_screen")
         assert s_screen is not None and s_screen.isVisible()
         h.click_widget(h.find_widget(s_screen, "settings_cat_user_display_power"))
@@ -225,7 +225,7 @@ def test_c06_swappable_custom_adapters_drive_ui_without_mock(make_app: object) -
     h.click_widget(h.find_widget(ah.window, "btn_record"))
     assert len(ah.command_handler.record_calls) == 1
 
-    h.click_widget(h.find_widget(ah.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(ah))
     screen = h.find_widget(ah.window, "settings_screen")
     h.click_widget(h.find_widget(screen, "settings_cat_user_alarms"))
     h.click_widget(h.find_widget(screen, "settings_toggle_alarms_audio_enabled"))
@@ -254,7 +254,7 @@ def test_c07_drag_scroll_plus_selection_and_edit_large_patient_ward(make_app: ob
 
 def test_c08_drag_scroll_and_row_controls_in_settings_screen(harness: h.AppHarness) -> None:
     harness.window.unlock_developer_mode()
-    h.click_widget(h.find_widget(harness.window, "btn_settings"))
+    h.click_widget(h.find_settings_button(harness))
     screen = h.find_widget(harness.window, "settings_screen")
     h.click_widget(h.find_widget(screen, "settings_cat_dev_commissioning"))
     harness.settings_store.update_calls.clear()
